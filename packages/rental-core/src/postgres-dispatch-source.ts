@@ -16,7 +16,7 @@ import { deliveryAppointmentRequestKey } from "./order-delivery-appointment";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { assertAssetTransferAuthority } from "./postgres-asset-transfers";
 import { decodeAssetTransfer, transferEvidence, verifyTransferReceipts, type AssetTransferRow } from "./postgres-asset-transfer-read";
-import { shipmentBillingStage } from "./carrier-shipment";
+import { carrierHandoverMatchesOrder, shipmentBillingStage } from "./carrier-shipment";
 import { readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_SERVICE_EXECUTION_STATUSES, type RentalRuleConfig } from "./contracts";
 import { extensionRequestKey, occurrenceIdOf, serviceReservationKey } from "./service-occurrence";
@@ -717,10 +717,17 @@ export function collectionBasis(order: DispatchOrder, goods: { allocationId: str
     goods, allocations, reservationId: reservation?.id, capacityId: reservation?.capacity.id });
 }
 
+/** 经营期间沿同一事务复验原单；缺少凭证读口时不能认定里程碑有效。 */
+export type DispatchCarrierReader = Pick<DispatchTx, "$queryRaw"> & {
+  rentalOrder: Pick<DispatchTx["rentalOrder"], "findFirst">;
+  fileAsset?: Pick<DispatchTx["fileAsset"], "findMany">;
+};
+
 /** 沿承运登记、客户签收和仓库验收的原上传场景核对。只观察已获权原单的绑定，文件及下载权限留在原入口。 */
-async function carrierProofs(tx: DispatchTx, actor: Pick<DispatchActor, "tenantId" | "workspaceId">, orderId: string,
+async function carrierProofs(tx: Pick<DispatchCarrierReader, "fileAsset">, actor: Pick<DispatchActor, "tenantId" | "workspaceId">, orderId: string,
   events: { id: string; type: string; evidenceFileAssetIds: unknown }[]) {
   const verified = new Set<string>();
+  if (!tx.fileAsset?.findMany) return verified;
   const proof = z.array(id).min(1);
   // 原单每类里程碑至多一次。重复或缺失时保留此前可核的原件，不从冲突记录中选一条。
   const entries: { event: typeof events[number]; ids: string[] }[] = [];
@@ -762,7 +769,7 @@ type CarrierEvidenceEvent = { id: string; orderId: string; type: string; occurre
   trackingNumber: string; carrierName: string };
 
 /** 当前获权读口和已验签原对象回调共用同一凭证、顺序及实际起租核验；调用方先取得原对象范围。 */
-export async function readDispatchCarrierEvidence(tx: DispatchTx, scope: Pick<DispatchActor, "tenantId" | "workspaceId">,
+export async function readDispatchCarrierEvidence(tx: Pick<DispatchCarrierReader, "fileAsset">, scope: Pick<DispatchActor, "tenantId" | "workspaceId">,
   orderId: string, events: CarrierEvidenceEvent[], actualRentalStartAt: Date | null, observedAt: number) {
   const proofs = await carrierProofs(tx, scope, orderId, events);
   const rows = events.map(row => ({ ...row, hasEvidence: !!row.trackingNumber.trim() && !!row.carrierName.trim()
@@ -799,12 +806,13 @@ async function readDispatchTransferSource(tx: DispatchTx, actor: DispatchActor, 
   return { row, transfer };
 }
 
-async function readDispatchCarrierSource(tx: DispatchTx, actor: DispatchActor,
+async function readDispatchCarrierSource(tx: Pick<DispatchCarrierReader, "rentalOrder">, actor: DispatchActor,
   source: Extract<DispatchSource, { kind: "carrier" }>) {
   const { tenantId, workspaceId } = actor;
   if (!actor.allowed("rental-os:order:view")) throw notVisible();
   const order = await tx.rentalOrder.findFirst({ where: { id: source.orderId, tenantId, workspaceId, fulfillmentMode: "carrier_shipping",
     AND: [actor.orderWhere] }, select: { status: true, fulfillmentLocationId: true, returnLocationId: true, actualRentalStartAt: true,
+      carrierRentalDueAt: true,
       carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true,
           tenantId: true, workspaceId: true, createdAt: true, idempotencyKey: true } } } });
@@ -841,15 +849,28 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
     const orders = await dispatchOrders(tx, actor, [source]);
     return localDispatchOrigin(actor, orders.get(source.orderId)!, source).origin;
   }
+  return (await readDispatchCarrierOrigin(tx, actor, source, projection)).origin;
+}
+
+/** 费用确认和期间复验共用本次获权的原事件。收据定位信息仅供同事务核对，不进入外部投影。 */
+export async function readDispatchCarrierOrigin(tx: DispatchCarrierReader, actor: DispatchActor,
+  source: Extract<DispatchSource, { kind: "carrier" }>, projection: "source" | "detail" = "source") {
+  const { tenantId, workspaceId } = actor;
   const { order, locationIds } = await readDispatchCarrierSource(tx, actor, source);
   // 原始事件摘要不含新增的收据定位字段。成本、回调和外部查询仍核原版本，不向供应商发送核物清单。
   const events = order.carrierShipmentEvents.map(({ id, orderId, type, occurredAt, evidenceFileAssetIds, trackingNumber, carrierName }) =>
     ({ id, orderId, type, occurredAt, evidenceFileAssetIds, trackingNumber, carrierName }));
   const { rows, confirmed, actualStart } = await readDispatchCarrierEvidence(tx, actor, source.orderId,
     events, order.actualRentalStartAt, Date.now());
-  const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
+  const received = confirmed.some(row => row.type === "warehouse_received");
+  const stage = confirmed.length === rows.length && carrierHandoverMatchesOrder(order, received)
+    ? shipmentBillingStage(rows, actualStart) : undefined;
+  // 详情按实际时刻展示，同刻按已核的交接先后排列。原来源摘要和存量成本仍按登记顺序复核。
+  const verified = new Map(confirmed.map((row, index) => [row.id, index]));
+  const timeline = projection === "detail" ? [...rows].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime()
+    || (verified.get(a.id) ?? confirmed.length) - (verified.get(b.id) ?? confirmed.length)) : rows;
   const parcels: NonNullable<DispatchOrigin["carrier"]>["parcels"] = [];
-  for (const row of rows) {
+  for (const row of timeline) {
     if (!RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.some(type => type === row.type)) continue;
     const direction = row.type === "customer_handoff" || row.type === "warehouse_received" ? "collection" : "outbound";
     const parcel = parcels.find(item => item.direction === direction && item.trackingNumber === row.trackingNumber
@@ -858,7 +879,6 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
     else parcels.push({ direction, trackingNumber: row.trackingNumber, carrierName: row.carrierName, eventIds: [row.id] });
   }
   if (projection === "detail") {
-    const verified = new Set(confirmed.map(event => event.id));
     const originals = await readCarrierParcelContents(tx, actor, order.carrierShipmentEvents.filter(event => verified.has(event.id)));
     for (const parcel of parcels) {
       const eventId = parcel.eventIds.find(id => originals.has(id));
@@ -870,11 +890,12 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
         ({ allocationId, itemGroupId, assetId, quantity })) };
     }
   }
-  return { source, sourceHash: requestFingerprint({ tenantId, workspaceId, source, locationIds, orderStatus: order.status,
+  const origin: DispatchOrigin = { source, sourceHash: requestFingerprint({ tenantId, workspaceId, source, locationIds, orderStatus: order.status,
     actualStart,
     rows: rows.map(row => ({ ...row, occurredAt: row.occurredAt.toISOString() })) }), locationIds,
     carrier: { orderStatus: order.status.toLowerCase(), parcels },
     status: stage ?? "unknown", windowStart: null, windowEnd: null, occurrences: [], items: [],
-    events: rows.map(row => ({ id: row.id, type: row.type, occurredAt: row.occurredAt.toISOString(), verified: confirmed.includes(row) })),
+    events: timeline.map(row => ({ id: row.id, type: row.type, occurredAt: row.occurredAt.toISOString(), verified: verified.has(row.id) })),
     gaps: stage ? [] : ["原承运单、里程碑或凭证不完整，请核对原单"] };
+  return { origin, events: order.carrierShipmentEvents };
 }

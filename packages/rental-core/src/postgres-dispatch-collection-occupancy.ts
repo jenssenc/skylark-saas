@@ -19,14 +19,15 @@ type CollectionRecord = {
 } & ({ receivedId: null } | Intake & {
   receivedId: string; orderCreatedAt: Date; permitsDirectReturn: boolean; returnBatchKey: string; partial: boolean;
 });
-type CollectionItem = DispatchManifestItem & { orderId: string; locationId: string; collectedAt: string };
+type CollectionItem = DispatchManifestItem & { orderId: string; locationId: string; collectedAt: string; intakeFrom: string };
 export type CollectionHold = { quantity: number; remaining: number; assetIds: Set<string>; loading: DispatchLoading };
 const pending = () => new ServiceUnavailableException("回收交接、原分配与实收份额无法对平，请核对原单");
 const quantity = z.number().int().min(1).max(2147483647);
 const item = z.object({ allocationId: assetProfileId, quantity });
 const inspectedGoods = z.array(z.object({ allocationId: assetProfileId, quantity: z.number().int().positive().safe() }));
+const instant = z.string().datetime({ offset: true });
 const station = z.object({ orderId: assetProfileId, locationId: assetProfileId, verified: z.literal(true),
-  collectedAt: z.string().datetime({ offset: true }), goods: z.array(item).min(1).max(1000),
+  collectedAt: instant, intakeFrom: instant, goods: z.array(item).min(1).max(1000),
   items: z.array(item.extend({ orderLineId: assetProfileId, itemGroupId: assetProfileId,
     assetId: assetProfileId.nullable(), sourceQuantity: quantity })).min(1).max(1000) });
 
@@ -71,13 +72,16 @@ async function collectedItems(tx: Reader, tenantId: string, workspaceId: string,
   const orders = new Set(orderIds);
   const rows = await tx.$queryRaw<unknown[]>(sql`
     SELECT s."orderId",d."locationId",h.body->>'occurredAt' AS "collectedAt",h.body#>'{command,goods}' AS goods,
-      (p.body#>'{preview,manifest}')->(s.stop-1)->'items' AS items,
+      (p.body#>'{preview,manifest}')->(s.stop-1)->'items' AS items,final.body->>'occurredAt' AS "intakeFrom",
       (p.body#>>'{command,action}'='assign' AND p."locationId"=d."locationId" AND h."locationId"=d."locationId"
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,kind}'='local'
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,orderId}'=s."orderId"
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,direction}'='collection'
         AND (p.body#>'{preview,manifest}')->(s.stop-1)->>'orderId'=s."orderId"
-        AND jsonb_typeof(d.body->'stop')='number' AND d.body->'stop'>to_jsonb(s.stop)
+        AND d.body->'stop'=to_jsonb(final.visited+1) AND final.visited>=s.stop
+        AND final.body->'stop'=d.body->'stop' AND final.body#>'{command,stop}'=to_jsonb(final.visited)
+        AND final.body#>>'{command,routeId}'=s."routeId" AND final.body#>'{command,expectedRevision}'=to_jsonb(final.revision-1)
+        AND final.body->>'occurredAt'=final.body#>>'{command,occurredAt}'
         AND h.body->'stop'=to_jsonb(s.stop+1) AND h.body->>'recordedBy'=h."driverId"
         AND h.body->>'operationId'=h.body#>>'{command,operationId}' AND h.body->>'occurredAt'=h.body#>>'{command,occurredAt}'
         AND h.body#>'{command,expectedRevision}'=to_jsonb(h.revision-1) AND h.body#>>'{command,routeId}'=s."routeId"
@@ -89,6 +93,13 @@ async function collectedItems(tx: Reader, tenantId: string, workspaceId: string,
     LEFT JOIN rental_dispatch_routes h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
       AND h."routeId"=s."routeId" AND h."planRevision"=s."planRevision" AND h.revision<=d.revision
       AND h.body#>>'{command,action}'='handover' AND h.body#>'{command,stop}'=to_jsonb(s.stop)
+    -- 与 dispatchWarehouseChecks 一致，实收下界取本次派单实际完成的末站交接。故障和接管不会重置它。
+    LEFT JOIN LATERAL (
+      SELECT t.revision,t.body,count(*) OVER () AS visited FROM rental_dispatch_routes t
+      WHERE t."tenantId"=d."tenantId" AND t."workspaceId"=d."workspaceId" AND t."routeId"=d."routeId"
+        AND t."planRevision"=d."planRevision" AND t.revision<=d.revision AND t.body#>>'{command,action}'='handover'
+      ORDER BY t.revision DESC LIMIT 1
+    ) final ON true
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s.direction='collection'
       AND s."orderId" IN (SELECT jsonb_array_elements_text(${JSON.stringify([...orders])}::jsonb))
       AND d."isCurrent" AND d.state IN ('en_route','in_review','returning','incident')
@@ -97,19 +108,22 @@ async function collectedItems(tx: Reader, tenantId: string, workspaceId: string,
   const result: CollectionItem[] = [];
   for (const row of rows) {
     const received = station.safeParse(row).data;
-    if (!received || !orders.delete(received.orderId) || !(Date.parse(received.collectedAt) <= now.getTime())) throw pending();
+    if (!received || !orders.delete(received.orderId)) throw pending();
     const { items, goods, orderId, locationId, collectedAt } = received;
+    const intakeFrom = Date.parse(received.intakeFrom);
+    if (!(Date.parse(collectedAt) <= intakeFrom && intakeFrom <= now.getTime())) throw pending();
     requireDispatchGoods(goods, items, true);
     const start = new Date(collectedAt).toISOString();
+    const earliestReceipt = new Date(intakeFrom).toISOString();
     for (const part of items) {
       if (part.quantity > part.sourceQuantity || part.assetId && part.sourceQuantity !== 1) throw pending();
-      result.push({ ...part, orderId, locationId, collectedAt: start });
+      result.push({ ...part, orderId, locationId, collectedAt: start, intakeFrom: earliestReceipt });
     }
   }
   return result;
 }
 
-/** 归还检查可能先于路线关单。原行缩量时必须核到本站交回之后、同一次领取拆出的实收处置。 */
+/** 归还检查可能先于路线关单。原行缩量只认末站交接后、同一次领取拆出的实收处置。 */
 async function matchCollections(tx: Reader, tenantId: string, workspaceId: string, items: CollectionItem[], now: Date,
   reservations: Map<string, CollectionHold>, allocations: Map<string, DispatchLoading>) {
   const returnedAt = sql`b.metadata#>>'{returnReceipt,returnedAt}'`;
@@ -128,7 +142,7 @@ async function matchCollections(tx: Reader, tenantId: string, workspaceId: strin
         (o."ruleSnapshot"#>'{fulfillment,returnInspectionRequired}'='false'::jsonb) IS TRUE AS "permitsDirectReturn",
         (a.quantity=w."sourceQuantity" AND ${outstanding}) AS active
       FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) w("orderId" text,"allocationId" text,"orderLineId" text,
-        "itemGroupId" text,"assetId" text,"locationId" text,"collectedAt" timestamptz,quantity integer,"sourceQuantity" integer)
+        "itemGroupId" text,"assetId" text,"locationId" text,"intakeFrom" timestamptz,quantity integer,"sourceQuantity" integer)
       JOIN rental_orders o ON o.id=w."orderId" AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
         AND o."fulfillmentMode" IN ('delivery','onsite_delivery') AND coalesce(o."returnLocationId",o."fulfillmentLocationId")=w."locationId"
       JOIN rental_allocations a ON a.id=w."allocationId" AND a."orderId"=o.id AND a."orderLineId"=w."orderLineId"
@@ -160,8 +174,8 @@ async function matchCollections(tx: Reader, tenantId: string, workspaceId: strin
                 AND b.metadata#>>'{returnReceipt,orderLineId}'=w."orderLineId" AND b.metadata#>'{returnReceipt,quantity}'=to_jsonb(w.quantity)
                 AND CASE WHEN ${returnedAt} ~ 'T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
                   AND pg_input_is_valid(${returnedAt},'timestamp with time zone') THEN
-                  (${returnedAt})::timestamptz BETWEEN w."collectedAt" AND (d."receivedAt" AT TIME ZONE 'UTC') END)
-            AND d."receivedAt">=(w."collectedAt" AT TIME ZONE 'UTC')
+                  (${returnedAt})::timestamptz BETWEEN w."intakeFrom" AND (d."receivedAt" AT TIME ZONE 'UTC') END)
+            AND d."receivedAt">=(w."intakeFrom" AT TIME ZONE 'UTC')
           -- 两份相同数量的实收不能任选一份。外层按分配号核对一对一关系。
           LIMIT 2
       ) intake ON true

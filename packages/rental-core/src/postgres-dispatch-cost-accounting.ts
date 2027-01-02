@@ -10,7 +10,7 @@ import { dispatchActor, type DispatchActor } from "./transport-dispatch-access";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { costEntries } from "./asset-accounting-ledger";
 import { decodeDispatchCost, decodeDispatchCostEvent, dispatchCostRecordAccess, dispatchCostInvalid, type DispatchCostRow } from "./postgres-dispatch-costs";
-import { readDispatchRouteCostBasis, dispatchCostOriginBasis } from "./postgres-dispatch-cost-basis";
+import { readDispatchCarrierCostBasis, readDispatchRouteCostBasis, dispatchCostOriginBasis } from "./postgres-dispatch-cost-basis";
 import { requestFingerprint } from "./postgres-idempotency";
 import { assertAssetTransferAuthority } from "./postgres-asset-transfers";
 import { decodeAssetTransfer, transferEvidence, verifyTransferReceipts, type AssetTransferRow } from "./postgres-asset-transfer-read";
@@ -46,7 +46,7 @@ export interface DispatchAccountingCost {
 async function originalBasis(tx: RentalCoreFactTransaction, actor: DispatchActor, record: DispatchCostRecord): Promise<DispatchCostBasis> {
   const task = record.source.task;
   if (task.kind === "route") return readDispatchRouteCostBasis(tx, actor, task);
-  if (task.kind === "carrier") throw new ConflictException("承运包裹尚缺内容到资产的可信映射");
+  if (task.kind === "carrier") return readDispatchCarrierCostBasis(tx, actor, task, record.source.hash);
   assertAssetTransferAuthority(getRentalHumanRequestIdentity(), actor.tenantId, actor.workspaceId, "read");
   const [row] = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*,${transferEvidence} AS linked FROM rental_asset_transfers t
     WHERE t."tenantId"=${actor.tenantId} AND t."workspaceId"=${actor.workspaceId} AND t."assetId"=${task.assetId} AND t.id=${task.transferId}`);
@@ -160,7 +160,7 @@ export async function readDispatchCostsByTarget<Tx extends RentalCoreFactTransac
     try {
       dispatchCostRecordAccess(actor, record);
       await verifyAssets(record);
-      const sourceKey = requestFingerprint(record.source.task);
+      const sourceKey = requestFingerprint([record.source.task, record.source.hash]);
       let basis = sourceCache.get(sourceKey);
       if (!basis) { basis = await originalBasis(tx, actor, record); sourceCache.set(sourceKey, basis); }
       if (!isDeepStrictEqual(basis, record.source)) throw new ConflictException("运输实际执行依据已变化");

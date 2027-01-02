@@ -5,7 +5,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readDispatchAppointments } from "./postgres-dispatch-appointments";
 import { readDispatchCarrierEvidence } from "./postgres-dispatch-source";
-import { shipmentBillingStage } from "./carrier-shipment";
+import { carrierHandoverMatchesOrder, shipmentBillingStage } from "./carrier-shipment";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, type RentalCarrierShipmentEventType } from "./contracts";
 import type { DispatchTx } from "./transport-dispatch-access";
 import type { DispatchPersonalAppointment, DispatchPersonalCarrier } from "./transport-dispatch";
@@ -33,8 +33,7 @@ export async function personalCarrierProgress(tx: DispatchTx, scope: { tenantId:
   const dueAt = signedAt && order.carrierRentalDueAt && order.carrierRentalDueAt.getTime() > Date.parse(signedAt)
     ? order.carrierRentalDueAt.toISOString() : null;
   const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
-  const consistent = stage === "awaiting_signature" ? order.status === "READY_FOR_PICKUP" && !order.carrierRentalDueAt
-    : stage === "started" ? renting : stage === "stopped" && (warehouseReceivedAt ? received : renting && !at("warehouse_received"));
+  const consistent = carrierHandoverMatchesOrder(order, !!at("warehouse_received"));
   return { billingStage: stage && consistent ? stage : "unverified", dispatchedAt: at("outbound_dispatched"),
     signedAt, dueAt, handedOffAt, warehouseReceivedAt };
 }

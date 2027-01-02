@@ -13,6 +13,12 @@ export const ACTIVE_ASSIGNMENTS = [
 ];
 export const lockedAssignment = (a: RentalAllocation) =>
   ["locked", "allocated", "picked_up"].includes(a.status);
+
+/** 预占、在租的单件按原时段扣量。检查、维护和停用须等原库存实际放行。 */
+export function isRentalCapacityStatus(status: RentalAssetStatus) {
+  return status === RentalAssetStatus.Available || status === RentalAssetStatus.Reserved || status === RentalAssetStatus.Rented;
+}
+
 export interface AssignmentOccupancy {
   orderId: string;
   assetId: string;
@@ -30,14 +36,7 @@ export function allocationConflict(
   rows: AssignmentOccupancy[],
   clock = Date.now(),
 ): string | undefined {
-  if (
-    ![
-      RentalAssetStatus.Available,
-      RentalAssetStatus.Reserved,
-      RentalAssetStatus.Rented,
-    ].includes(asset.status)
-  )
-    return "资产停用、检查或维护中";
+  if (!isRentalCapacityStatus(asset.status)) return "资产停用、检查或维护中";
   const period = bufferedRentalPeriod(
     order.startAt,
     order.effectiveEndAt ?? order.endAt,

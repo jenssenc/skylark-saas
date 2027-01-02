@@ -53,6 +53,33 @@ import { AI_CATEGORY_DRAFT_HTTP_SCHEMAS, AI_EXTENSION_PREVIEW_HTTP_SCHEMAS } fro
 import { aiLeafToOpenApi30 } from "./http-openapi-json-schema";
 import { adminContainerRadiusInput, adminControlRadiusInput, storedAdminRadiusSchema, rentalCategoryCodeSchema, stringSchema, numberSchema, booleanSchema, objectSchema, ref, arrayOf, objectOf, type SchemaObject } from "./http-openapi-contract";
 
+const fundingEventTerms = {
+  instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
+  action: { type: "string", enum: ["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"] },
+  provider: { type: "string", enum: ["mock", "offline", "alipay", "wechat_pay", "stripe"] },
+} satisfies Record<string, SchemaObject>;
+
+function fundingBalanceSchema(event: "RentalFundingEvent" | "ClientFundingEvent") {
+  return objectOf({ orderId: stringSchema, balanceBasis: { type: "string", enum: ["real", "simulated"] },
+    simulationAllowed: booleanSchema,
+    rental: objectOf({ payable: numberSchema, collected: numberSchema, refunded: numberSchema, securityCaptured: numberSchema,
+      corporatePaid: { type: "number", description: "Original corporate repayment allocations reconciled to their aggregate payment; not extra cash. Legacy responses may omit it." },
+      creditSettlement: { type: "boolean", description: "True only for an original corporate credit settlement. The outstanding rental balance remains due. Security, refunds and pending extensions are checked separately." },
+      balance: { type: "number", description: "Signed balance on effective charges before pending extensions. A negative balance may include a payment for a pending extension." },
+      pendingExtensionAmount: { type: "number", description: "Requested extension charge already considered in due and excess." },
+      excess: { type: "number", minimum: 0, description: "Excess after covering pending extension charges. Refunds still require original cash and reservation checks. May be absent on legacy responses." },
+      due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
+      ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),
+    deposit: objectOf({ collected: numberSchema, captured: numberSchema, refunded: numberSchema, balance: numberSchema,
+      captureRefunded: { type: "number", minimum: 0, description: "已退抵扣额，已计入 refunded 并从 captured 扣除。" },
+      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema, due: numberSchema },
+      ["collected", "captured", "refunded", "balance", "requiredAmount", "pendingExtensionAmount", "due"]),
+    preauthorization: objectOf({ frozen: numberSchema, captured: numberSchema, released: numberSchema, balance: numberSchema,
+      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema },
+      ["frozen", "captured", "released", "balance", "requiredAmount", "pendingExtensionAmount"]), events: arrayOf(event) },
+    ["orderId", "balanceBasis", "simulationAllowed", "rental", "deposit", "preauthorization", "events"], event === "RentalFundingEvent");
+}
+
 const clientFeeItemProperties = {
   inspectionId: stringSchema, exceptionIndex: numberSchema, stage: { type: "string", enum: ["pickup", "return"] }, code: stringSchema, description: stringSchema,
   amount: numberSchema, currency: stringSchema, reviewedAt: { type: "string", format: "date-time" },
@@ -637,14 +664,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       fullChargeLines: arrayOf(objectSchema), previousPayableAmount: numberSchema, recalculatedPayableAmount: numberSchema, differenceAmount: numberSchema }) }),
   RentalPostPickupExchangeResult: objectOf({ order: objectSchema, change: ref("RentalOrderChangeRecord") }, ["order", "change"]),
   RentalFundingEvent: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
-    instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
-    action: { type: "string", enum: ["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"] },
+    ...fundingEventTerms,
     amount: numberSchema, balanceAfter: numberSchema,
     captureSource: objectOf({ depositEventId: stringSchema, remaining: numberSchema,
       paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] } }, ["depositEventId", "paymentMethod", "remaining"]),
     captureReturn: objectOf({ depositEventId: stringSchema, captureEventId: stringSchema,
       evidenceHash: { type: "string", pattern: "^[a-f0-9]{64}$" } }, ["depositEventId", "captureEventId", "evidenceHash"]),
-    provider: { type: "string", enum: ["mock", "offline", "alipay", "wechat_pay", "stripe"] },
     paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] },
     idempotencyKey: stringSchema, reason: stringSchema, operator: stringSchema, failureCode: stringSchema,
     at: { type: "string", format: "date-time" }, createdAt: { type: "string", format: "date-time" } },
@@ -764,24 +789,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     description: "原 RentalFundingFailureDto。沿纯演练准入追加金额为 0 的失败事件并保留原失败码，原款项余额保持原服务计算值。",
     example: { instrument: "deposit", failureCode: "simulation_failed", idempotencyKey: "funding-failure-example", reason: "记录原演练失败" }
   },
-  RentalFundingBalance: objectOf({ orderId: stringSchema, balanceBasis: { type: "string", enum: ["real", "simulated"] },
-    simulationAllowed: booleanSchema,
-    rental: objectOf({ payable: numberSchema, collected: numberSchema, refunded: numberSchema, securityCaptured: numberSchema,
-      corporatePaid: { type: "number", description: "Original corporate repayment allocations reconciled to their aggregate payment; not extra cash. Legacy responses may omit it." },
-      creditSettlement: { type: "boolean", description: "True only for an original corporate credit settlement. The outstanding rental balance remains due. Security, refunds and pending extensions are checked separately." },
-      balance: { type: "number", description: "Signed balance on effective charges before pending extensions. A negative balance may include a payment for a pending extension." },
-      pendingExtensionAmount: { type: "number", description: "Requested extension charge already considered in due and excess." },
-      excess: { type: "number", minimum: 0, description: "Excess after covering pending extension charges. Refunds still require original cash and reservation checks. May be absent on legacy responses." },
-      due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
-      ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),
-    deposit: objectOf({ collected: numberSchema, captured: numberSchema, refunded: numberSchema, balance: numberSchema,
-      captureRefunded: { type: "number", minimum: 0, description: "已退抵扣额，已计入 refunded 并从 captured 扣除。" },
-      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema, due: numberSchema },
-      ["collected", "captured", "refunded", "balance", "requiredAmount", "pendingExtensionAmount", "due"]),
-    preauthorization: objectOf({ frozen: numberSchema, captured: numberSchema, released: numberSchema, balance: numberSchema,
-      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema },
-      ["frozen", "captured", "released", "balance", "requiredAmount", "pendingExtensionAmount"]), events: arrayOf("RentalFundingEvent") },
-    ["orderId", "balanceBasis", "simulationAllowed", "rental", "deposit", "preauthorization", "events"]),
+  RentalFundingBalance: fundingBalanceSchema("RentalFundingEvent"),
   RegisterPersonalMembershipRequest: objectOf({
     name: { type: "string", minLength: 1, maxLength: 120 }, phone: { type: "string", minLength: 1, maxLength: 40 },
     email: { type: "string", maxLength: 160 }, identityNo: { type: "string", maxLength: 80 },
@@ -2031,7 +2039,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ClientExtensionList: arrayOf("RentalOrderExtensionRecord"),
   ClientExtensionPreview: ref("RentalOrderExtensionPreview"),
   ClientCancelOrderRequest: objectOf({ reason: stringSchema }, ["reason"]),
-  ClientFunding: arrayOf(objectSchema),
+  ClientFundingEvent: objectOf({ orderId: stringSchema, ...fundingEventTerms,
+    amount: numberSchema, balanceAfter: numberSchema, at: { type: "string", format: "date-time" },
+    idempotencyKey: { type: "string", pattern: "^payment:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$",
+      description: "仅本人线上租金到账提供原支付单引用。线下操作号和内部处置凭证不对客户开放。" }
+  }, ["orderId", "instrument", "action", "amount", "balanceAfter", "provider", "at"], false),
+  ClientFunding: fundingBalanceSchema("ClientFundingEvent"),
   ClientPaymentSimulationRequest: objectOf(
     {
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },

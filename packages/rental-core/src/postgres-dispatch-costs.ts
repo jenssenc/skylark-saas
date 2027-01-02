@@ -71,10 +71,10 @@ function observation() {
 export async function verifyDispatchCostAccess(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
   record: DispatchCostRecord, observed = observation()) {
   dispatchCostRecordAccess(actor, record);
-  const key = requestFingerprint(record.source.task);
+  const key = requestFingerprint([record.source.task, record.source.hash]);
   let source = observed.sources.get(key);
   if (!source) {
-    source = await readDispatchCostBasis(tx, actor, services, record.source.task);
+    source = await readDispatchCostBasis(tx, actor, services, record.source.task, record.source.hash);
     observed.sources.set(key, source);
   }
   if (!isDeepStrictEqual(source, record.source)) throw new ConflictException("运输成本引用的原执行依据已变化，请核对原件");
@@ -136,7 +136,7 @@ export async function commandDispatchCost(tx: DispatchTx, actor: DispatchActor, 
   if ((before?.revision ?? 0) !== input.expectedRevision) throw new ConflictException("运输成本修订已变化");
   const status = nextDispatchCostStatus(input.action, before?.status);
   if (!status) throw new ConflictException("当前运输成本状态不支持该动作");
-  const source = await readDispatchCostBasis(tx, actor, services, input.task);
+  const source = await readDispatchCostBasis(tx, actor, services, input.task, before?.source.hash);
   if (source.hash !== input.basisHash || before && !isDeepStrictEqual(before.source, source))
     throw new ConflictException("原运输任务、实际装载或交接依据已变化");
   const fields = "fields" in input ? input.fields : before?.fields;

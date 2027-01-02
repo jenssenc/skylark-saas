@@ -10,6 +10,25 @@ import type { ActiveReservationRow } from "./postgres-core-facts";
 
 export const ACTIVE_RESERVATION_STATES: $Enums.RentalReservationState[] = ["SOFT", "CONFIRMED", "FULFILLED"];
 
+type Pool = Pick<ActiveReservationRow, "itemGroupId" | "locationId">;
+type OrderScope = { itemGroupIds: string[]; locationIds: string[] } | { pools: readonly Pool[] };
+type InventoryReservationScope = OrderScope & { assetIds: string[] };
+
+/** 配货保留地点与型号的对应关系，避免另一门店的同型在途原件影响本次裁定。 */
+export function inventoryPoolsByLocation(pools: readonly Pool[]) {
+  const groups = new Map<string, Set<string>>();
+  for (const { locationId, itemGroupId } of pools) {
+    const ids = groups.get(locationId) ?? new Set<string>();
+    ids.add(itemGroupId);
+    groups.set(locationId, ids);
+  }
+  return groups;
+}
+
+export function inventoryPoolWhere(pools: readonly Pool[]) {
+  return { OR: [...inventoryPoolsByLocation(pools)].map(([locationId, ids]) => ({ locationId, itemGroupId: { in: [...ids] } })) };
+}
+
 /** 只有软预占按期限失效。已交付或在途的实物不能因为旧行残留截止而漏算。 */
 export function activeReservationFilter(now: Date): Prisma.RentalReservationWhereInput {
   return { status: { in: ACTIVE_RESERVATION_STATES },
@@ -56,7 +75,7 @@ export async function readReservationAssetIds(client: Pick<RentalCoreFactTransac
 }
 
 export async function readInventoryReservations(client: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
-  now: Date, scope?: { itemGroupIds: string[]; locationIds: string[]; assetIds: string[] }): Promise<ActiveReservationRow[]> {
+  now: Date, scope?: InventoryReservationScope): Promise<ActiveReservationRow[]> {
   const reservations = await readOrderReservations(client, tenantId, workspaceId, now, scope);
   const controls = await readAssetControlReservations(client, tenantId, workspaceId, scope?.assetIds);
   return [...reservations, ...controls];
@@ -64,11 +83,13 @@ export async function readInventoryReservations(client: RentalCoreFactTransactio
 
 /** 召回另核原件的管控和在途，不需要重复载入整个空间的限制。 */
 export async function readOrderReservations(client: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
-  now: Date, scope?: { itemGroupIds: string[]; locationIds: string[] }): Promise<ActiveReservationRow[]> {
+  now: Date, scope?: OrderScope): Promise<ActiveReservationRow[]> {
+  const selection = scope && ("pools" in scope ? inventoryPoolWhere(scope.pools)
+    : { itemGroupId: { in: scope.itemGroupIds }, locationId: { in: scope.locationIds } });
   const rows = await client.rentalReservation.findMany({
     where: {
       tenantId, workspaceId,
-      ...(scope && { itemGroupId: { in: scope.itemGroupIds }, locationId: { in: scope.locationIds } }),
+      ...(selection && { AND: selection }),
       ...activeReservationFilter(now)
     },
     select: {

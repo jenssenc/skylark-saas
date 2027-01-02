@@ -87,8 +87,10 @@ import { RentalFixedCompositionRepository } from "./postgres-fixed-compositions"
 import { lockActiveCategoryBinding, replaceCategoryUniqueClaims, validateActiveCategoryWrite, type CategoryWriteBinding } from "./postgres-category-write";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
 import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
-import { activeReservationFilter, readInventoryReservations } from "./postgres-inventory-reservations";
+import { activeReservationFilter, inventoryPoolWhere, inventoryPoolsByLocation, readInventoryReservations,
+  readOrderReservations, readReservationAssetIds } from "./postgres-inventory-reservations";
 import { readCarrierResourceEvents, readReservationLoads, reservationPeriods } from "./postgres-dispatch-occupancy";
+import { postgresUtc } from "./postgres-utc";
 import { ACTIVE_ASSIGNMENTS as IN_USE_ALLOCATION_STATES } from "./allocation-policy";
 import type { RentalAssetSchedule, RentalAssetScheduleQuery } from "./asset-schedule";
 import { readRentalAssetSchedule } from "./postgres-asset-schedule";
@@ -103,8 +105,8 @@ import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
 import { RentalAssetControlRepository } from "./postgres-asset-controls";
 import { readAssetControlReservations, readAssetControls, readWorkOrderControlSources } from "./postgres-asset-control-read";
-import { readWaitlistAssetHolds, readWaitlistBalances, readWaitlistCapacity, readWaitlistReservations,
-  type WaitlistHold, type WaitlistStockRead } from "./postgres-waitlist-matching";
+import { readStockBalanceEvidence, readWaitlistAssetHolds, readWaitlistBalances, readWaitlistCapacity, readWaitlistReservations,
+  type WaitlistAssetHold, type WaitlistHold, type WaitlistStockRead } from "./postgres-waitlist-matching";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlRequest, ExtendRentalAssetControlRequest,
   RentalAssetControlCommand, SaveRentalAssetControlTypeRequest } from "./asset-controls";
@@ -148,7 +150,7 @@ export interface RentalAvailabilitySnapshot {
   waitlistCapacity?: Awaited<ReturnType<typeof readWaitlistCapacity>>["capacity"];
   waitlistAlternatives?: Awaited<ReturnType<typeof readWaitlistCapacity>>["additional"];
   waitlistHolds?: ReadonlyMap<string, WaitlistHold>;
-  assets: Array<Pick<RentalAsset, 'itemGroupId' | 'locationId' | 'status'> & { id?: string }>;
+  assets: Array<Pick<RentalAsset, 'itemGroupId' | 'locationId' | 'status'> & { id?: string; waitlistHold?: WaitlistAssetHold }>;
   stocks: Array<Pick<RentalStockBalance, 'itemGroupId' | 'locationId' | 'onHandQuantity' | 'maintenanceQuantity'>>;
 }
 export interface RentalAvailabilitySnapshotQuery { locationId: string; itemGroupIds: string[]; }
@@ -367,6 +369,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   saveOrderAggregate(order: RentalOrder, assetChanges?: AssetStatusChange[], tx?: TTransaction, stockQuarantines?: StockQuarantineChange[], stockTransfers?: StockReturnTransfer[]): Promise<void>;
   lockInventoryTargets(tenantId: string, locationId: string, targets: InventoryLockTarget[], tx: TTransaction): Promise<void>;
   activeReservations(tenantId: string, tx?: TTransaction): Promise<ActiveReservationRow[]>;
+  readAllocationSupply: RentalCoreFactRepository<TTransaction>["readAllocationSupply"];
   readAssetSchedule?: RentalCoreFactRepository<TTransaction>["readAssetSchedule"];
   assetUtilization?: RentalCoreFactRepository<TTransaction>["assetUtilization"];
   assetUtilizationBatch?: RentalCoreFactRepository<TTransaction>["assetUtilizationBatch"];
@@ -461,7 +464,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
    * 就看不到并发事务已提交但本连接快照之外的分配。
    */
   allocatedAssetIds(tenantId: string, tx?: TTransaction, excludeOrderId?: string): Promise<Set<string>>;
-  listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[]): Promise<RentalAsset[]>;
+  listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[], pools?: readonly PartnerPool[]): Promise<RentalAsset[]>;
   listAssetStatusHistory(tenantId: string, assetId: string, tx?: TTransaction): Promise<RentalAssetStatusHistory[]>;
   upsertAsset(asset: RentalAsset, uniqueAttributes?: RentalUniqueAttributeClaim[], statusChange?: AssetStatusHistoryMetadata, expectedBinding?: CategoryWriteBinding,
     reentry?: { tx: TTransaction; ref: AssetReentry }): Promise<void>;
@@ -1433,7 +1436,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         OR (o."membershipSnapshot" ->> 'corporateCustomerName') LIKE ${pattern}
       )` : empty;
     // 仅运单号命中时，限制同单中展现和计数的运单。订单字段命中时保留该单所有符合条件的运单。
-    // 与控制器的事件投影同序。先取同方向、同号的末条，再筛选日期和履约状态。
+    // 与 shipmentPageEvents 同序。同方向、同号且同刻时，实际签收或仓收优先于登记时间和随机 ID。
     const shipmentTypes = query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
       : query.shipment === "return" ? ["customer_handoff", "warehouse_received"] : RENTAL_CARRIER_SHIPMENT_EVENT_TYPES;
     const matchingShipments = query.shipment ? sql`SELECT * FROM (
@@ -1441,10 +1444,11 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         e.type, e."trackingNumber", e."occurredAt"
       FROM rental_carrier_shipment_events e
       WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id AND e.type IN (${join([...shipmentTypes])})
-      ORDER BY e."trackingNumber", (e.type IN ('customer_handoff','warehouse_received')), e."occurredAt" DESC, e."createdAt" DESC, e.id DESC
+      ORDER BY e."trackingNumber", (e.type IN ('customer_handoff','warehouse_received')), e."occurredAt" DESC,
+        (e.type IN ('customer_signed','warehouse_received')) DESC, e."createdAt" DESC, e.id DESC
     ) latest WHERE TRUE
-      ${query.shipmentUpdatedFrom && query.shipmentUpdatedBefore ? sql`AND latest."occurredAt" >= ${new Date(query.shipmentUpdatedFrom)}
-        AND latest."occurredAt" < ${new Date(query.shipmentUpdatedBefore)}` : empty}
+      ${query.shipmentUpdatedFrom && query.shipmentUpdatedBefore ? sql`AND latest."occurredAt" >= ${postgresUtc(new Date(query.shipmentUpdatedFrom))}
+        AND latest."occurredAt" < ${postgresUtc(new Date(query.shipmentUpdatedBefore))}` : empty}
       ${pattern ? sql`AND (${orderMatches} OR latest."trackingNumber" LIKE ${pattern})` : empty}` : undefined;
     if (matchingShipments) conditions.push(sql`o."fulfillmentMode" = 'carrier_shipping'`);
     else if (pattern) conditions.push(orderMatches);
@@ -2033,10 +2037,13 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const source = byLocation.get(transfer.fromLocationId);
     const destination = byLocation.get(transfer.toLocationId);
     if (!source || !destination) throw new ConflictException("归还调拨库存台账不完整，不能确认实物转移");
-    const reservations = await this.activeReservations(order.tenantId, client);
-    const reservedAtSource = peakReservedQuantity(reservations
-      .filter(row => row.itemGroupId === transfer.itemGroupId && row.locationId === transfer.fromLocationId),
-      new Date().toISOString(), "9999-12-31T00:00:00.000Z");
+    // 两端余额已锁定。只取本次调拨的数量池，同一时点核对两端预占与在途。
+    const observedAt = new Date();
+    const reservations = await readOrderReservations(client, order.tenantId, workspaceId, observedAt, {
+      itemGroupIds: [transfer.itemGroupId], locationIds
+    });
+    const reservedAt = (locationId: string) => peakReservedQuantity(reservations.filter(row => row.locationId === locationId),
+      observedAt.toISOString(), "9999-12-31T00:00:00.000Z");
     const sourceAfter = source.onHandQuantity - transfer.quantity;
     const destinationAfter = destination.onHandQuantity + transfer.quantity;
     // 实际返还转移不因未来预约不足而拒记；未来承诺由分配异常核对，不能把它当现在的实物。
@@ -2056,10 +2063,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
 
     const operationId = `return_${fingerprint.slice(0, 32)}`;
     const rows = [
-      { kind: "out" as const, locationId: transfer.fromLocationId, before: source.onHandQuantity, after: sourceAfter, reserved: reservedAtSource },
+      { kind: "out" as const, locationId: transfer.fromLocationId, before: source.onHandQuantity, after: sourceAfter,
+        reserved: reservedAt(transfer.fromLocationId) },
       { kind: "in" as const, locationId: transfer.toLocationId, before: destination.onHandQuantity, after: destinationAfter,
-        reserved: peakReservedQuantity(reservations.filter(row => row.itemGroupId === transfer.itemGroupId && row.locationId === transfer.toLocationId),
-          new Date().toISOString(), "9999-12-31T00:00:00.000Z") }
+        reserved: reservedAt(transfer.toLocationId) }
     ];
     for (const entry of rows) {
       await client.rentalStockLedgerEntry.create({ data: {
@@ -2109,9 +2116,11 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     `);
     const balance = rows[0];
     if (!balance) throw new ConflictException(`商品 ${change.itemGroupId} 在网点 ${change.locationId} 没有库存台账，无法记录维修隔离变更`);
-    const reservedQuantity = record?.reservedQuantity ?? peakReservedQuantity((await this.activeReservations(tenantId, client))
-      .filter(row => row.itemGroupId === change.itemGroupId && row.locationId === change.locationId),
-      new Date().toISOString(), "9999-12-31T00:00:00.000Z");
+    const observedAt = record?.recordedAt ?? new Date();
+    const reservedQuantity = record?.reservedQuantity ?? peakReservedQuantity(
+      await readOrderReservations(client, tenantId, workspaceId, observedAt, {
+        itemGroupIds: [change.itemGroupId], locationIds: [change.locationId]
+      }), observedAt.toISOString(), "9999-12-31T00:00:00.000Z");
     const nextMaintenance = balance.maintenanceQuantity + delta;
     if (nextMaintenance < 0) throw new ConflictException("库存维修隔离量不足，不能恢复可租数量");
     // 整批恢复也不能从同池清洁工单尚未验收的份额中借用隔离余额。
@@ -2186,6 +2195,34 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return readInventoryReservations(client, tenantId, workspaceId, now);
   }
 
+  /** 配货按实际地点、型号合池读取余额和订单预占。管控及调拨由同事务内的原候选读口提供。 */
+  async readAllocationSupply(tenantId: string, tx: TTransaction,
+    pools: readonly (InventoryLockTarget & PartnerPool)[]): Promise<Pick<RentalAvailabilitySnapshot, "stocks" | "reservations">> {
+    const identity = structuredClone(this.contacts.getRequestIdentity());
+    const locations = structuredClone(this.contacts.getRequestLocationIds());
+    const workspaceId = await this.contacts.resolveWorkspaceId(tx, tenantId);
+    if (!identity?.userId || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId || identity.isSaasAdmin)
+      throw new ForbiddenException("配货缺少当前经营空间");
+    if (locations && pools.some(pool => !locations.includes(pool.locationId)))
+      throw new ForbiddenException("配货库存地点不可访问");
+    const at = new Date();
+    const stocks: RentalAvailabilitySnapshot["stocks"] = [];
+    const quantities = pools.filter(row => row.inventoryMode === RentalInventoryMode.Quantity || row.inventoryMode === RentalInventoryMode.Consumable);
+    for (const [locationId, groups] of inventoryPoolsByLocation(quantities)) {
+      const ids = [...groups];
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const { balances } = await readStockBalanceEvidence(tx, tenantId, workspaceId, locationId, ids.slice(offset, offset + 100), at);
+        // 只交付有据余额。配货逐个原需求池检查，缺余额和缺证均须待核，不能补成零库存。
+        for (const { itemGroupId, onHandQuantity, maintenanceQuantity } of balances)
+          stocks.push({ itemGroupId, locationId, onHandQuantity, maintenanceQuantity });
+      }
+    }
+    const reservations = await readOrderReservations(tx, tenantId, workspaceId, at, { pools });
+    if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds()))
+      throw new ForbiddenException("配货期间身份或经营范围已变化");
+    return { stocks, reservations };
+  }
+
   /** 按原权益和经营范围读取同一快照。候补不新增库存锁或预占。 */
   observeWaitlistSupply<T>(tenantId: string, workspaceId: string, observe: (tx: TTransaction) => Promise<T>) {
     return this.store.$transaction(async tx => {
@@ -2197,30 +2234,34 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }, { isolationLevel: "RepeatableRead" });
   }
 
-  /** Availability needs complete facts, not a silently truncated inventory.
-   * Read one requested location/dependency set, include a sentinel and refuse
-   * overflow. The original expiry/buffer/overdue rules remain unchanged. */
+  /** 限本次地点及依赖池。实收释放会同时更新预占、处置和余额，独立读也须观察同一份快照。
+   * 候补和事务内观察沿调用方原事务，超过上限时拒绝使用部分事实。 */
   async readAvailabilitySnapshot(tenantId: string, workspaceId: string, value: RentalAvailabilitySnapshotQuery, tx?: TTransaction,
     waitlist?: WaitlistStockRead): Promise<RentalAvailabilitySnapshot> {
     if (tx !== undefined && (!tx || '$transaction' in tx)) throw new ServiceUnavailableException('库存事务读取不可用');
-    const client = tx ?? this.store;
     const query = structuredClone(value), id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u;
     if (!query || typeof query !== 'object' || Array.isArray(query)
       || Object.keys(query).length !== 2 || typeof query.locationId !== 'string' || !id.test(query.locationId)
       || !Array.isArray(query.itemGroupIds) || !query.itemGroupIds.length || query.itemGroupIds.length > 100
       || Array.from(query.itemGroupIds).some(value => typeof value !== 'string' || !id.test(value))
       || new Set(query.itemGroupIds).size !== query.itemGroupIds.length) throw new BadRequestException('库存只读查询参数无效');
+    if (!tx) {
+      if (waitlist) throw new ForbiddenException("候补库存必须在原事务内按同一履约地点读取");
+      return this.store.$transaction(client => this.readAvailabilitySnapshot(tenantId, workspaceId, query, client),
+        { isolationLevel: "RepeatableRead" });
+    }
+    const client = tx;
     const identity = structuredClone(this.contacts.getRequestIdentity());
     // Original Guard uses isPlatformAdmin for a tenant administrator. It is not
     // SaaS and supplies no scope on its own; all current scope checks still apply.
     if (!identity?.userId || identity.tenantId !== tenantId || identity.isSaasAdmin
       || identity.workspaceId !== workspaceId || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取缺少当前经营空间');
-    const locations = this.contacts.getRequestLocationIds();
+    const locations = structuredClone(this.contacts.getRequestLocationIds());
     if (locations !== undefined && !locations.includes(query.locationId)) throw new ForbiddenException('库存地点不可访问');
     const where = { tenantId, workspaceId, locationId: query.locationId, itemGroupId: { in: query.itemGroupIds } };
     const groupIds = new Set(query.itemGroupIds);
-    if (waitlist && (!tx || [waitlist, ...waitlist.additional ?? []].some(row => row.fulfillmentLocationId !== query.locationId)
+    if (waitlist && ([waitlist, ...waitlist.additional ?? []].some(row => row.fulfillmentLocationId !== query.locationId)
       || waitlist.stockIds?.some(id => !groupIds.has(id)) || waitlist.consumableIds?.some(id => !groupIds.has(id))))
       throw new ForbiddenException("候补库存必须在原事务内按同一履约地点读取");
     const stockIds = new Set(waitlist?.stockIds);
@@ -2236,10 +2277,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       assetGroups.length ? client.rentalAsset.findMany({ where: { ...where, itemGroupId: { in: assetGroups } },
         select: { id: true, tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, status: true },
         orderBy: { id: 'asc' }, take: AVAILABILITY_FACT_LIMIT + 1 }) : [],
-      waitlist ? readWaitlistBalances(client, tenantId, workspaceId, query.locationId, waitlist.stockIds ?? query.itemGroupIds, at)
-        : client.rentalStockBalance.findMany({ where,
-          select: { tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, onHandQuantity: true, maintenanceQuantity: true },
-          orderBy: { id: 'asc' }, take: AVAILABILITY_FACT_LIMIT + 1 })
+      readWaitlistBalances(client, tenantId, workspaceId, query.locationId, waitlist?.stockIds ?? query.itemGroupIds, at)
     ]);
     if ([reservations, currentAssets, stocks].some(rows => rows.length > AVAILABILITY_FACT_LIMIT))
       throw new ServiceUnavailableException('库存事实超出只读上限，不能按部分事实计算可用量');
@@ -2269,44 +2307,53 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
-    if (waitlist && (reservations.some(row => row.quantity <= 0 || row.releasedQuantity < 0
-      || row.releasedQuantity > row.quantity || row.startAt >= row.endAt)
-      || stocks.some(row => row.maintenanceQuantity < 0 || row.maintenanceQuantity > row.onHandQuantity)))
-      throw new ServiceUnavailableException("候补库存数量或原占用时段需要核对");
+    if (reservations.some(row => row.quantity <= 0 || row.releasedQuantity < 0
+      || row.releasedQuantity > row.quantity || row.startAt >= row.endAt))
+      throw new ServiceUnavailableException("库存数量或原占用时段需要核对");
     const waitlistHolds = waitlist && new Map<string, WaitlistHold>();
     if (waitlistHolds) {
       for (const stock of stocks) {
-        if (stock.maintenanceQuantity > 0 && "turnaround" in stock) waitlistHolds.set(stock.itemGroupId, {
+        if (stock.maintenanceQuantity > 0) waitlistHolds.set(stock.itemGroupId, {
           locationId: stock.locationId, turnaround: stock.turnaround, partialCleaning: stock.partialCleaning
         });
       }
-      // 仅汇总当前范围内已排除的实物。恢复限制用于解释缺口，不能当成新的预占再扣一次。
-      const held = await readWaitlistAssetHolds(client, tenantId, workspaceId, assets.map(row => row.id), at);
-      const excluded = new Map(held.map(row => [row.id, row]));
-      assets = assets.filter(asset => {
-        const hold = excluded.get(asset.id);
-        if (!hold) return true;
-        const prior = waitlistHolds.get(asset.itemGroupId);
-        if (!prior || hold.turnaround) waitlistHolds.set(asset.itemGroupId, {
-          locationId: asset.locationId, turnaround: hold.turnaround, partialCleaning: false
-        });
-        return false;
-      });
     }
-    const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
+    // 同批不同归还地点或档期可禁用不同实物。单件限制随本件保留到合作供给筛选后，再解释本方案缺口。
+    const held = await readWaitlistAssetHolds(client, tenantId, workspaceId, assets.map(row => row.id), at);
+    const excluded = new Map<string, WaitlistAssetHold>();
+    for (const row of held) {
+      if (row.turnaround) excluded.set(row.id, "turnaround");
+      else excluded.set(row.id, row.held ? "restricted" : "missingAssignment");
+    }
+    const controlIds: string[] = [];
+    const units = assets.map(({ id, itemGroupId, locationId, status }) => {
+      const waitlistHold = excluded.get(id);
+      // 原分配缺证时，重叠的管控或调拨仍能独立证明这个档期不可租。
+      if (!waitlistHold || waitlist && waitlistHold === "missingAssignment") controlIds.push(id);
+      return { id, itemGroupId, locationId, status: lower<RentalAssetStatus>(status), ...(waitlistHold && { waitlistHold }) };
+    });
+    const eligible = held.length ? units.filter(unit => !unit.waitlistHold) : units;
+    const controls = await readAssetControlReservations(client, tenantId, workspaceId, controlIds);
     const supply = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
-      assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId,
-        status: lower<RentalAssetStatus>(row.status) })), controls, reservations, at, AVAILABILITY_FACT_LIMIT);
-    const loads = supply ?? await readReservationLoads(client, tenantId, workspaceId, at, reservations);
-    if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
+      eligible, controls, reservations, at, AVAILABILITY_FACT_LIMIT);
+    // 候补已有同次查货的原分配。其它只读入口只补当前有单件的池，分批回收仍按原预占拆开。
+    const serialGroups = new Set(eligible.map(unit => unit.itemGroupId));
+    const visible = new Set(eligible.map(unit => unit.id));
+    const [loads, assignments] = supply ? [supply, supply.byReservation] as const : await Promise.all([
+      readReservationLoads(client, tenantId, workspaceId, at, reservations),
+      readReservationAssetIds(client, tenantId, workspaceId, reservations.filter(row => serialGroups.has(row.itemGroupId)), AVAILABILITY_FACT_LIMIT)
+    ]);
+    if (await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId
+      || !isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds()))
       throw new ForbiddenException('库存读取身份或范围变化');
     return { ...(supply && { waitlistCapacity: supply.capacity, waitlistAlternatives: supply.additional, waitlistHolds }),
-      reservations: [...reservations.flatMap(row => reservationPeriods(row, at, loads).map(({ quantity, period }) => ({
+      reservations: [...reservations.flatMap(row => reservationPeriods(row, at, loads, assignments.get(row.id)).map(({ quantity, period, assetIds }) => ({
         itemGroupId: row.itemGroupId, locationId: row.locationId, quantity, ...period,
+        ...(assetIds.length && { assetIds: assetIds.filter(id => visible.has(id)) }),
         ...(supply && quantity > 0 && (row.status === "FULFILLED" || supply.inTransit.has(row.order.id))
           ? { awaitingReturn: true as const } : {})
       }))), ...controls],
-      assets: assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId, status: lower<RentalAssetStatus>(row.status) })),
+      assets: waitlist ? units : eligible,
       stocks: stocks.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
         onHandQuantity: row.onHandQuantity, maintenanceQuantity: row.maintenanceQuantity })) };
   }
@@ -2399,16 +2446,17 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       ...(ownScope ? { id: { in: ownAssetIds ?? [] } } : {}) };
   }
 
-  async listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[]): Promise<RentalAsset[]> {
+  async listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[], pools?: readonly PartnerPool[]): Promise<RentalAsset[]> {
     // 签收会同时迁移地点并结束在途；资产与限制须来自同一快照，避免拼出旧地点的空闲车辆。
-    if (assetIds?.length === 0) return [];
-    if (!tx) return this.store.$transaction(client => this.listAssets(tenantId, client, assetIds), { isolationLevel: "RepeatableRead" });
+    if (assetIds?.length === 0 || pools?.length === 0) return [];
+    if (!tx) return this.store.$transaction(client => this.listAssets(tenantId, client, assetIds, pools), { isolationLevel: "RepeatableRead" });
     const client = tx ?? this.store;
     const workspaceId = await this.contacts.resolveWorkspaceId(client, tenantId);
     const selected = assetIds && [...new Set(assetIds)];
     const visible = await this.assetVisibilityWhere(client, tenantId, workspaceId, selected);
     const rows = await client.rentalAsset.findMany({
-      where: { tenantId, workspaceId, ...visible, ...(selected && { AND: { id: { in: selected } } }) },
+      where: { tenantId, workspaceId, ...visible, ...(pools && inventoryPoolWhere(pools)),
+        ...(selected && { AND: { id: { in: selected } } }) },
       include: { itemGroup: { select: { code: true, name: true } }, location: { select: { name: true } } },
       orderBy: { createdAt: "desc" }
     });

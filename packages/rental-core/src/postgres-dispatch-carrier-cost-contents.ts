@@ -5,7 +5,7 @@ import { z } from "zod";
 import { assetProfileId as id } from "./asset-operating-profile";
 import { dispatchMetadata } from "./postgres-dispatch-source";
 import { requestFingerprint } from "./postgres-idempotency";
-import { readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
+import { readCarrierParcelContents, type CarrierParcelEvent } from "./postgres-carrier-parcel-contents";
 import { dispatchCostBasis, type DispatchCostBasis } from "./transport-dispatch-costs";
 import type { DispatchActor, DispatchTx } from "./transport-dispatch-access";
 
@@ -21,14 +21,14 @@ interface Receipt {
   allocations: unknown; dispositions: unknown; allocationOverflow: boolean; dispositionOverflow: boolean;
 }
 
-export async function readDispatchCarrierCostContents(tx: DispatchTx, actor: DispatchActor,
-  source: DispatchCostBasis): Promise<DispatchCostBasis> {
+export async function readDispatchCarrierCostContents(tx: Pick<DispatchTx, "$queryRaw">, actor: DispatchActor,
+  source: DispatchCostBasis, start: CarrierParcelEvent): Promise<DispatchCostBasis> {
   if (source.task.kind !== "carrier" || !source.task.contentsVersion) return source;
   const task = source.task;
-  const event = await tx.rentalCarrierShipmentEvent.findFirst({ where: { tenantId: actor.tenantId,
-    workspaceId: actor.workspaceId, orderId: task.orderId, id: task.eventId } });
-  if (event && (event.type === "outbound_dispatched" || event.type === "customer_handoff")) {
-    const original = (await readCarrierParcelContents(tx, actor, [event])).get(event.id);
+  if (start.tenantId !== actor.tenantId || start.workspaceId !== actor.workspaceId || start.orderId !== task.orderId
+    || new Date(start.occurredAt).getTime() !== Date.parse(source.startedAt)) return source;
+  const original = (await readCarrierParcelContents(tx, actor, [start])).get(start.id);
+  if (start.id === task.eventId) {
     if (!original) return source;
     const { contents, receiptId } = original;
     if (contents.locationId !== source.locationId) return source;
@@ -36,7 +36,7 @@ export async function readDispatchCarrierCostContents(tx: DispatchTx, actor: Dis
       key: JSON.stringify([task.orderId, allocationId]), orderId: task.orderId, locationId: contents.locationId,
       loadedAt: source.startedAt, unloadedAt: source.throughAt }));
     const parcelManifest = { version: contents.version, direction: contents.direction,
-      eventId: event.id, receiptId, recordedAt: contents.recordedAt, hash: contents.hash };
+      eventId: start.id, receiptId, recordedAt: contents.recordedAt, hash: contents.hash };
     const basis = { ...source, goods, parcelManifest, gaps: [] };
     return dispatchCostBasis.parse({ ...basis, hash: requestFingerprint(basis) });
   }
@@ -163,8 +163,21 @@ export async function readDispatchCarrierCostContents(tx: DispatchTx, actor: Dis
   if (!goods.length) return source;
   const assets = goods.filter(item => item.assetId);
   if (new Set(assets.map(item => item.assetId)).size !== assets.length) return unavailable("parcel_contents_conflict");
+  // 只比对同一方向已冻结的清单。旧件仍由本次检查独立证明，缺项不能借起点清单补成实收。
+  const direction = pickup ? "outbound" as const : "collection" as const;
+  if (original) {
+    const { contents } = original;
+    const expected = new Map(contents.items.map(item => [item.allocationId, item]));
+    if (contents.locationId !== source.locationId || contents.direction !== direction
+      || complete && expected.size !== goods.length) return unavailable("parcel_contents_conflict");
+    for (const item of goods) {
+      const sent = item.allocationId && expected.get(item.allocationId);
+      if (!sent || sent.orderLineId !== item.orderLineId || sent.itemGroupId !== item.itemGroupId || sent.assetId !== item.assetId
+        || item.quantity > sent.quantity || complete && item.quantity !== sent.quantity) return unavailable("parcel_contents_conflict");
+    }
+  }
   goods.sort((a,b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-  const parcelContents = { version: "carrier-handover-1" as const, direction: pickup ? "outbound" as const : "collection" as const,
+  const parcelContents = { version: "carrier-handover-1" as const, direction,
     eventId: task.eventId, receiptId: row.receiptId, inspectionId: row.inspectionId, inspectedAt: row.inspectedAt, complete };
   const basis = { ...source, goods, parcelContents, gaps: complete ? [] : ["parcel_contents_partial"] };
   return dispatchCostBasis.parse({ ...basis, hash: requestFingerprint({ basis, requestHash: row.requestHash,

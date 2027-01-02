@@ -34,6 +34,8 @@ import {
   type ClientFeeResponseReceipt,
   type ClientFeeResponseRequest,
   type ClientFeeResponseResult,
+  type ClientFundingBalance,
+  type ClientFundingEvent,
   type ClientMiniProgramPaymentIntentRequest,
   type ClientMyOrdersQuery,
   type ClientMyOrdersResponse,
@@ -71,6 +73,7 @@ import {
   RentalCoreOrderStatus,
   type CreateRentalOrderRequest,
   type CustomerMembershipPlanAssignment,
+  type RentalFundingEvent,
   type RentalOrder,
   type RentalPaymentMethod,
   type RentalQuoteRequest,
@@ -146,6 +149,18 @@ function readWebsiteJsonList(value: unknown, required: string[]): Array<Record<s
     if (required.every((key) => entry[key])) out.push(entry);
   }
   return out.length ? out : undefined;
+}
+
+/** 线下凭证、自由填写的原因和内部操作号只供原经办端核账。旧版客户仍按支付单号核对到账。 */
+function clientFundingEvent(context: ClientRequestContext, orderId: string, event: RentalFundingEvent): ClientFundingEvent {
+  if (event.tenantId !== context.tenantId || event.workspaceId !== context.workspaceId || event.orderId !== orderId)
+    throw new NotFoundException("订单不存在");
+  const { instrument, action, amount, balanceAfter, provider, at } = event;
+  const posted = instrument === "rental" && action === "initiate"
+    && (provider === "alipay" || provider === "wechat_pay" || provider === "stripe")
+    && /^payment:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(event.idempotencyKey);
+  return { orderId, instrument, action, amount, balanceAfter, provider, at,
+    ...(posted && { idempotencyKey: event.idempotencyKey }) };
 }
 
 export class ClientApiService {
@@ -2115,9 +2130,13 @@ export class ClientApiService {
     return { order: this.orderView(outcome.result.order), extension: outcome.result.extension, replayed: outcome.replayed };
   }
 
-  async funding(context: ClientRequestContext, orderId: string) {
+  async funding(context: ClientRequestContext, orderId: string): Promise<ClientFundingBalance> {
     await this.assertClientOrder(context, orderId);
-    return this.fundingService.listEvents(context.tenantId, context.workspaceId, orderId);
+    const result = await this.fundingService.listEvents(context.tenantId, context.workspaceId, orderId);
+    if (result.orderId !== orderId) throw new NotFoundException("订单不存在");
+    const { balanceBasis, simulationAllowed, rental, deposit, preauthorization, events } = result;
+    return { orderId, balanceBasis, simulationAllowed, rental, deposit, preauthorization,
+      events: events.map(event => clientFundingEvent(context, orderId, event)) };
   }
 
   async simulateFunding(context: ClientRequestContext, orderId: string, input: ClientPaymentSimulationRequest, requestContext?: ClientOrderRequestContext) {
@@ -2128,10 +2147,11 @@ export class ClientApiService {
     const needsMethod = ["initiate", "append", "refund", "fail"].includes(input.action);
     const paymentMethod = needsMethod ? parseRentalOfflinePaymentMethod(input.paymentMethod) : undefined;
     // 模拟请求逐字段投影，不能把调用方附带的 Provider/已核验标志带入内部入账口。
-    return this.fundingService.recordEvent(context.tenantId, context.workspaceId, orderId, {
+    const event = await this.fundingService.recordEvent(context.tenantId, context.workspaceId, orderId, {
       instrument: input.instrument, action: input.action, amount: input.amount, reason: input.reason,
       failureCode: input.failureCode, idempotencyKey: key, paymentMethod
     }, `client:${context.customerId}`);
+    return clientFundingEvent(context, orderId, event);
   }
 
   async createPaymentIntent(context: ClientRequestContext, orderId: string, input: ClientPaymentIntentRequest) {

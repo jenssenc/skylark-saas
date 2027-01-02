@@ -1,7 +1,7 @@
 import { themeBehavior } from "../../core/theme-behavior";
 import { captureWaitlist, waitlist } from "../../api/waitlist";
 import { cancelledSearchDemand, orderSourceFacts } from "../waitlist/order-source";
-import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemsResponse, ClientFulfillmentView, ClientOrderView, RentalFundingBalance, RentalOrderExtension } from "@rental-os/shared";
+import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemsResponse, ClientFulfillmentView, ClientOrderView, ClientFundingBalance, RentalOrderExtension } from "@rental-os/shared";
 import { cancelOrder, fetchFeeItems, fetchFulfillment, fetchFunding, fetchOrder, listExtensions, previewCancellation, readCancellationReceipt, readFeeResponseReceipt, respondToFee, readBookingHostCapabilities } from "../../api/orders";
 import { captureCancellation } from "./cancellation";
 import { captureFeeResponse, pendingFeeResponses } from "./fee-response";
@@ -45,7 +45,7 @@ interface OrderData {
   sourceRepeat: boolean;
   serviceName: string;
   order?: ClientOrderView | null;
-  funding?: RentalFundingBalance | null;
+  funding?: ClientFundingBalance | null;
   fulfillment?: ClientFulfillmentView | null;
   extensions: Array<{ id: string; label: string; period: string; amount: number; status: string; tone: string }>;
   presentation?: OrderPresentation | null;
@@ -705,7 +705,7 @@ Page({
 
   render(
     order: ClientOrderView,
-    funding: RentalFundingBalance | undefined,
+    funding: ClientFundingBalance | undefined,
     fulfillment: ClientFulfillmentView | undefined,
     extensions: RentalOrderExtension[],
     fees: Partial<Pick<ClientFeeItemsResponse, "items" | "resolvedItems" | "pendingCount">> & { available: boolean; loadError: string },

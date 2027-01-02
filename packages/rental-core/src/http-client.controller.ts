@@ -612,11 +612,13 @@ export class ClientApiController {
   }
 
   @Get("orders/:id/funding")
+  @Header("Cache-Control", "private, no-store")
   funding(@Req() req: ClientRequest, @Param("id") id: string) {
     return this.api.funding(currentClient(req), id);
   }
 
   @Post("orders/:id/funding/simulate")
+  @Header("Cache-Control", "private, no-store")
   @HttpCode(201)
   simulateFunding(@Req() req: ClientRequest, @Param("id") id: string, @Body() body: ClientPaymentSimulationRequestDto) {
     return this.api.simulateFunding(currentClient(req), id, body, req);

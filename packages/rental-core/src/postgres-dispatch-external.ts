@@ -1,5 +1,6 @@
 /** 运输外部观察先核原范围和原绑定，调用后再核同一来源。网络等待位于业务事务之外，查询结果只作原件证据。 */
 import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
+import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -54,13 +55,27 @@ export function dispatchExternalAvailability(value: DispatchAdapterAvailability)
 export class DispatchProviderTimeout extends Error {}
 /** 固定一次只读调用预算。迟到结果失去本次消费权，unknown 后仍只查原号。 */
 export async function dispatchProviderRead<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController();
+  const controller = new AbortController(), deadline = performance.now() + 5000;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const assertPending = () => {
+    controller.signal.throwIfAborted();
+    if (performance.now() >= deadline) {
+      const error = new DispatchProviderTimeout();
+      controller.abort(error);
+      throw error;
+    }
+  };
   try {
-    return await Promise.race([Promise.resolve().then(() => read(controller.signal)), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { reject(new DispatchProviderTimeout()); controller.abort(); }, 5000);
-    })]);
-  } finally { if (timer) clearTimeout(timer); controller.abort(); }
+    const result = await Promise.race([new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new DispatchProviderTimeout();
+        reject(error); controller.abort(error);
+      }, Math.max(0, deadline - performance.now()));
+    }), Promise.resolve().then(() => { assertPending(); return read(controller.signal); })]);
+    // 事件循环阻塞时，完成微任务可能先于 timer；仍须在进入原对象事务或消费观察前核同一截止。
+    assertPending();
+    return result;
+  } finally { if (timer !== undefined) clearTimeout(timer); controller.abort(); }
 }
 
 function assertScope(value: DispatchExternalScope, scope: DispatchExternalScope) {

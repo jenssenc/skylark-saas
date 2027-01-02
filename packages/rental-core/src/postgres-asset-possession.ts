@@ -3,10 +3,10 @@ import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import type { CarrierPossessionEvent } from "./asset-possession";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
+import { carrierParcelEvidence } from "./postgres-dispatch-occupancy";
 
-const carrierEvent = z.object({ id: assetProfileId, type: z.enum(["customer_signed", "customer_handoff"]), at: z.date(),
-  evidence: z.unknown() });
-const carrierProof = z.array(assetProfileId).min(1).max(50);
+const carrierEvent = z.object({ id: assetProfileId, type: z.enum(["outbound_dispatched", "customer_signed", "customer_handoff"]),
+  at: z.date(), verified: z.boolean() });
 // 归还批号允许业务原文，实物身份由原预占、分配与处置键共同核对。
 export const returnBatchKey = z.string().min(1).max(191);
 const stockReturn = z.object({ id: assetProfileId, allocationId: assetProfileId, receivedAt: z.date(), recordedAt: z.date(),
@@ -47,16 +47,22 @@ export function decodePossessionJson(input: unknown): unknown {
   if (typeof input !== "string") return input;
   try { return JSON.parse(input); } catch { return null; }
 }
+
+/** 领取与分批归还沿同一方向的原运单核对。客户交寄结束占有，仓库验收另由库存读口判定。 */
 export async function readCarrierPossessionEvents(tx: RentalCoreFactTransaction, tenantId: string, workspaceId: string, orderId: string):
   Promise<CarrierPossessionEvent[] | null> {
   const rows = await tx.$queryRaw<unknown[]>(sql`
-    SELECT id,type,"occurredAt" AS at,
-      CASE WHEN OCTET_LENGTH(CAST("evidenceFileAssetIds" AS TEXT))<=16384 THEN "evidenceFileAssetIds" ELSE NULL END AS evidence
-    FROM rental_carrier_shipment_events
+    SELECT id,type,"occurredAt" AS at,${carrierParcelEvidence} AS verified
+    FROM rental_carrier_shipment_events e
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
-      AND type IN ('customer_signed','customer_handoff') ORDER BY "occurredAt",id LIMIT 3`);
+      AND type IN ('outbound_dispatched','customer_signed','customer_handoff') ORDER BY "occurredAt",id LIMIT 4`);
   const parsed = z.array(carrierEvent).max(3).safeParse(rows);
-  return parsed.success ? parsed.data.map(row => ({
-    id: row.id, type: row.type, at: row.at.toISOString(), verified: carrierProof.safeParse(decodePossessionJson(row.evidence)).success
-  })) : null;
+  if (!parsed.success) return null;
+  const events: CarrierPossessionEvent[] = [];
+  for (const { id, type, at, verified } of parsed.data) {
+    if (type === "outbound_dispatched") {
+      if (!verified) return null;
+    } else events.push({ id, type, at: at.toISOString(), verified });
+  }
+  return events;
 }

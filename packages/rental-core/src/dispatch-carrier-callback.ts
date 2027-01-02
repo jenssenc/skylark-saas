@@ -9,7 +9,7 @@ import { assertRentalBusinessOperationAccessAfterLock, assertRentalBusinessOrder
   hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchClock } from "./postgres-dispatch-storage";
-import { readDispatchCarrierEvidence, readDispatchOrigin } from "./postgres-dispatch-source";
+import { readDispatchCarrierEvidence, verifyDispatchOriginAccess } from "./postgres-dispatch-source";
 import { dispatchCarrierBinding, dispatchExternalAvailability, dispatchProviderRead, DispatchProviderTimeout } from "./postgres-dispatch-external";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchCarrierAdapter, DispatchCarrierCallbackAuthority, DispatchCarrierCallbackRequest,
@@ -166,7 +166,7 @@ export async function receiveDispatchCarrierCallback(services: CallbackServices,
 /** 按原收据或供应方事件号核持久原件，缺响应仍可恢复。歧义保留待核，读取独立于供应方当前可用性。 */
 export async function readDispatchCarrierCallback(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
   input: DispatchCarrierCallbackLookup): Promise<DispatchCarrierCallbackResult> {
-  await readDispatchOrigin(tx, actor, services, { kind: "carrier", orderId: input.orderId });
+  await verifyDispatchOriginAccess(tx, actor, services, { kind: "carrier", orderId: input.orderId });
   const key = "receiptId" in input ? { idempotencyKey: input.receiptId } : { AND: [
     { response: { path: ["source", "provider"], equals: input.provider } },
     { response: { path: ["source", "direction"], equals: input.direction } },
@@ -189,5 +189,7 @@ export async function readDispatchCarrierCallback(tx: DispatchTx, actor: Dispatc
     || Date.parse(stored.receipt.receivedAt) < Date.parse(stored.source.event.occurredAt)
     || Date.parse(stored.receipt.receivedAt) > Date.parse(observedAt))
     throw new ServiceUnavailableException("原承运回执的来源或收据不完整，请核对原事件号");
+  // 当前原单两端已核权，历史回执还须覆盖验签入账时该方向的原地点。
+  actor.site(stored.source.locationId);
   return { ...stored.receipt, event: stored.source.event };
 }

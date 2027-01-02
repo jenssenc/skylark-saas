@@ -1,5 +1,6 @@
 /** 原承运里程碑、在途占用与计租窗口规则；事件写入、当前授权及库存事务由原调用者处理。 */
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, type RentalCarrierShipmentEventType, type RentalOrder, type RentalOrderListQuery, type RentalOrderPage } from "./contracts";
+import { serializedOccupancyBounds, type SerializedOccupancy } from "./occupancy";
 
 export interface CarrierShipmentTimelineFact {
   type: RentalCarrierShipmentEventType;
@@ -53,6 +54,17 @@ export function shipmentBillingStage(events: readonly ShipmentPageEvent[], actua
   return carrierBillableWindow({ signedAt: signed.occurredAt, handoffAt: handoff.occurredAt }) ? "stopped" : undefined;
 }
 
+/** 只在已核原里程碑后对照订单。交寄可以止租，实物回库仍要等同一退件的仓收和订单一起生效。 */
+export function carrierHandoverMatchesOrder(order: {
+  status: string; actualRentalStartAt: Date | null; carrierRentalDueAt: Date | null;
+}, received: boolean) {
+  const status = order.status.toLowerCase();
+  if (!order.actualRentalStartAt) return !received && !order.carrierRentalDueAt && status === "ready_for_pickup";
+  if (!Number.isFinite(order.actualRentalStartAt.getTime())
+    || order.carrierRentalDueAt && !(order.actualRentalStartAt < order.carrierRentalDueAt)) return false;
+  return received ? status === "settling" || status === "completed" : status === "renting" || status === "return_inspection";
+}
+
 /** 与 queryOrders 的订单字段匹配一致。仅命中运单号时，同单其它号码不出现在结果中。 */
 function matchesOrder(order: RentalOrder, keyword: string) {
   return [order.orderNo, order.customerName, order.payerSubjectCustomerId, order.membershipSnapshot?.corporateCustomerName]
@@ -83,7 +95,11 @@ export function shipmentPageEvents(
   const period = window && { from: Date.parse(window.from), before: Date.parse(window.before) };
   const matches = new Map<string, boolean>();
   const shipments: NonNullable<RentalOrderPage["shipments"]> = [];
-  for (const { orderId, type, occurredAt, trackingNumber, carrierName } of rows) {
+  // 发运与签收、交寄与仓收允许同刻。与 queryOrders 一致，先看实际交接，再沿用原登记顺序。
+  const received = (row: ShipmentPageEvent) => row.type === "customer_signed" || row.type === "warehouse_received";
+  const latestFirst = [...rows].sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime()
+    || Number(received(b)) - Number(received(a)));
+  for (const { orderId, type, occurredAt, trackingNumber, carrierName } of latestFirst) {
     if (!stages.has(orderId)) continue;
     const eventType = RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.find(value => value === type);
     if (!eventType) continue;
@@ -114,27 +130,39 @@ export function carrierShipmentInventoryMutationBlocked(events: Array<{ type: st
     && !events.some((event) => event.type === "warehouse_received");
 }
 
-/**
- * After shifting a shipped rental to its real signature time, ensure its locked assets do not
- * consume the last units promised to later, not-yet-allocated orders.
- */
+/** 签收平移租期后，只比较与本单重叠的原预占。旧调用缺时段时仍按全部同时占用核对。 */
 export function carrierSerializedCapacityConflict(input: {
   eligibleAssetIds: string[];
   currentOrderAssetIds: string[];
-  overlappingReservations: Array<{ quantity: number; assetIds?: string[] }>;
+  overlappingReservations: Array<{ quantity: number; assetIds?: string[]; startAt?: string; endAt?: string }>;
 }): boolean {
-  const committedElsewhere = new Set(input.currentOrderAssetIds);
-  let unassignedDemand = 0;
-  for (const reservation of input.overlappingReservations) {
-    const assigned = new Set(reservation.assetIds ?? []);
-    for (const assetId of assigned) {
-      if (committedElsewhere.has(assetId)) return true;
-      committedElsewhere.add(assetId);
-    }
-    unassignedDemand += Math.max(0, reservation.quantity - assigned.size);
+  const locked = new Set(input.currentOrderAssetIds);
+  const alternatives = new Set(input.eligibleAssetIds.filter(id => !locked.has(id)));
+  if (locked.size !== input.currentOrderAssetIds.length) return true;
+  const holds: SerializedOccupancy[] = [];
+  for (const { quantity, assetIds = [], startAt, endAt } of input.overlappingReservations) {
+    if (!Number.isSafeInteger(quantity) || quantity < assetIds.length) return true;
+    if (!quantity) continue;
+    const start = startAt === undefined ? -Infinity : timestamp(startAt);
+    const end = endAt === undefined ? Infinity : timestamp(endAt);
+    if (!(start < end) || (startAt === undefined) !== (endAt === undefined)) return true;
+    holds.push({ start, end, quantity, assetIds });
   }
-  const alternatives = input.eligibleAssetIds.filter((assetId) => !committedElsewhere.has(assetId)).length;
-  return alternatives < unassignedDemand;
+  const assignedUntil = new Map<string, number>();
+  const competing: SerializedOccupancy[] = [];
+  for (const { start, end, quantity, assetIds = [] } of holds.sort((a, b) => a.start - b.start)) {
+    const units: string[] = [];
+    for (const id of assetIds) {
+      const previous = assignedUntil.get(id);
+      if (locked.has(id) || previous !== undefined && previous > start) return true;
+      assignedUntil.set(id, end);
+      if (alternatives.has(id)) units.push(id);
+    }
+    // 其他订单已有独立机号的份额不挤占本次候选。未落实机号的份额逐笔核完整空档。
+    const required = quantity - assetIds.length + units.length;
+    if (required) competing.push({ start, end, quantity: required, assetIds: units });
+  }
+  return serializedOccupancyBounds(competing).sufficient > alternatives.size;
 }
 
 export interface CarrierRentalOrderWindow {
@@ -188,47 +216,53 @@ export function carrierShipmentEventError(input: CarrierShipmentEventAttempt): s
   if (!Number.isFinite(occurredAt)) return "里程碑发生时间无效";
   if (!Number.isFinite(now) || occurredAt > now) return "里程碑发生时间不能晚于当前时间";
 
-  const events = [...input.events].sort((a, b) => timestamp(a.occurredAt) - timestamp(b.occurredAt));
-  if (events.some((row) => !Number.isFinite(timestamp(row.occurredAt)))) return "已有承运时间线包含无效时间，必须先人工核对";
-  const first = (type: RentalCarrierShipmentEventType) => events.find((row) => row.type === type);
-  const duplicate = (type: RentalCarrierShipmentEventType) => events.some((row) => row.type === type);
+  // 不能从重复的旧里程碑任选一次，也不能以新登记补过已经发生的断点。同刻交接按业务阶段核对。
+  const events = new Map<RentalCarrierShipmentEventType, number>();
+  for (const row of input.events) {
+    const at = timestamp(row.occurredAt);
+    if (!Number.isFinite(at)) return "已有承运时间线包含无效时间，必须先人工核对";
+    if (!RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.includes(row.type) || events.has(row.type))
+      return "已有承运里程碑重复或类型不明，请先核对原运单";
+    events.set(row.type, at);
+  }
+  const dispatchedAt = events.get("outbound_dispatched"), signedAt = events.get("customer_signed");
+  const handoffAt = events.get("customer_handoff"), receivedAt = events.get("warehouse_received");
+  if (signedAt !== undefined && (dispatchedAt === undefined || signedAt < dispatchedAt)
+    || handoffAt !== undefined && (signedAt === undefined || handoffAt <= signedAt)
+    || receivedAt !== undefined && (handoffAt === undefined || receivedAt < handoffAt))
+    return "已有承运交接缺少前序原件或时序不符，请先核对原运单";
 
   if (input.eventType === "outbound_dispatched") {
     if (input.orderStatus !== "ready_for_pickup") return "只有已完成配货、待交承运商的订单才能登记发出";
-    if (events.length || duplicate("outbound_dispatched")) return "运单发出只能登记一次，且必须是首个承运里程碑";
+    if (events.size) return "运单发出只能登记一次，且必须是首个承运里程碑";
     return undefined;
   }
 
-  const dispatched = first("outbound_dispatched");
-  if (!dispatched) return "缺少已登记的出库发运运单";
-  const dispatchedAt = timestamp(dispatched.occurredAt);
+  if (dispatchedAt === undefined) return "缺少已登记的出库发运运单";
   if (occurredAt < dispatchedAt) return "里程碑时间不能早于运单发出时间";
 
   if (input.eventType === "customer_signed") {
     if (input.orderStatus !== "ready_for_pickup") return "只有待领取订单可以登记客户签收";
-    if (duplicate("customer_signed")) return "客户签收只能登记一次";
+    if (signedAt !== undefined) return "客户签收只能登记一次";
     return undefined;
   }
 
-  const signed = first("customer_signed");
-  if (!signed) return "缺少已核实的客户签收时间，不能登记交寄或仓库验收";
-  const signedAt = timestamp(signed.occurredAt);
+  if (signedAt === undefined) return "缺少已核实的客户签收时间，不能登记交寄或仓库验收";
   if (occurredAt < signedAt) return "后续里程碑时间不能早于客户签收时间";
 
   if (input.eventType === "customer_handoff") {
     if (input.orderStatus !== "renting") return "只有租赁中的订单可以登记客户交寄";
-    if (duplicate("customer_handoff")) return "客户交寄只能登记一次";
+    if (handoffAt !== undefined) return "客户交寄只能登记一次";
     // 与计租、仓库验收和结算共用同一时间窗，避免留下永远无法确认止租的交寄事件。
-    if (!carrierBillableWindow({ signedAt: signed.occurredAt, handoffAt: input.occurredAt }))
+    if (!carrierBillableWindow({ signedAt: new Date(signedAt), handoffAt: input.occurredAt }))
       return "客户退回揽收时间必须晚于签收时间";
     return undefined;
   }
 
-  const handoff = first("customer_handoff");
-  if (!handoff) return "缺少已核实的客户交寄与揽收凭证";
+  if (handoffAt === undefined) return "缺少已核实的客户交寄与揽收凭证";
   if (input.orderStatus !== "renting") return "仓库验收只能发生在订单实物归还前";
-  if (occurredAt < timestamp(handoff.occurredAt)) return "仓库验收时间不能早于客户交寄时间";
-  if (duplicate("warehouse_received")) return "仓库验收只能登记一次";
+  if (occurredAt < handoffAt) return "仓库验收时间不能早于客户交寄时间";
+  if (receivedAt !== undefined) return "仓库验收只能登记一次";
   return undefined;
 }
 

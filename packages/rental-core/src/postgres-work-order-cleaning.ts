@@ -1,7 +1,7 @@
 /** 清洁分批与原工单、归还处置共用一条锁链。原幂等收据提供分次验收依据，恢复还要核对实际库存流水。 */
 import { ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
-import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { empty, join, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { RentalCleaningProgress } from "./contracts";
@@ -12,11 +12,15 @@ import { cleaningNamespace, cleaningOriginal, cleaningProgress, cleaningReleaseK
 type Work = Prisma.RentalWorkOrderGetPayload<{}>;
 type Disposition = Prisma.RentalStockDispositionGetPayload<{}>;
 type Scope = { tenantId: string; workspaceId: string };
+type WorkEvidence = Pick<Work, "id" | "tenantId" | "workspaceId" | "type" | "status" | "dispositionId" | "orderId"
+  | "inspectionId" | "itemGroupId" | "locationId" | "assetId" | "quantity" | "reviewedAt">;
+type DispositionEvidence = Pick<Disposition, "id" | "tenantId" | "workspaceId" | "status" | "orderId" | "inspectionId"
+  | "itemGroupId" | "locationId" | "assetId" | "quantity" | "returnBatchKey" | "receivedAt" | "bufferUntil" | "restoredQuantity" | "restoredAt">;
 type Origin = { work: Work; disposition: Disposition; source: CleaningSource };
 const invalid = () => new ServiceUnavailableException("清洁工单、原处置、分批收据或库存流水不一致，请核对原记录");
 const unavailable = () => new NotFoundException("数量清洁工单或归还处置不在当前授权范围");
 
-function origin(work: Work, disposition: Disposition): Origin {
+function origin<W extends WorkEvidence, D extends DispositionEvidence>(work: W, disposition: D) {
   if (work.type !== "cleaning" || work.assetId || work.quantity <= 1 || disposition.assetId
     || work.dispositionId !== disposition.id || work.tenantId !== disposition.tenantId || work.workspaceId !== disposition.workspaceId
     || work.quantity !== disposition.quantity || work.orderId !== disposition.orderId || work.inspectionId !== disposition.inspectionId
@@ -53,9 +57,13 @@ export async function hasCleaningBatches(tx: Tx, row: Pick<Disposition, "id" | "
 type ReceiptRow = { orderId: string; status: string; idempotencyKey: string; requestHash: string; response: unknown;
   ledgerId: string | null; ledgerTime: Date | null; ledgerKey: string | null; delta: number | null };
 
-async function readBatches(tx: Tx, scope: Scope, works: Work[]) {
+async function readBatches(tx: Pick<Tx, "$queryRaw">, scope: Scope, works: WorkEvidence[], releasedIds?: string[]) {
   const orders = [...new Set(works.map(work => work.orderId))];
   const ids = works.map(work => work.id);
+  // 查货对每处置只核一次原隔离，不能凭同池余额或另一批的释放补证。缺证时保留收据让下方拒绝该次恢复。
+  const isolation = releasedIds ? sql`AND l."sourceDispositionId" IN (
+    SELECT q.id FROM (${quarantineSources(scope, releasedIds)}) q GROUP BY q.id HAVING count(*)=1
+  )` : empty;
   const rows = await tx.$queryRaw<ReceiptRow[]>(sql`SELECT r."orderId", r.status, r."idempotencyKey", r."requestHash", r.response,
       l.id AS "ledgerId", l."createdAt" AS "ledgerTime", l."idempotencyKey" AS "ledgerKey", l."maintenanceDelta" AS delta
     FROM rental_order_idempotency_records r
@@ -68,6 +76,7 @@ async function readBatches(tx: Tx, scope: Scope, works: Work[]) {
       AND l."batchNo"=r.response#>>'{request,source,returnBatchKey}' AND l."entryKind"='single' AND l."operationType"='maintenance_release'
       AND l."quantityDelta"=0 AND l."onHandBefore"=l."onHandAfter" AND l."operationId"=r."idempotencyKey"
       AND l.reason=r.response#>>'{request,input,reason}' AND l."maintenanceQuantity" BETWEEN 0 AND l."onHandAfter"
+      ${isolation}
     WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId} AND r."orderId" IN (${join(orders)})
       AND r.action=${cleaningNamespace} AND r.response#>>'{request,source,workOrderId}' IN (${join(ids)})
       AND r.response#>>'{receipt,status}'='committed'`);
@@ -94,7 +103,8 @@ async function readBatches(tx: Tx, scope: Scope, works: Work[]) {
   return grouped;
 }
 
-function reconcile({ source, work, disposition }: Origin, rows: CleaningOriginal[]) {
+function reconcile({ source, work, disposition }: { source: CleaningSource; work: WorkEvidence; disposition: DispositionEvidence },
+  rows: CleaningOriginal[]) {
   let accepted = 0, restored = 0, last = source.receivedAt;
   let acceptedAt: string | undefined;
   for (const [index, { receipt, request }] of rows.entries()) {
@@ -116,6 +126,31 @@ function reconcile({ source, work, disposition }: Origin, rows: CleaningOriginal
     || restored === source.quantity && disposition.restoredAt?.toISOString() !== last
     || disposition.status === "written_off" && work.status !== "cancelled")) throw invalid();
   return cleaningProgress(source, rows.length, accepted, restored);
+}
+
+/** 库存只核已经发生的分批释放。沿受管的工单读口取原处置，不取人员、工单内容或附件。
+ * 每份释放必须有原收据，不能用当前型号允许新办分批来解释历史。 */
+export async function verifyCleaningStockReleases(tx: Pick<Tx, "rentalWorkOrder" | "$queryRaw">, scope: Scope,
+  locationId: string, expected: ReadonlyMap<string, string>) {
+  if (!expected.size) return;
+  const pool = { ...scope, locationId, assetId: null, itemGroupId: { in: [...new Set(expected.values())] } };
+  const works = await tx.rentalWorkOrder.findMany({
+    where: { ...pool, type: "cleaning", orderId: { not: null }, dispositionId: { in: [...expected.keys()] },
+      // 同处置、同类型只有一个工单。其余关联工单须已经验收，沿原恢复入口的约束。
+      disposition: { is: { ...pool, workOrders: { none: { ...scope, type: { not: "cleaning" }, status: { not: "completed" } } } } } },
+    select: { id: true, tenantId: true, workspaceId: true, type: true, status: true, dispositionId: true, orderId: true,
+      inspectionId: true, itemGroupId: true, locationId: true, assetId: true, quantity: true, reviewedAt: true,
+      disposition: { select: { id: true, tenantId: true, workspaceId: true, status: true, orderId: true, inspectionId: true,
+        itemGroupId: true, locationId: true, assetId: true, quantity: true, returnBatchKey: true, receivedAt: true,
+        bufferUntil: true, restoredQuantity: true, restoredAt: true } } }
+  });
+  if (works.length !== expected.size || new Set(works.map(row => row.dispositionId)).size !== expected.size) throw invalid();
+  const receipts = await readBatches(tx, scope, works, [...expected.keys()]);
+  for (const work of works) {
+    const { disposition } = work;
+    if (!disposition || expected.get(disposition.id) !== work.itemGroupId
+      || !reconcile(origin(work, disposition), receipts.get(work.id) ?? []).restoredQuantity) throw invalid();
+  }
 }
 
 /** 列表按原可见工单分组批读。已走原整批验收的历史工单沿旧恢复入口显示。 */
@@ -162,34 +197,42 @@ export async function verifyCleaningReceipt(tx: Tx, item: Origin, original: Clea
 }
 
 /** 同一预占可能拆出清洁和维修两个处置，只能消费该预占在实收地点确实入账的隔离份额。 */
-async function quarantineOrderNo(tx: Tx, { source, disposition }: Origin) {
-  const { tenantId, workspaceId, itemGroupId, locationId, orderId, returnBatchKey, inspectionId } = source;
-  const rows = await tx.$queryRaw<{ orderNo: string }[]>(sql`
-    SELECT o."orderNo" FROM rental_orders o JOIN rental_reservations r ON r."orderId"=o.id
-      AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."itemGroupId"=${itemGroupId}
+function quarantineSources({ tenantId, workspaceId }: Scope, dispositionIds: string[]) {
+  return sql`
+    SELECT q.id,o."orderNo" FROM rental_stock_dispositions q
+    JOIN rental_orders o ON o.id=q."orderId" AND o."tenantId"=q."tenantId" AND o."workspaceId"=q."workspaceId"
+    JOIN rental_reservations r ON r."orderId"=o.id
+      AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."itemGroupId"=q."itemGroupId"
+      AND starts_with(q."dedupeKey",q."returnBatchKey" || ':' || r.id || ':')
     JOIN rental_stock_ledger_entries l ON l."tenantId"=o."tenantId" AND l."workspaceId"=o."workspaceId"
-      AND l."idempotencyKey"=('return-quarantine:' || encode(sha256(convert_to(o.id || ':' || ${returnBatchKey} || ':' || r.id,'UTF8')), 'hex'))
+      AND l."idempotencyKey"=('return-quarantine:' || encode(sha256(convert_to(o.id || ':' || q."returnBatchKey" || ':' || r.id,'UTF8')), 'hex'))
       AND l."entryKind"='single' AND l."operationType"='maintenance_quarantine' AND l."quantityDelta"=0
       AND l."sourceDocumentNo"=o."orderNo" AND l."maintenanceDelta" BETWEEN 1 AND r."releasedQuantity"
       AND r."releasedQuantity"<=r.quantity AND l."onHandBefore"=l."onHandAfter"
-      AND l."locationId"=${locationId} AND l."itemGroupId"=r."itemGroupId" AND l."sourceOrderId"=o.id
-      AND l."batchNo"=${returnBatchKey} AND l."sourceInspectionId" IS NOT DISTINCT FROM ${inspectionId}
+      AND l."maintenanceQuantity" BETWEEN l."maintenanceDelta" AND l."onHandAfter"
+      AND l."locationId"=q."locationId" AND l."itemGroupId"=r."itemGroupId" AND l."sourceOrderId"=o.id
+      AND l."batchNo"=q."returnBatchKey" AND l."sourceInspectionId" IS NOT DISTINCT FROM q."inspectionId"
     JOIN rental_item_groups g ON g.id=r."itemGroupId" AND g."workspaceId"=o."workspaceId" AND g."tenantId"=o."tenantId"
       AND g."inventoryMode"='quantity'
     JOIN rental_fulfillment_locations f ON f.id=l."locationId" AND f."workspaceId"=o."workspaceId" AND f."tenantId"=o."tenantId"
-    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
+    WHERE q."tenantId"=${tenantId} AND q."workspaceId"=${workspaceId} AND q.id IN (${join(dispositionIds)}) AND q."assetId" IS NULL
       AND (l."sourceInspectionId" IS NULL OR EXISTS (SELECT 1 FROM rental_inspection_records i
         WHERE i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId" AND i."orderId"=o.id
           AND i.id=l."sourceInspectionId" AND i.stage='return'))
-      AND starts_with(${disposition.dedupeKey}, l."batchNo" || ':' || r.id || ':')
       AND l."maintenanceDelta"=(SELECT sum(d.quantity) FROM rental_stock_dispositions d
         WHERE d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId" AND d."orderId"=o.id AND d."assetId" IS NULL
           AND d."itemGroupId"=r."itemGroupId" AND d."locationId"=l."locationId" AND d."returnBatchKey"=l."batchNo"
           AND d."inspectionId" IS NOT DISTINCT FROM l."sourceInspectionId" AND starts_with(d."dedupeKey",l."batchNo" || ':' || r.id || ':')
           AND (d.status<>'restored' OR d."restoredAt"<>d."receivedAt" OR EXISTS (SELECT 1 FROM rental_stock_ledger_entries h
             WHERE h."tenantId"=d."tenantId" AND h."workspaceId"=d."workspaceId" AND h."sourceDispositionId"=d.id
-              AND h."operationType"='maintenance_release')))
-    FOR SHARE OF g,f`);
+              AND h."operationType"='maintenance_release')))`;
+}
+
+async function quarantineOrderNo(tx: Tx, { source, disposition }: Origin) {
+  const rows = await tx.$queryRaw<{ orderNo: string }[]>(sql`${quarantineSources(source, [disposition.id])}
+    AND o.id=${source.orderId} AND q."itemGroupId"=${source.itemGroupId} AND q."locationId"=${source.locationId}
+    AND q."returnBatchKey"=${source.returnBatchKey} AND q."inspectionId" IS NOT DISTINCT FROM ${source.inspectionId}
+    AND q."dedupeKey"=${disposition.dedupeKey} FOR SHARE OF g,f`);
   if (rows.length !== 1) throw new ConflictException("未能核对数量清洁的原归还批次与隔离流水，请核对库存台账");
   return rows[0].orderNo;
 }

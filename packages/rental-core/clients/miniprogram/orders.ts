@@ -15,12 +15,12 @@ import type {
   ClientFeeResponseRequest,
   ClientFeeResponseResult,
   ClientFulfillmentView,
+  ClientFundingBalance,
   ClientMyOrdersResponse,
   ClientOrderExtensionRequest,
   ClientOrderView,
 } from "../../src/client-contracts";
 import type {
-  RentalFundingBalance,
   RentalOrderExtension,
   RentalOrderExtensionPreview,
 } from "../../src/contracts";
@@ -59,8 +59,8 @@ export function createRentalMiniProgramOrdersApi(ports: RentalMiniProgramClientP
     return request<ClientFulfillmentView>(`/orders/${encodeURIComponent(orderId)}/fulfillment`);
   }
 
-  async function fetchFunding(orderId: string): Promise<RentalFundingBalance> {
-    return request<RentalFundingBalance>(`/orders/${encodeURIComponent(orderId)}/funding`);
+  async function fetchFunding(orderId: string): Promise<ClientFundingBalance> {
+    return request<ClientFundingBalance>(`/orders/${encodeURIComponent(orderId)}/funding`);
   }
 
   /** 取消预览：只试算取消费，不改变订单与资金。 */

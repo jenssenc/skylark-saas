@@ -7,6 +7,8 @@ import type {
   RentalBookingIdentityInput,
   RentalDeliveryAddressDraft,
   RentalFulfillmentMode,
+  RentalFundingBalance,
+  RentalFundingEvent,
   RentalOfflinePaymentMethod,
   RentalPaymentMethod,
   RentalPricingUnit,
@@ -341,6 +343,17 @@ export interface ClientCorporateIdentityListResponse {
   apiVersion: typeof CLIENT_API_VERSION;
   items: ClientCorporateIdentityView[];
 }
+
+/** 本人对账只返回本单的变动及余额。线上租金到账保留用于匹配本人支付单的原引用。 */
+export type ClientFundingEvent = Pick<RentalFundingEvent,
+  "orderId" | "instrument" | "action" | "amount" | "balanceAfter" | "provider" | "at"> & {
+  idempotencyKey?: string;
+};
+
+export type ClientFundingBalance = Pick<RentalFundingBalance,
+  "orderId" | "balanceBasis" | "simulationAllowed" | "rental" | "deposit" | "preauthorization"> & {
+  events: ClientFundingEvent[];
+};
 
 export interface ClientPaymentCapabilitiesResponse {
   apiVersion: typeof CLIENT_API_VERSION;

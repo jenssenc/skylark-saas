@@ -11,7 +11,7 @@ import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { outgoingDispatchForOrder, readReservationLoads, type SupplyReservation } from "./postgres-dispatch-occupancy";
 import { postgresUtc } from "./postgres-utc";
 import { cleaningNamespace } from "./work-order-cleaning";
-import { listCleaningProgress } from "./postgres-work-order-cleaning";
+import { verifyCleaningStockReleases } from "./postgres-work-order-cleaning";
 import { preventivePoolHolds } from "./postgres-preventive-lot";
 import type { readAssetControlReservations } from "./postgres-asset-control-read";
 import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
@@ -21,6 +21,7 @@ export type WaitlistWindow = Pick<RentalOrder, "startAt" | "endAt" | "ruleSnapsh
     fulfillmentMode?: RentalOrder["fulfillmentMode"]; blockedAssets?: ReadonlySet<string> };
 export type WaitlistStockRead = WaitlistWindow & { additional?: WaitlistWindow[]; consumableIds?: string[]; stockIds?: string[] };
 export type WaitlistHold = { locationId: string; turnaround: boolean; partialCleaning: boolean };
+export type WaitlistAssetHold = "turnaround" | "restricted" | "missingAssignment";
 type Asset = Pick<RentalAsset, "id" | "itemGroupId" | "locationId" | "status">;
 type Assignment = {
   id: string; assetId: string; orderId: string; status: string; locationId: string | null; returnLocationId: string;
@@ -101,40 +102,60 @@ export class WaitlistCleaningUnverified extends ServiceUnavailableException {
   constructor() { super("部分库存的清洁验收或实际恢复依据待核实"); }
 }
 
+type StockGap = "isolation" | "cleaning" | "preventive";
+
+/** 清洁与养护均由原读口整批验收据。只有配货逐池诊断才拆开失败批，整单查货直接保留原拒绝。 */
+async function verifyStockPools(ids: string[], cause: StockGap, gaps: Map<string, StockGap>,
+  byPool: boolean, read: (groups: string[]) => Promise<void>): Promise<void> {
+  if (!ids.length) return;
+  try {
+    await read(ids);
+  } catch (error) {
+    if (!(error instanceof ServiceUnavailableException)) throw error;
+    if (byPool && ids.length > 1) {
+      const middle = Math.floor(ids.length / 2);
+      await verifyStockPools(ids.slice(0, middle), cause, gaps, byPool, read);
+      await verifyStockPools(ids.slice(middle), cause, gaps, byPool, read);
+      if (ids.some(id => gaps.has(id))) return;
+      // 组合存在矛盾而分开后无法定位时，不能将两侧都当成可放行。
+    }
+    for (const id of ids) gaps.set(id, cause);
+  }
+}
+
 /** 原读口逐修订核验收、已释放和两项余量，校验原请求指纹、实际入账时刻和最终处置状态。 */
 async function verifyCleaningReleases(tx: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
-  locationId: string, pools: readonly { itemGroupId: string; cleaningIds: string[] }[]) {
+  locationId: string, pools: readonly { itemGroupId: string; cleaningIds: string[] }[], gaps: Map<string, StockGap>, byPool: boolean) {
   const scope = { tenantId, workspaceId };
   const expected = new Map<string, string>();
   for (const pool of pools) for (const id of pool.cleaningIds) {
     if (!id || expected.has(id)) throw new WaitlistCleaningUnverified();
     expected.set(id, pool.itemGroupId);
   }
-  const ids = [...expected.keys()];
-  for (let offset = 0; offset < ids.length; offset += 200) {
-    const batch = ids.slice(offset, offset + 200);
-    const where = { ...scope, locationId, assetId: null, itemGroupId: { in: [...new Set(batch.map(id => expected.get(id)!))] } };
-    const works = await tx.rentalWorkOrder.findMany({ where: { ...where, type: "cleaning", dispositionId: { in: batch } } });
-    if (works.length !== batch.length || works.some(row => !row.dispositionId || expected.get(row.dispositionId) !== row.itemGroupId))
-      throw new WaitlistCleaningUnverified();
-    const progress = await listCleaningProgress(tx, scope, works, where).catch(error => {
-      if (error instanceof ServiceUnavailableException) throw new WaitlistCleaningUnverified();
-      throw error;
+  const entries = [...expected];
+  for (let offset = 0; offset < entries.length; offset += 200) {
+    const batch = entries.slice(offset, offset + 200);
+    const pending = [...new Set(batch.map(([, group]) => group))].filter(id => !gaps.has(id));
+    await verifyStockPools(pending, "cleaning", gaps, byPool, async groups => {
+      const selected = new Set(groups);
+      const releases = new Map(batch.filter(([, group]) => selected.has(group)));
+      await verifyCleaningStockReleases(tx, scope, locationId, releases);
     });
-    if (works.some(row => !progress.get(row.id)?.restoredQuantity)) throw new WaitlistCleaningUnverified();
   }
 }
 
 /** 余额已扣隔离。只核本池未结处置和最近一次分批释放的原件，不把验收数或恢复数再次加进库存。 */
-export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
-  tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date) {
-  if (!ids.length) return [];
+export async function readStockBalanceEvidence(tx: RentalCoreFactTransaction,
+  tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date, mode: "pools" | "order" = "pools") {
+  const gaps = new Map<string, StockGap>();
+  if (!ids.length) return { balances: [], gaps };
+  const groups = [...new Set(ids)];
   type Balance = WaitlistHold & { tenantId: string; workspaceId: string; itemGroupId: string;
     onHandQuantity: number; maintenanceQuantity: number; verified: boolean; cleaningIds: string[]; traced: boolean; returnHeld: bigint };
   const rows = await tx.$queryRaw<Balance[]>(sql`
     WITH pools AS (
       SELECT ${tenantId}::text AS "tenantId",${workspaceId}::text AS "workspaceId",${locationId}::text AS "locationId",
-        unnest(ARRAY[${join([...new Set(ids)])}]::text[]) AS "itemGroupId"
+        unnest(ARRAY[${join(groups)}]::text[]) AS "itemGroupId"
     ), active AS (
       SELECT d.id,d."itemGroupId",d.quantity,d."restoredQuantity",d."receivedAt",d."bufferUntil",d."restoredAt"
       FROM pools p JOIN rental_stock_dispositions d USING ("tenantId","workspaceId","locationId","itemGroupId")
@@ -219,38 +240,81 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
     LEFT JOIN proofs p ON p."itemGroupId"=q."itemGroupId"
     -- 从未建账的池沿原库存规则处理；有处置或释放却丢失余额的池必须留待核对。
     WHERE b.id IS NOT NULL OR h."itemGroupId" IS NOT NULL OR p."itemGroupId" IS NOT NULL`);
-  if (rows.some(row => !row.verified)) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
-  if (rows.some(row => !row.traced)) throw new WaitlistCleaningUnverified();
-  const preventive = await preventivePoolHolds(tx, { tenantId, workspaceId }, locationId, ids, true);
-  if (preventive.size) {
-    const pools = new Map(rows.map(row => [row.itemGroupId, row]));
+  for (const row of rows) {
+    if (!row.verified) gaps.set(row.itemGroupId, "isolation");
+    else if (!row.traced) gaps.set(row.itemGroupId, "cleaning");
+  }
+  const byPool = mode === "pools";
+  const pools = new Map(rows.map(row => [row.itemGroupId, row]));
+  await verifyStockPools(groups.filter(id => !gaps.has(id)), "preventive", gaps, byPool, async batch => {
+    const preventive = await preventivePoolHolds(tx, { tenantId, workspaceId }, locationId, batch, true);
     for (const [id, quantity] of preventive) {
       const pool = pools.get(id);
-      if (!pool || quantity + Number(pool.returnHeld) > pool.maintenanceQuantity)
-        throw new ServiceUnavailableException("养护与归还的原隔离份额无法核对");
+      if (!pool || quantity + Number(pool.returnHeld) > pool.maintenanceQuantity) gaps.set(id, "preventive");
     }
-  }
-  await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, rows);
-  return rows.map(({ cleaningIds, traced, returnHeld, ...balance }) => balance);
+  });
+  await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, rows.filter(row => !gaps.has(row.itemGroupId)), gaps, byPool);
+  const balances = rows.filter(row => !gaps.has(row.itemGroupId)).map(({ cleaningIds, traced, returnHeld, ...balance }) => balance);
+  return { balances, gaps };
 }
 
-/** 原限制随实物，跨店历史仍须排除。只有同店同型号的实际归还处置才能说明本池正在周转。 */
+/** 整单查货、容量观察与装车须全部可核。配货扫描另按同一份证据逐池列出待核和已证缺量。 */
+export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
+  tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date) {
+  const { balances, gaps } = await readStockBalanceEvidence(tx, tenantId, workspaceId, locationId, ids, at, "order");
+  if (gaps.size) {
+    const reasons = new Set(gaps.values());
+    if (reasons.has("isolation")) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
+    if (reasons.has("cleaning")) throw new WaitlistCleaningUnverified();
+    throw new ServiceUnavailableException("养护与归还的原隔离份额无法核对");
+  }
+  return balances;
+}
+
+// 原归还也把有换货号的旧锁定件视为已交接。只有预留、尚未交接的后单不能证明当前在租。
+const pickedUp = sql`(a.status='picked_up' OR a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL)`;
+
+/** a 是原分配，unit 是当前实物。旧分配可缺型号，仍须匹配同单同行实际组件的未释放预占。 */
+function unitReservation(at: Date) {
+  return sql`r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id
+    AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=unit."itemGroupId" AND a.quantity=1
+    AND (a."itemGroupId" IS NULL OR r."itemGroupId"=a."itemGroupId")
+    AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
+    AND (a.metadata->>'locationId' IS NULL OR r."locationId"=a.metadata->>'locationId')
+    AND r.quantity>r."releasedQuantity" AND r."releasedQuantity">=0 AND r."startAt"<r."endAt"
+    AND (r.status IN ('confirmed','fulfilled') AND r."expiresAt" IS NULL
+      OR r.status='soft' AND r."expiresAt">=${postgresUtc(at)})`;
+}
+
+/** 原限制随实物。手工标成预留或在租不产生排期，须在裁剪查询窗前核原分配。 */
 export async function readWaitlistAssetHolds(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string, assetIds: string[], at: Date) {
   if (!assetIds.length) return [];
-  return tx.$queryRaw<Array<{ id: string; turnaround: boolean }>>(sql`
-    SELECT a.id,coalesce(bool_or(d."locationId"=a."locationId" AND d."itemGroupId"=a."itemGroupId"
-      AND d.quantity=1 AND d."restoredQuantity"=0 AND d."receivedAt"<=${postgresUtc(at)}
-      AND d."bufferUntil">${postgresUtc(at)}),false) AS turnaround
-    FROM rental_assets a LEFT JOIN rental_stock_dispositions d
-      ON d."tenantId"=a."tenantId" AND d."workspaceId"=a."workspaceId" AND d."assetId"=a.id AND d.status IN ('blocked','buffered')
-    WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.id IN (${join(assetIds)})
-      AND (a.status='inspection' OR d.id IS NOT NULL OR EXISTS (SELECT 1 FROM rental_work_orders w
-        WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId" AND w."assetId"=a.id
+  return tx.$queryRaw<Array<{ id: string; held: boolean; turnaround: boolean; missingAssignment: boolean }>>(sql`
+    WITH observed AS MATERIALIZED (
+      SELECT unit.id,unit.status='inspection' OR bool_or(d.id IS NOT NULL) OR EXISTS (
+        SELECT 1 FROM rental_work_orders w
+        WHERE w."tenantId"=unit."tenantId" AND w."workspaceId"=unit."workspaceId" AND w."assetId"=unit.id
           AND w.status IN ('pending','in_progress','pending_review')
           AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
-            AND c."assetId"=a.id AND c."workOrderId"=w.id AND c.status='active')))
-    GROUP BY a.id`);
+            AND c."assetId"=unit.id AND c."workOrderId"=w.id AND c.status='active')) AS held,
+        coalesce(bool_or(d."locationId"=unit."locationId" AND d."itemGroupId"=unit."itemGroupId"
+          AND d.quantity=1 AND d."restoredQuantity"=0 AND d."receivedAt"<=${postgresUtc(at)}
+          AND d."bufferUntil">${postgresUtc(at)}),false) AS turnaround,
+        unit.status IN ('reserved','rented') AND NOT EXISTS (
+          SELECT 1 FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
+          JOIN rental_reservations r ON ${unitReservation(at)}
+          WHERE a."assetId"=unit.id AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
+            AND o."tenantId"=unit."tenantId" AND o."workspaceId"=unit."workspaceId"
+            AND r."locationId"=unit."locationId" AND r."locationId"=o."fulfillmentLocationId"
+            AND (r.status='fulfilled')=${pickedUp} AND (unit.status<>'rented' OR r.status='fulfilled')
+        ) AS "missingAssignment"
+      FROM rental_assets unit LEFT JOIN rental_stock_dispositions d
+        ON d."tenantId"=unit."tenantId" AND d."workspaceId"=unit."workspaceId" AND d."assetId"=unit.id AND d.status IN ('blocked','buffered')
+      WHERE unit."tenantId"=${tenantId} AND unit."workspaceId"=${workspaceId}
+        AND unit.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(assetIds)}::jsonb))
+      GROUP BY unit.id
+    ) SELECT id,held,turnaround,"missingAssignment" FROM observed WHERE held OR "missingAssignment"`);
 }
 
 // 调度传入已含装车和周转的区间，候补传入原租期和冻结缓冲，均只扩展一次。
@@ -319,21 +383,13 @@ export async function readSupplyAssignments(tx: Pick<RentalCoreFactTransaction, 
   // 同一件可能跨店归还后再借，须看这件的前后单，不能只读本店的订单。只取分配及原预占时窗，不投影客户资料。
   const assignments = assetIds.length ? await tx.$queryRaw<Assignment[]>(sql`
     SELECT a.id,a."assetId",a."orderId",r.id AS "reservationId",r.quantity-r."releasedQuantity" AS remaining,
-      -- 原归还入口将旧版锁定的换入件视为已交接，同样必须核到已履约的原预占。
-      CASE WHEN a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL THEN 'picked_up' ELSE a.status END AS status,
+      CASE WHEN ${pickedUp} THEN 'picked_up' ELSE a.status END AS status,
       r."locationId",coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
       r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode",
       ${occupancyRule} AS rule
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
-    -- 旧单件分配可缺型号。沿原归还口径用该实物核对同单同行的唯一预占，套装父行不能代替实际组件。
     LEFT JOIN rental_assets unit ON unit.id=a."assetId" AND unit."tenantId"=o."tenantId" AND unit."workspaceId"=o."workspaceId"
-    LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=unit."itemGroupId"
-      AND (a."itemGroupId" IS NULL OR r."itemGroupId"=a."itemGroupId")
-      AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
-      AND (a.metadata->>'locationId' IS NULL OR r."locationId"=a.metadata->>'locationId')
-      AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND r."releasedQuantity">=0 AND a.quantity=1
-      AND (r.status='soft')=(r."expiresAt" IS NOT NULL)
+    LEFT JOIN rental_reservations r ON ${unitReservation(now)}
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND a."assetId" IN (${join(assetIds)}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
     ORDER BY a.id LIMIT ${limit + 1}`) : [];
@@ -341,17 +397,18 @@ export async function readSupplyAssignments(tx: Pick<RentalCoreFactTransaction, 
   const { loads, collections, collectedAllocations } = await readReservationLoads(
     tx, tenantId, workspaceId, now, reservations, assignments, replanned);
   const occupancy = new Map<string, AssignmentOccupancy[]>();
-  const assigned = new Set<string>(), counts = new Map<string, number>();
+  const assigned = new Set<string>(), byReservation = new Map<string, string[]>();
   for (const row of assignments) {
     // 同一订单的套内件和散件不能共用一台实物，也不能把同一预占的剩余份额分给更多实物。
     const key = JSON.stringify([row.orderId, row.assetId]);
     if (!row.reservationId || row.remaining === null || assigned.has(key) || !row.locationId || !row.returnLocationId
       || !row.startAt || !row.endAt || !(row.startAt < row.endAt) || row.status === "picked_up" && !row.fulfilled)
       throw new ServiceUnavailableException("单件分配缺少唯一有效的原预占");
-    const count = (counts.get(row.reservationId) ?? 0) + 1;
-    if (count > row.remaining) throw new ServiceUnavailableException("单件分配超过原预占的未释放份额");
+    const ids = byReservation.get(row.reservationId) ?? [];
+    if (ids.length >= row.remaining) throw new ServiceUnavailableException("单件分配超过原预占的未释放份额");
     assigned.add(key);
-    counts.set(row.reservationId, count);
+    ids.push(row.assetId);
+    byReservation.set(row.reservationId, ids);
     checkBuffers(row.rule);
     const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(),
       row.fulfilled ? "FULFILLED" : "CONFIRMED", row.rule, now, collectedAllocations.get(row.id) ?? loads.get(row.orderId));
@@ -360,7 +417,7 @@ export async function readSupplyAssignments(tx: Pick<RentalCoreFactTransaction, 
       locationId: row.locationId, returnLocationId: row.returnLocationId });
     occupancy.set(row.assetId, rows);
   }
-  return { occupancy, loads, collections };
+  return { occupancy, loads, collections, byReservation };
 }
 
 export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
@@ -368,7 +425,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
   batch: WaitlistStockRead, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
   reservations: readonly SupplyReservation[], now: Date, limit: number) {
   const windows = [batch, ...batch.additional ?? []];
-  const { occupancy, loads, collections } = await readSupplyAssignments(tx, tenantId, workspaceId,
+  const { occupancy, loads, collections, byReservation } = await readSupplyAssignments(tx, tenantId, workspaceId,
     assets.map(asset => asset.id), reservations, now, limit);
   // 候补的现货裁定须排除全部已发出未实收的物品，即使未来窗口在按期归还后可排。
   const inTransit = new Set<string>();
@@ -444,7 +501,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     }
     return { confirmed, planned, qualified, equipment, documentRejectedGroups };
   });
-  return { capacity, additional, inTransit, loads, collections };
+  return { capacity, additional, inTransit, loads, collections, byReservation };
 }
 
 function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes: Map<string, Record<string, unknown>>,

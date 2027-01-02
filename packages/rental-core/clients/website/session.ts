@@ -1,8 +1,8 @@
 /** Rental 官网登录态业务请求由宿主原 JSON 运输执行。
  * 当前客户身份、刷新和迟到响应由宿主维护，金额、授权与原结果沿服务端裁定。 */
 import type { ClientCatalogResponse, ClientFeeItemsResponse, ClientFeeResponseReceipt, ClientFeeResponseRequest,
-  ClientFeeResponseResult, ClientOrderView, ClientPaymentIntentResponse } from "../../src/client-contracts";
-import type { RentalFundingBalance, RentalOrderExtension } from "../../src/contracts";
+  ClientFeeResponseResult, ClientFundingBalance, ClientOrderView, ClientPaymentIntentResponse } from "../../src/client-contracts";
+import type { RentalOrderExtension } from "../../src/contracts";
 import { assertSupportedCatalogVersion } from "./catalog";
 import type {
   EnterpriseOwnRentalPolicy,
@@ -186,7 +186,7 @@ export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessio
       return authedJson<Record<string, unknown>>(`/notifications${q ? `?${q}` : ''}`);
     },
     orderFunding(orderId: string) {
-      return authedJson<RentalFundingBalance>('/orders/' + encodeURIComponent(orderId) + '/funding', { cache: 'no-store' });
+      return authedJson<ClientFundingBalance>('/orders/' + encodeURIComponent(orderId) + '/funding', { cache: 'no-store' });
     },
     orderExtensions(orderId: string) {
       return authedJson<RentalOrderExtension[]>('/orders/' + encodeURIComponent(orderId) + '/extensions', { cache: 'no-store' });

@@ -48,7 +48,7 @@ const recoveryText = {
   restricted: "部分库存尚未解除限制，恢复时间待核实",
   reserved: "部分库存仍被预占，恢复时间待核实"
 } as const;
-type RecoveryEvidence = Set<keyof typeof recoveryText>;
+type RecoveryEvidence = Set<keyof typeof recoveryText | "missingAssignment">;
 
 /** 每个库存池只报一次缺口，索引回指所有共用该池的实际报价行。 */
 export interface WaitlistDeficit {
@@ -63,12 +63,15 @@ export function waitlistRecoveryEvidence(pool: RentalAvailabilitySnapshot, hold:
   const { locationId } = request;
   const from = Date.parse(request.startAt), to = Date.parse(request.endAt);
   const consumable = group.inventoryMode === "consumable";
+  const controlled = new Set<string>();
   for (const row of pool.reservations) {
     if (row.itemGroupId !== group.id || row.locationId !== locationId || row.quantity <= 0) continue;
     // 同批其他档期也在快照中。耗材沿原库存规则合计全部未释放份额，不等待归还。
     if (!consumable && (Date.parse(row.startAt) >= to || Date.parse(row.endAt) <= from)) continue;
-    if (row.source === "asset_control") evidence.add("restricted");
-    else if (!consumable && row.awaitingReturn) evidence.add("awaitingReturn");
+    if (row.source === "asset_control") {
+      evidence.add("restricted");
+      for (const id of row.assetIds ?? []) controlled.add(id);
+    } else if (!consumable && row.awaitingReturn) evidence.add("awaitingReturn");
     else evidence.add("reserved");
   }
   if (hold?.locationId === locationId) {
@@ -76,9 +79,13 @@ export function waitlistRecoveryEvidence(pool: RentalAvailabilitySnapshot, hold:
     if (hold.partialCleaning) evidence.add("partialCleaning");
     if (!hold.turnaround && !hold.partialCleaning) evidence.add("restricted");
   }
-  // DISABLED 也可能已永久退出，不能解释成正在等待解除的限制。
-  if (group.inventoryMode === "serialized" && pool.assets.some(row => row.itemGroupId === group.id
-    && row.locationId === locationId && row.status === "maintenance")) evidence.add("restricted");
+  if (group.inventoryMode === "serialized") for (const asset of pool.assets) {
+    if (asset.itemGroupId !== group.id || asset.locationId !== locationId) continue;
+    // 同一件有独立的阻租依据时，缺原分配不会再使该档期待核。永久停用也不能解释为待恢复。
+    if (asset.id && controlled.has(asset.id)) continue;
+    if (asset.waitlistHold) evidence.add(asset.waitlistHold);
+    else if (asset.status === "maintenance") evidence.add("restricted");
+  }
   return evidence;
 }
 
@@ -507,7 +514,7 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (
   return { plans, incomplete };
 }
 
-/** 原实物缺口指导补缺数量，原证照受限行指导型号与份额枚举。
+/** 实物缺口指导补缺数量，证照受限或分配待核的行只指导型号与份额枚举。
  * 每份仍按客户许可走原报价、整单库存和适配。扩展或截断有界计划时保留未查全。 */
 function prioritizeShortfall(plans: WaitlistPlan[], current: WaitlistPlan, remainingFrom: number, deficits: WaitlistDeficit[],
   guide: { demand: WaitlistDemand; groups: ReadonlyMap<string, RentalItemGroup>; alternatives: ReadonlyMap<string, string[]>;
@@ -821,9 +828,11 @@ function originalInventoryLines(input: WaitlistMatchInput, plan: WaitlistPlan, q
 }
 
 /** 缺件必须指向实际不足的报价行或其必需件。每个池只准出现一次，避免重复计量或覆盖缺口。 */
-function shortageLines(plan: WaitlistPlan, inventory: RentalAvailabilityResult, deficits: WaitlistDeficit[],
-  groups: ReadonlyMap<string, RentalItemGroup>): WaitlistShortage[] {
-  if (!deficits.length) return [];
+function assessDeficits(plan: WaitlistPlan, inventory: RentalAvailabilityResult, deficits: WaitlistDeficit[],
+  groups: ReadonlyMap<string, RentalItemGroup>) {
+  const missing: WaitlistShortage[] = [], verified: WaitlistDeficit[] = [];
+  const assignmentGaps = new Set<number>();
+  if (!deficits.length) return { missing, verified, assignmentGaps };
   // 只核缺口的原行归属，不从缺量倒推任何一行有货。套装和散租共同依赖一池时，少一行也不能发布。
   const affected = new Map<string, Set<number>>();
   for (const deficit of deficits) {
@@ -838,17 +847,25 @@ function shortageLines(plan: WaitlistPlan, inventory: RentalAvailabilityResult, 
       for (const part of group.bundleComponents) if (!part.optional) affected.get(part.itemGroupId)?.add(index);
     } else affected.get(group.id)?.add(index);
   }
-  return deficits.map(({ itemGroupId, missingQuantity, indexes, recovery }) => {
+  for (const deficit of deficits) {
+    const { itemGroupId, missingQuantity, indexes, recovery } = deficit;
     const expected = affected.get(itemGroupId)!;
     if (!Number.isSafeInteger(missingQuantity) || missingQuantity <= 0 || !Array.isArray(indexes) || !indexes.length
       || indexes.length !== expected.size || new Set(indexes).size !== indexes.length
       || indexes.some(index => !expected.has(index) || !plan.sourceLines[index]?.length || inventory.lines[index]?.available !== false))
       throw new ServiceUnavailableException("候补缺件来源不完整");
+    // 安全剔除后仍不足时，缺分配的池不能给出确切短缺数。同一行的其他必需池继续逐池核实。
+    if (recovery?.has("missingAssignment")) {
+      for (const index of indexes) assignmentGaps.add(index);
+      continue;
+    }
+    verified.push(deficit);
     const ids = [...new Set(indexes.flatMap(index => plan.sourceLines[index]))];
-    return { lineId: ids[0], lineIds: ids, itemGroupId, missingQuantity,
+    missing.push({ lineId: ids[0], lineIds: ids, itemGroupId, missingQuantity,
       ...(plan.kind === "original" && { recoveryReasons: recoveryReasons(recovery) }),
-      reason: ids.length === 1 ? "必要库存不足" : "多行共用库存不足，涉及需求行 " + ids.join("、") };
-  });
+      reason: ids.length === 1 ? "必要库存不足" : "多行共用库存不足，涉及需求行 " + ids.join("、") });
+  }
+  return { missing, verified, assignmentGaps };
 }
 
 /** 与正式重新报价比较稳定交易条件。报价号和本次观察时间不参与，地址只进入摘要。 */
@@ -1248,8 +1265,14 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         restricted = true;
         reasons.add("已选方案的原报价或规则依据已变化，请核对原选择");
       }
-      const missing = shortageLines(plan, physicalInventory, deficits, groups);
-      if (!choice && plan.kind === "original") originalInventory = originalInventoryLines(input, plan, quote, physicalInventory, deficits);
+      const { missing, verified, assignmentGaps } = assessDeficits(plan, physicalInventory, deficits, groups);
+      if (!choice && plan.kind === "original") originalInventory = originalInventoryLines(input, plan, quote, physicalInventory, verified);
+      if (assignmentGaps.size) {
+        failed = true;
+        complete = false;
+        const scope = choice ? "已选方案" : plan.kind === "original" ? "原样方案" : "部分备选方案";
+        reasons.add(scope + "的部分实物占用依据待核实，暂不能确认可交付数量");
+      }
       if (quote.serviceSnapshots.length && !services?.available) {
         restricted = true;
         reasons.add("所需服务或运力当前无法承接整单");
@@ -1262,23 +1285,24 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           + "缺少实物证照有效期覆盖整段租期的可交付资产");
       }
       if (!inventory.available) {
-        if (pendingReturn && (plan.kind !== "original" || !deficits.some(row => row.recovery?.has("awaitingReturn"))))
+        if (pendingReturn && (plan.kind !== "original" || !verified.some(row => row.recovery?.has("awaitingReturn"))))
           reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
         if (!deficits.length && (!documentRestricted || !physicalInventory.available)) {
           complete = false;
           reasons.add("无法证明所选套装完整可用");
           return;
         }
-        if (deficits.length && (!quote.serviceSnapshots.length || services?.available)) shortage = true;
+        if (missing.length && (!quote.serviceSnapshots.length || services?.available)) shortage = true;
         if (choice && missing.length) reasons.add("已选方案在所选时段的可交付数量不足，请核对原选择");
         // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
         if (!choice && plan.kind === "original") {
           shortages.push(...missing);
           for (const pool of missing) for (const reason of pool.recoveryReasons ?? []) reasons.add(reason);
         }
-        if (!choice && (incomplete || documentRestrictedLineIndexes.length > 0) && (!quote.serviceSnapshots.length || services?.available)) {
-          const truncated = prioritizeShortfall(plans, plan, remainingFrom, deficits, guide, evidence.companionLines,
-            documentRestrictedLineIndexes, reason => reasons.add(reason));
+        if (!choice && (incomplete || documentRestrictedLineIndexes.length || assignmentGaps.size) && (!quote.serviceSnapshots.length || services?.available)) {
+          const guidedLines = [...new Set([...documentRestrictedLineIndexes, ...assignmentGaps])];
+          const truncated = prioritizeShortfall(plans, plan, remainingFrom, verified, guide, evidence.companionLines,
+            guidedLines, reason => reasons.add(reason));
           complete = complete && !truncated;
         }
         return;

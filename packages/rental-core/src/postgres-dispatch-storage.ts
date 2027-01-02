@@ -4,7 +4,8 @@ import { sqltag as sql, join, empty } from "@prisma/client/runtime/library";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readDispatchAppointments } from "./postgres-dispatch-appointments";
 import type { RentalOrder } from "./contracts";
-import { activeDispatchStates, collectionDispatchForOrder, isLocalDelivery, outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
+import { activeDispatchStates, assertCarrierAwaitingIntake, collectionDispatchForOrder, isLocalDelivery,
+  outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
 import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
 import { dispatchBackhaul, dispatchReliefExecution, dispatchReliefPreview, dispatchRouteResources } from "./transport-dispatch-relief";
 import { checkDriver, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
@@ -451,6 +452,12 @@ export async function assertCollectionMutable(tx: RouteReader, workspaceId: stri
 /** 仓库先按原动作实收，司机随后凭该收据办结运输。不能等写完库存再发现站次或分批份额不符。 */
 export async function assertDispatchHandover(tx: RouteReader | undefined, workspaceId: string, order: RentalOrder,
   stage: "pickup" | "return", partial?: { allocationId: string; quantity: number }[], inspection?: { allocationId?: string }[]) {
+  if (order.fulfillmentMode === "carrier_shipping" && stage === "return") {
+    // 仓收事件在原检查成功后同事务写入。放行前先核去程同单签收、实际起租和返程交寄，旧单也不能只凭时间对上就释放。
+    if (!tx) throw new ConflictException("承运仓收须在原订单事务内核对交接");
+    await assertCarrierAwaitingIntake(tx, order.tenantId, workspaceId, order.id);
+    return;
+  }
   if (!isLocalDelivery(order.fulfillmentMode)) return;
   if (!tx) throw new ConflictException("自营取还须在原订单事务内核对运输交接");
   const handover = await activeHandover(tx, workspaceId, order, stage === "pickup" ? "outbound" : "collection");

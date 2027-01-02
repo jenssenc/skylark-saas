@@ -7637,7 +7637,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       if (carrierSerializedCapacityConflict({
         eligibleAssetIds,
         currentOrderAssetIds: [...assignedAssetIds],
-        overlappingReservations: overlapping.map((row) => ({ quantity: row.quantity, assetIds: row.assetIds }))
+        // 保留各次预占的起止。与本单相交的两张订单彼此可以错峰使用同一台设备。
+        overlappingReservations: overlapping
       })) {
         throw new ConflictException("客户签收时间导致已锁定单件资产与后续订单冲突，请先改配或人工协调，不能自动起租");
       }

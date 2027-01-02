@@ -8,7 +8,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import { assetPossession, type CarrierPossessionEvent } from "./asset-possession";
 import { missingReservation, readReservationTimeline, reservationCutoff, type AssetSiteChange, type UtilizationHistory } from "./asset-utilization-history";
 import { decodePossessionJson } from "./postgres-asset-possession";
-import { matchesCarrierParcel } from "./postgres-dispatch-occupancy";
+import { carrierParcelEvidence } from "./postgres-dispatch-occupancy";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalAllocationPickupReceipt, RentalRuleConfig } from "./contracts";
 import type { RentalAssetPossession } from "./asset-rental-lineage";
@@ -117,25 +117,25 @@ async function releasedAssignments(tx: RentalCoreFactTransaction, scope: Utiliza
   return releases;
 }
 
-/** 同一订单的多条分配共用原承运里程碑，跟踪号、地址和文件内容不进入经营结果。 */
-export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, orderIds: string[], asOf: number, detailed = false) {
+/** 仅传入本次已获权的原单。同单分配共用原承运里程碑，跟踪号、地址和文件内容不进入经营结果。 */
+export async function carrierEvidence<Scope extends Pick<UtilizationSourceScope, "tenantId" | "workspaceId">>(
+  tx: Pick<RentalCoreFactTransaction, "$queryRaw">, scope: Scope, orderIds: string[], asOf: number, detailed = false) {
   const ids = [...new Set(orderIds)];
   const byOrder = new Map<string, Shipment>();
   if (!ids.length) return byOrder;
   type Event = CarrierPossessionEvent["type"] | "outbound_dispatched" | "warehouse_received";
-  type Original = { id: string; orderId: string; type: Event; at: Date; proof: unknown; createdAt?: Date; basisVersion?: string };
-  const events = await tx.$queryRaw<Array<Original & { sameParcel: boolean }>>(sql`
-    SELECT id,"orderId",type,"occurredAt" AS at,${matchesCarrierParcel} AS "sameParcel",
-      CASE WHEN octet_length("evidenceFileAssetIds"::text) <= 16384 THEN "evidenceFileAssetIds" END AS proof
-      ${detailed ? sql`,"createdAt",encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
+  type Original = { id: string; orderId: string; type: Event; at: Date; proof?: unknown; createdAt?: Date; basisVersion?: string };
+  const events = await tx.$queryRaw<Array<Original & { verified: boolean }>>(sql`
+    SELECT id,"orderId",type,"occurredAt" AS at,${carrierParcelEvidence} AS verified
+      ${detailed ? sql`,CASE WHEN octet_length("evidenceFileAssetIds"::text) <= 16384 THEN "evidenceFileAssetIds" END AS proof,
+        "createdAt",encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
     FROM rental_carrier_shipment_events e WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId}
       AND "orderId" IN (${join(ids)}) AND type IN ('outbound_dispatched','customer_signed','customer_handoff','warehouse_received')
       AND "createdAt"<=${postgresUtc(new Date(asOf))} AND "occurredAt"<=${postgresUtc(new Date(asOf))}
     ORDER BY "occurredAt", id LIMIT ${sourceLimit + 1}`);
-  const evidence = z.array(assetProfileId).min(1).max(50);
   // 同向核验是本次判定，历史原件摘要只包含原行已有字段。
   const originals = new Map<string, Original[]>();
-  for (const { sameParcel, ...event } of bounded(events)) {
+  for (const { verified, ...event } of bounded(events)) {
     if (detailed) {
       const records = originals.get(event.orderId) ?? [];
       records.push(event);
@@ -146,8 +146,6 @@ export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: Util
       shipment.registrations ??= new Map();
       shipment.registrations.set(event.id, event.createdAt.toISOString());
     }
-    const files = evidence.safeParse(decodePossessionJson(event.proof)).data;
-    const verified = sameParcel && !!files && new Set(files).size === files.length;
     if (event.type === "outbound_dispatched") {
       if (shipment.dispatched || !verified) shipment.conflict = true;
       shipment.dispatched = { id: event.id, at: event.at.getTime() };
@@ -158,8 +156,14 @@ export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: Util
     } else shipment.events.push({ id: event.id, type: event.type, at: event.at.toISOString(), verified });
     byOrder.set(event.orderId, shipment);
   }
-  if (detailed) for (const [id, shipment] of byOrder)
-    shipment.basisVersion = accountingFactRevision(accountingFactRows(originals.get(id) ?? [], row => row.id));
+  for (const [id, shipment] of byOrder) {
+    // 发运和签收可在同一毫秒，读完本单再把发运缺证传给只消费交接事件的履历。
+    // 仓收冲突只影响实收，客户交寄仍按自己的原件核对。
+    if (!shipment.dispatched || shipment.conflict) {
+      for (const event of shipment.events) if (event.type === "customer_signed") event.verified = false;
+    }
+    if (detailed) shipment.basisVersion = accountingFactRevision(accountingFactRows(originals.get(id) ?? [], row => row.id));
+  }
   return byOrder;
 }
 

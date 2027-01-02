@@ -1,6 +1,6 @@
 /** 运输费用只认已执行原事件。装载和收回按原分配取量，承运包裹缺内容时不推算资产。 */
 import { ConflictException, NotFoundException } from "@nestjs/common";
-import { readDispatchOrigin, verifyDispatchOriginAccess } from "./postgres-dispatch-source";
+import { readDispatchCarrierOrigin, readDispatchOrigin, verifyDispatchOriginAccess, type DispatchCarrierReader } from "./postgres-dispatch-source";
 import { dispatchCargoLosses, dispatchDeparture, dispatchHandovers, readDispatchRoute } from "./postgres-dispatch-storage";
 import { loadDispatchManifest } from "./postgres-dispatch-execution";
 import { requireDispatchGoods } from "./transport-dispatch-load";
@@ -97,14 +97,42 @@ export function dispatchCostOriginBasis(task: Exclude<DispatchCostTask, { kind: 
     parcel: parcel && { ...parcel, eventIds: relevant.map(row => row.id) } }) });
 }
 
+export async function readDispatchCarrierCostBasis(tx: DispatchCarrierReader, actor: DispatchActor,
+  task: Extract<DispatchCostTask, { kind: "carrier" }>, recordedHash?: string): Promise<DispatchCostBasis> {
+  const { origin, events } = await readDispatchCarrierOrigin(tx, actor, { kind: "carrier", orderId: task.orderId });
+  const parcel = origin.carrier?.parcels.find(row => row.eventIds.includes(task.eventId));
+  const start = events.find(event => parcel?.eventIds.includes(event.id)
+    && (event.type === "outbound_dispatched" || event.type === "customer_handoff"));
+  if (!parcel || !start) throw new ConflictException("承运费用缺少本方向的原发运或交寄里程碑");
+  const read = async (sequence: DispatchOrigin) => {
+    const basis = dispatchCostOriginBasis(task, sequence);
+    // 存量未分配成本保留原摘要，不能回填历史来源。
+    return task.contentsVersion ? readDispatchCarrierCostContents(tx, actor, basis, start) : basis;
+  };
+  // 同刻发运与签收可能分别取应用时钟和事务起点登记。只校正本方向已核实的两端，
+  // 避免后到的签收改变起点费用，或签收费用的原件漏掉发运。原运单顺序和摘要独立保留。
+  const pair = origin.events.filter(row => parcel.eventIds.includes(row.id));
+  if (pair.length !== 2 || pair[1].id !== start.id || pair[0].occurredAt !== pair[1].occurredAt
+    || !pair.every(row => row.verified)) return read(origin);
+  const [arrival, departure] = pair;
+  const ordered = [...origin.events];
+  ordered[origin.events.indexOf(departure)] = arrival;
+  ordered[origin.events.indexOf(arrival)] = departure;
+  const basis = await read({ ...origin, events: ordered });
+  // 只为已保存的成本重建旧顺序。调用者还须逐字段复核整份依据，首次办理不能指定旧算法。
+  if (recordedHash && recordedHash !== basis.hash) {
+    const previous = await read(origin);
+    if (previous.hash === recordedHash) return previous;
+  }
+  return basis;
+}
+
 export async function readDispatchCostBasis(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
-  task: DispatchCostTask): Promise<DispatchCostBasis> {
+  task: DispatchCostTask, recordedHash?: string): Promise<DispatchCostBasis> {
   if (task.kind === "route") return readDispatchRouteCostBasis(tx, actor, task);
-  const source = task.kind === "carrier" ? { kind: "carrier" as const, orderId: task.orderId }
-    : { kind: "transfer" as const, assetId: task.assetId, transferId: task.transferId };
-  const basis = dispatchCostOriginBasis(task, await readDispatchOrigin(tx, actor, services, source));
-  // 存量未分配成本保留原摘要及原办理；新读取显式采用原交接版本，不能回填历史来源。
-  return task.kind === "carrier" && task.contentsVersion ? readDispatchCarrierCostContents(tx, actor, basis) : basis;
+  if (task.kind === "carrier") return readDispatchCarrierCostBasis(tx, actor, task, recordedHash);
+  const source = { kind: "transfer" as const, assetId: task.assetId, transferId: task.transferId };
+  return dispatchCostOriginBasis(task, await readDispatchOrigin(tx, actor, services, source));
 }
 
 /** 已保存的拒绝结果只复核原任务当前读权，不再次要求当时尚不存在的出发、可信事件或装载依据。

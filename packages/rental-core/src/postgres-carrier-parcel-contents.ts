@@ -7,6 +7,7 @@ import { getRequestLocationIds } from "@rental-os/platform-server/request-identi
 import { z } from "zod";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { requestFingerprint } from "./postgres-idempotency";
+import { assertCarrierAwaitingIntake } from "./postgres-dispatch-occupancy";
 import { rentalCarrierParcelRequest, rentalCarrierParcelSnapshot, type RentalCarrierParcelRequest,
   type RentalCarrierParcelSnapshot } from "./carrier-parcel-contents";
 import type { RentalOrder } from "./contracts";
@@ -69,6 +70,7 @@ export async function freezeCarrierParcelContents(tx: RentalCoreFactTransaction,
     throw new ConflictException("发生时点早于原单现有修订或晚于登记，包裹历史内容待核");
   if (!isDeepStrictEqual(request.items, items.map(({ allocationId, quantity }) => ({ allocationId, quantity }))))
     throw new ConflictException("包裹清单须逐项确认本次整单原分配及实际数量");
+  if (direction === "collection") await assertCarrierAwaitingIntake(tx, scope.tenantId, scope.workspaceId, order.id);
   const rows = await tx.rentalAllocation.findMany({ where: { orderId: order.id,
     order: { tenantId: scope.tenantId, workspaceId: scope.workspaceId }, id: { in: items.map(row => row.allocationId) } },
     select: { id: true, createdAt: true, updatedAt: true } });

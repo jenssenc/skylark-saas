@@ -1,4 +1,4 @@
-import type { ClientOrderView, ClientPaymentIntentResponse, RentalFundingBalance } from "@rental-os/shared";
+import type { ClientOrderView, ClientPaymentIntentResponse, ClientFundingBalance } from "@rental-os/shared";
 import { fetchFunding, fetchOrder } from "../../api/orders";
 import { closePaymentIntent, fetchPaymentCapabilities } from "../../api/payments";
 import { formatRemaining, remainingMs } from "../../core/clock";
@@ -27,7 +27,7 @@ type Phase = "idle" | "creating" | "paying" | "verifying" | "confirmed" | "unkno
 interface PayData {
   view: ViewState;
   order?: ClientOrderView | null;
-  funding?: RentalFundingBalance | null;
+  funding?: ClientFundingBalance | null;
   serviceName: string;
   currency: string;
   dueAmount: number | null;
@@ -132,7 +132,7 @@ Page({
     this.setData({ intentExpiresText: remaining !== undefined && remaining <= 0 ? "支付时间已过，请先核对原支付单" : `支付单有效期剩余 ${formatRemaining(remaining)}` });
   },
 
-  applyFunding(funding: RentalFundingBalance, currency: string) {
+  applyFunding(funding: ClientFundingBalance, currency: string) {
     const due = rentalDue(funding);
     this.setData({
       funding,

@@ -1,6 +1,6 @@
 /** 原客户支付单获取、JSAPI 校验、原结果与资金核对。宿主持有微信与持久 I/O，
  * SDK 成功回调只结束客户端流程，unknown 沿原单读取，轮询保持原上限。 */
-import type { ClientPaymentCapabilitiesResponse, ClientPaymentIntentResponse, ClientWechatJsapiParameters, RentalFundingBalance } from "@rental-os/shared";
+import type { ClientPaymentCapabilitiesResponse, ClientPaymentIntentResponse, ClientWechatJsapiParameters, ClientFundingBalance } from "@rental-os/shared";
 import type { createRentalMiniProgramOrdersApi } from "./orders";
 import type { createRentalMiniProgramPaymentsApi } from "./payments";
 import { rentalDisplayBalance } from "./status";
@@ -10,7 +10,7 @@ export type PaymentOutcome = "finished" | "cancelled" | "failed";
 export interface PaymentVerification {
   confirmed: boolean;
   status: ClientPaymentIntentResponse["status"] | "unknown";
-  funding?: RentalFundingBalance;
+  funding?: ClientFundingBalance;
   intent?: ClientPaymentIntentResponse;
 }
 
@@ -149,7 +149,7 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
   }
 
   /** 仅用于支付入口。保留旧调用无订单时禁用按钮的约定，不能据此断言已结清。 */
-  function rentalDue(funding: RentalFundingBalance | undefined): number | undefined {
+  function rentalDue(funding: ClientFundingBalance | undefined): number | undefined {
     if (!funding) return 0;
     const balance = rentalDisplayBalance(funding);
     return balance === undefined ? undefined : Math.max(0, balance);
@@ -171,7 +171,7 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
       }
     }
     if (intent.intentId !== intentId) return { confirmed: false, status: "unknown" };
-    let funding: RentalFundingBalance | undefined;
+    let funding: ClientFundingBalance | undefined;
     try {
       funding = await fetchFunding(orderId);
     } catch {

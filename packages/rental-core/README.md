@@ -99,6 +99,12 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 
 ### 理赔核款与分款
 
+有核实的租赁商到账后，可在[案件页](admin/orders/InsuranceChargeReductions.tsx)按合同和原分款核减客户应付。服务端按原交易、原检查项和已退回保险方的金额复核余量。普通申诉沿原结算流程办理。核减不划款，实际退款另由有结算权的经办人办理，失联保留原号。
+
+原损失由线下押金抵扣承担时，在[原订单资金](admin/orders/OfflineFundingActions.tsx)选择“登记已退抵扣款”。沿原退款接口指定 deposit，offlineDeposit.refundCapture 为 true，sourceEventId 引用原抵扣。只有原收押、抵扣、独立退款凭证和原方式可以逐笔核实，且未超过抵扣余额及扣除在途退款后的整单应退额，才记录 capture_refund。押金账户的 captured 表示净抵扣，refunded 包含已退的抵扣款，captureRefunded 单列其中份额。余押余额和租金现金账保持不变。逐损失分款仍须沿原抵扣和实际退回的份额核对。
+
+上述动作复用原资金流水和操作记录，不改历史数据。旧版未提供办理依据时只能查看原流水。出现 capture_refund 后，所有计算结算余额的读写端都须识别这一动作。停止相关写入并核清原账后才能回退到同样支持该动作的版本。
+
 客户提交费用确认或异议后，失联时由[原订单客户端](clients/miniprogram/orders.ts)携带原操作号读取费用回应收据。服务端核对本人、订单、检查、异常序号和[原回应历史](src/client-fee-response-receipt.ts)。旧收据须能唯一匹配原请求及本人回应，缺证或有歧义时保留待核。后续改价、再次复核和当时的决定分开显示。
 
 在[本单争议](admin/orders/InspectionClaimsPanel.tsx)中展开案件，选择“核对本案资金”。没有保单的案件也可查。服务端在[同一事务](src/inspection-claim-funds.ts)核对订单、案件、地点及财务查看或对账权限。客户应收逐项列示，租金和费用的收退、押金抵扣及预授权按整单列示。只有取得原合作结算权限的后台经办人才能查看对应责任和结算行。该入口只读，未抵扣的押金和其他项目的收款不能计为本案赔偿。

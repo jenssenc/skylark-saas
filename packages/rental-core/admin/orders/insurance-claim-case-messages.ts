@@ -18,6 +18,10 @@ export const insuranceFundInstruments: Record<InsuranceClaimFundLine["instrument
 export const insuranceFundDirections: Record<InsuranceClaimFundLine["direction"], string> = {
   payment: "赔付", recovery: "追回", receipt: "实收", refund: "实退", capture: "抵扣"
 };
+export function insuranceFundDirectionText(line: Pick<InsuranceClaimFundLine, "instrument" | "direction">) {
+  return line.instrument === "deposit" && line.direction === "refund"
+    ? "退还已抵扣押金" : insuranceFundDirections[line.direction];
+}
 const fundGaps: Record<string, string> = {
   ...gapNames, ...partnerGaps,
   customer_funds_unverified: "原客户资金依据待核", partner_sources_unavailable: "原合作结算读取暂不可用",
@@ -153,6 +157,10 @@ const messages: Record<string, string> = {
   "原损失": "Original loss",
   "本损失客户实收": "Customer receipts for this loss", "本损失客户实退": "Customer refunds for this loss",
   "本损失客户抵扣": "Customer funds applied to this loss", "本损失客户已核净额": "Verified customer net amount for this loss",
+  "本损失客户原押金抵扣": "Original customer deposit applied to this loss",
+  "本损失客户实退（租金及抵扣实退）": "Customer refunds for this loss (rent and applied deposit)",
+  "逐损失抵扣保留原抵扣额，实退包含该损失租金退款与抵扣实退。净额沿原账显示。": "Per-loss applied deposits retain the original amount. Refunds include rent and applied-deposit refunds for that loss. Net amounts follow the original ledger.",
+  "保险金额按原受益方分别核对。": "Review insurance amounts by original beneficiary.",
   "本损失客户多收待核退": "Verified customer overpayment for this loss awaiting refund review",
   "客户费用裁定与复核": "Customer charge decisions and reviews",
   "首次核定客户应收": "Initial assessed customer charge",
@@ -167,6 +175,8 @@ const messages: Record<string, string> = {
   "同损失客户实收": "Customer receipts for the same loss",
   "同损失客户押金抵扣": "Customer deposit applied to the same loss",
   "同损失客户实退": "Customer refunds for the same loss",
+  "同损失客户原押金抵扣": "Original customer deposit applied to the same loss",
+  "同损失客户实退（租金及抵扣实退）": "Customer refunds for the same loss (rent and applied deposit)",
   "同损失客户已核净额": "Verified net customer funds for the same loss",
   "旧版原件未提供同损失客户资金，待核实。": "This older record does not provide customer funds for the same loss. Verification is required.",
   "同损失客户资金依据待核实。": "Evidence for customer funds for the same loss requires verification.",
@@ -212,6 +222,10 @@ const messages: Record<string, string> = {
   "原单租金与费用净实收": "Net rent and fees received for the order",
   "原单押金实收": "Order deposit received", "原单押金抵扣": "Order deposit applied",
   "原单押金实退": "Order deposit refunded", "原单押金余额": "Order deposit balance",
+  "原单押金净抵扣": "Net deposit applied for the order",
+  "原单押金累计实退": "Total deposit refunded for the order",
+  "其中已抵扣押金实退": "Including refunds of applied deposit",
+  "押金累计实退包含余额退回与抵扣实退，其中抵扣实退已计入累计实退并冲减净抵扣。旧版缺少拆分时保留待核。": "Total deposit refunds include remaining-balance and applied-deposit refunds. Applied-deposit refunds are included in that total and reduce the net amount applied. A missing breakdown in older records remains unverified.",
   "原单预授权冻结": "Order preauthorization held", "原单预授权抵扣": "Order preauthorization captured",
   "原单预授权释放": "Order preauthorization released", "原单预授权余额": "Order preauthorization balance",
   "原资金事件": "Original fund event", "对应原资金事件": "Related original fund event",
@@ -219,6 +233,8 @@ const messages: Record<string, string> = {
   "资金口径": "Fund classification", "账户": "Account", "租金与费用": "Rent and charges",
   "押金": "Deposit", "预授权": "Preauthorization", "发起": "Initiation", "追加": "Additional receipt",
   "抵扣": "Applied", "退款": "Refund", "释放": "Release", "记录失败": "Failure recorded",
+  "退还押金余额": "Refund remaining deposit balance", "退还已抵扣押金": "Refund applied deposit",
+  "原抵扣资金事件": "Original deposit application event",
   "原凭据类型": "Original receipt type", "原凭据编号": "Original receipt ID", "对应原凭据": "Related original receipt",
   "原凭据修订": "Original receipt revision", "原线上收款": "Original online receipt", "原线上退款": "Original online refund",
   "原线下登记": "Original offline registration", "原线下处置": "Original offline disposition",

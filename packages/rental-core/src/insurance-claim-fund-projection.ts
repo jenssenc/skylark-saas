@@ -28,7 +28,7 @@ const allocatedMoney = (line: InsuranceClaimFundLine) => line.verified && line.g
 export function reconciledCustomerFundGaps(customer: Funds["customerFunds"], lines: readonly InsuranceClaimFundLine[],
   complete: boolean, gaps: readonly string[]) {
   const pending = "order_funds_not_allocated_to_loss";
-  const events = customer?.events.filter(event => event.amount > 0 && (event.action === "capture"
+  const events = customer?.events.filter(event => event.amount > 0 && (event.action === "capture" || event.action === "capture_refund"
     || event.instrument === "rental" && ["initiate", "append", "refund"].includes(event.action))) ?? [];
   const byEvent = new Map(lines.flatMap(line => line.reference.kind === "customer_funding_event" ? [[line.reference.eventId, line] as const] : []));
   const resolved = complete && customer !== null && customer.pending.length === 0 && events.length > 0
@@ -65,9 +65,10 @@ function originalLines(detail: Pick<InsuranceClaimDetail, "insuranceId" | "payme
     ({ kind: "customer_funding_event", eventId: event.id, version: hash(event) });
   for (const event of customer?.events ?? []) {
     const receipt = event.instrument === "rental" && (event.action === "initiate" || event.action === "append");
-    const refund = event.instrument === "rental" && event.action === "refund";
+    const refund = event.instrument === "rental" && event.action === "refund"
+      || event.instrument === "deposit" && event.action === "capture_refund";
     const capture = event.instrument === "deposit" && event.action === "capture";
-    // 冻结、退押及未动用押金保留原订单范围，只有实际抵扣才可能偿付本损失。
+    // 退余押未承担任何损失。抵扣实退只沿原抵扣分款，不能再次消费原收押。
     if (!receipt && !refund && !capture) continue;
     const original = event.originalEventId && events.get(event.originalEventId);
     const gaps = [...event.gaps];
@@ -160,7 +161,7 @@ function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger | nul
       || rows.some(line => hash(line.original) !== hash(original.reference) || line.currency !== original.currency
         || line.instrument !== original.instrument || !(insuranceCompareTime(original.occurredAt, line.occurredAt) <= 0)
         || (line.direction === "recovery" ? original.direction !== "payment" || line.beneficiary !== original.beneficiary
-          : original.direction !== "receipt"))) {
+          : original.direction !== (line.instrument === "deposit" ? "capture" : "receipt")))) {
       rows.forEach(line => line.gaps.push("original_fund_allocation_unverified"));
       continue;
     }

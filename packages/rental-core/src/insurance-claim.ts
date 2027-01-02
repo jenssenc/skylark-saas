@@ -173,7 +173,8 @@ export interface InsuranceClaimCustomerFunds {
   pending: Array<{ kind: "payment" | "refund" | "offline_registration"; id: string; originalPaymentId: string | null;
     amount: number; currency: RentalCurrency; status: string; recordedAt: string }>;
   rental: { collected: number; refunded: number; netReceived: number } | null;
-  deposit: { collected: number; captured: number; refunded: number; balance: number } | null;
+  /** 整单 captured 是净抵扣。逐损失仍按原抵扣、实际退款和净额分列。 */
+  deposit: { collected: number; captured: number; refunded: number; balance: number; captureRefunded?: number } | null;
   preauthorization: { frozen: number; captured: number; released: number; balance: number } | null;
   gaps: string[];
 }

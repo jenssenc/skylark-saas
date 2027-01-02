@@ -979,9 +979,13 @@ export class OfflineDepositEvidenceDto {
   @IsString() @IsNotEmpty() @MaxLength(191) evidenceFileAssetId!: string;
 }
 
+export class OfflineDepositDispositionDto extends OfflineDepositEvidenceDto {
+  @ValidateIf((_body, value) => value !== undefined) @IsIn([true]) refundCapture?: true;
+}
+
 export class RentalFundingAmountDto implements RentalFundingAmountRequest {
-  @IsOptional() @ValidateNested() @Type(() => OfflineDepositEvidenceDto)
-  offlineDeposit?: OfflineDepositEvidenceDto;
+  @IsOptional() @ValidateNested() @Type(() => OfflineDepositDispositionDto)
+  offlineDeposit?: OfflineDepositDispositionDto;
   @IsOptional() @ValidateNested() @Type(() => OfflineDepositEvidenceDto)
   offlineRentalRefund?: OfflineDepositEvidenceDto;
   @IsIn(FUNDING_INSTRUMENTS)

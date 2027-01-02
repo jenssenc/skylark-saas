@@ -56,7 +56,7 @@ export const customerFunds = object({ orderId: id, caseId: id, currency, sourceV
     adjustments: arrayOf(object({ adjustedAt: time, reason, fromAmount: money, toAmount: money })),
     waiverReduction: nullable(money), response: nullable(values("not_required", "pending", "confirmed", "disputed")), gaps })),
   events: arrayOf(object({ id, instrument: values("rental", "deposit", "preauthorization"),
-    action: values("initiate", "append", "capture", "refund", "release", "fail"), amount: money, currency,
+    action: values("initiate", "append", "capture", "refund", "capture_refund", "release", "fail"), amount: money, currency,
     occurredAt: time, recordedAt: time, originalEventId: nullable(id), amountScope: values("order"), gaps,
     accounting: values("original_recorded_funds", "simulation_or_unverified_not_real_funds"),
     receipt: nullable(object({ kind: values("online_payment", "online_refund", "offline_registration", "offline_disposition"),
@@ -64,7 +64,8 @@ export const customerFunds = object({ orderId: id, caseId: id, currency, sourceV
   pending: arrayOf(object({ kind: values("payment", "refund", "offline_registration"), id, originalPaymentId: nullable(id),
     amount: money, currency, status: text, recordedAt: time })),
   rental: nullable(object({ collected: money, refunded: money, netReceived: signedMoney })),
-  deposit: nullable(object({ collected: money, captured: money, refunded: money, balance: signedMoney })),
+  deposit: nullable(objectOf({ collected: money, captured: money, refunded: money, balance: signedMoney, captureRefunded: money },
+    ["collected", "captured", "refunded", "balance"], false)),
   preauthorization: nullable(object({ frozen: money, captured: money, released: money, balance: signedMoney })), gaps
 } satisfies Record<keyof InsuranceClaimCustomerFunds, SchemaObject>);
 export const partnerFunds = object({ orderId: id, caseId: id, currency, sourceVersion: digest,

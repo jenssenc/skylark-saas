@@ -4249,10 +4249,10 @@ export interface RentalSecurityReduction {
 export type RentalFundingInstrument = "deposit" | "preauthorization" | "rental";
 
 /**
- * 资金动作。押金：initiate（收取）、capture（抵扣）、refund（退款）、fail（失败）；
+ * 资金动作。押金：initiate（收取）、capture（抵扣）、refund（退余押）、capture_refund（按原抵扣实退）、fail（失败）；
  * 预授权：initiate（冻结）、append（追加）、capture（转扣）、release（释放）、fail（失败）。
  */
-export type RentalFundingAction = "initiate" | "append" | "capture" | "refund" | "release" | "fail";
+export type RentalFundingAction = "initiate" | "append" | "capture" | "refund" | "capture_refund" | "release" | "fail";
 
 export interface RentalFundingEvent {
   id: string;
@@ -4264,6 +4264,10 @@ export interface RentalFundingEvent {
   amount: number;
   /** 该 instrument 在本事件后的余额（押金实收余额 / 预授权冻结余额）。由服务端结算。 */
   balanceAfter: number;
+  /** 仅后台结算人员可核。remaining 为本次抵扣尚未退回的份额，整单应退和在途退款另核。 */
+  captureSource?: { depositEventId: string; paymentMethod: RentalOfflinePaymentMethod; remaining: number };
+  /** 仅原抵扣实退，核对收押、抵扣和本次实退凭证。不得返回原凭证内容。 */
+  captureReturn?: { depositEventId: string; captureEventId: string; evidenceHash: string };
   /** 服务端核对的资金来源；旧 mock 只有关联原线下确认记录才可投影为 offline。 */
   provider: "mock" | "offline" | "alipay" | "wechat_pay" | "stripe";
   /** 线下人工收退款的实际方式；预授权转扣/释放等内部资金动作不填。 */
@@ -4292,8 +4296,8 @@ export interface RentalFundingAmountRequest {
   idempotencyKey: string;
   reason: string;
   paymentMethod?: RentalOfflinePaymentMethod;
-  /** 仅线下实收押金退还/抵扣：原实收事件和已完成、绑定本订单的凭证。 */
-  offlineDeposit?: { sourceEventId: string; evidenceFileAssetId: string };
+  /** 线下处置押金。退余押和抵扣引用原收押。仅退还已抵扣款时传 refundCapture，sourceEventId 必须为原抵扣。 */
+  offlineDeposit?: { sourceEventId: string; evidenceFileAssetId: string; refundCapture?: true };
   /** 结算人员核实已完成的线下租金退款。沿原收款方式与本单退款凭证入账，不发起划款。 */
   offlineRentalRefund?: { sourceEventId: string; evidenceFileAssetId: string };
 }
@@ -4334,7 +4338,9 @@ export interface RentalFundingBalance {
     creditSettlement?: boolean;
     balance: number; pendingExtensionAmount: number; due: number; excess?: number };
   /** pendingExtensionAmount 是尚未生效续租申请带来的新增资金要求；due 为当前待收押金（requiredAmount - collected，已下限 0），服务端计算。 */
-  deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number };
+  deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number;
+    /** 已抵扣款中实际退回的部分。已从 captured 中扣除并计入 refunded，旧版可缺。 */
+    captureRefunded?: number };
   preauthorization: { frozen: number; captured: number; released: number; balance: number; requiredAmount: number; pendingExtensionAmount: number };
   events: RentalFundingEvent[];
 }

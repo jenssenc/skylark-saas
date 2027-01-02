@@ -120,6 +120,7 @@
       <view class="card">
         <view class="subtitle">押金与预授权</view>
         <view class="body mt-8">押金：{{depositText}}</view>
+        <view class="muted small mt-8">累计实退包含余额退回与抵扣实退，其中抵扣实退已计入累计实退并冲减净抵扣。旧版缺少拆分时保留待核。</view>
         <view class="body mt-8">预授权：{{preAuthText}}</view>
         <view class="muted small mt-8">押金退还与预授权释放分别显示，不以“租金退款成功”替代。</view>
       </view>

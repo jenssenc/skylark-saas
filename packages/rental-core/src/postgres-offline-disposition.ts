@@ -3,9 +3,24 @@ import { ConflictException } from "@nestjs/common";
 import type { RentalFundingEvent } from "./contracts";
 import type { RentalFundingTransaction } from "./funding-storage";
 import { sumMoney } from "./money";
+import { depositOperations, offlineDepositReceipts } from "./offline-deposit-receipts";
 
-const actions = ["deposit.offline.refund", "deposit.offline.capture", "rental.offline.refund"];
+const actions = [...depositOperations, "rental.offline.refund"];
 type Scope = { tenantId: string; workspaceId: string; orderId: string };
+
+/** 按订单的同一读取快照取得原押金凭据。未确认的线下登记尚未形成资金，不能当成收押。 */
+export async function depositReceiptBook(tx: RentalFundingTransaction, scope: Scope, events: readonly RentalFundingEvent[]) {
+  const deposits = events.filter(row => row.instrument === "deposit" && row.provider === "offline");
+  const { tenantId, workspaceId, orderId } = scope;
+  const registrations = await tx.rentalOfflinePaymentRegistration.findMany({
+    where: { ...scope, instrument: "deposit", status: "confirmed" }, take: deposits.length + 1,
+    select: { id: true, status: true, paymentMethod: true, fundingEventId: true, confirmedAt: true,
+      confirmedBy: true, evidenceFileAssetId: true, amount: true, instrument: true }
+  });
+  const logs = await tx.operationLog.findMany({ where: { tenantId, workspaceId, rentalOrderId: orderId,
+    action: { in: depositOperations } }, select: { action: true, detail: true }, take: deposits.length + 1 });
+  return offlineDepositReceipts(deposits, registrations, logs);
+}
 
 /** 删除排队先取与收款登记、退款确认相同的订单锁。未采用的附件仍可按原文件流程清理。 */
 export async function assertOfflineProofRemovable(tx: RentalFundingTransaction, tenantId: string, orderId: string, evidenceFileAssetId: string) {
@@ -39,6 +54,13 @@ export async function checkOfflineSource(tx: RentalFundingTransaction, scope: Sc
     || registration.paymentMethod !== source.paymentMethod || source.idempotencyKey !== "staff-offline:" + registration.id)
     throw new ConflictException("原线下收款登记与实收流水未能核对");
   await assertUnusedDispositionProof(tx, scope, evidenceFileAssetId);
+  if (source.instrument === "deposit") {
+    const receipts = await depositReceiptBook(tx, scope, events);
+    const remaining = receipts?.balances.get(source.id);
+    if (remaining === undefined) throw new ConflictException("原线下处置与资金流水不一致，请核对原单");
+    if (amount > remaining) throw new ConflictException("处置金额超过所选原实收流水的剩余额度");
+    return;
+  }
   const applied = new Map(events.filter(row => row.provider === "offline" && row.instrument === source.instrument
     && (row.action === "refund" || row.action === "capture")).map(row => [row.id, row]));
   const logs = await tx.operationLog.findMany({ where: { tenantId, workspaceId, rentalOrderId: orderId,

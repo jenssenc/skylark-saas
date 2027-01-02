@@ -8,7 +8,7 @@ export interface ReturnOperationReference {
   kind: "partial" | "inspection" | "deposit" | "rental";
   key: string;
   hash: string;
-  funding?: { action: "refund" | "capture"; sourceEventId: string; evidenceFileAssetId: string };
+  funding?: { action: "refund" | "capture" | "capture_refund"; sourceEventId: string; evidenceFileAssetId: string };
 }
 const storageKey = (scope: string, orderId: string, kind: ReturnOperationReference["kind"]) =>
   scope && orderId ? `rental.return.v1:${encodeURIComponent(scope)}:${encodeURIComponent(orderId)}:${kind}` : "";
@@ -32,7 +32,7 @@ export function createRentalReturnReferences(journal: RentalOrderReferenceJourna
       const proof = row.funding;
       if (!proof || (kind !== "rental" && kind !== "deposit") || keys !== "funding,hash,key,kind,orderId,scope,version"
         || Object.keys(proof).sort().join(",") !== "action,evidenceFileAssetId,sourceEventId") return null;
-      return (proof.action === "refund" || kind === "deposit" && proof.action === "capture")
+      return (proof.action === "refund" || kind === "deposit" && (proof.action === "capture" || proof.action === "capture_refund"))
         && [proof.sourceEventId, proof.evidenceFileAssetId].every(id => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(id)) ? row : null;
     });
   }

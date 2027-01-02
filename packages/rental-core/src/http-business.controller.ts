@@ -365,7 +365,10 @@ export class RentalBusinessController {
   @Post("rule-versions/:version/void") async voidRule(@Req() req: AuthenticatedRequest, @Param("version") version: string, @Body() body: VoidRentalRuleVersionDto) { return this.committed(req.user.tenantId, await this.business.voidRuleVersion(req.user.tenantId, (await this.context(req.user.tenantId)), version, body.reason, req.user.displayName)); }
 
   // 租金退款、退押与押金抵扣沿原实收和凭证登记，模拟动作仍受演练限制。
-  @Get("orders/:orderId/funding-events") fundingEvents(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string) { return this.funding.listEvents(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId); }
+  @Get("orders/:orderId/funding-events") fundingEvents(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string) {
+    return this.funding.listEvents(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId, undefined,
+      { includeCaptureSources: true });
+  }
   @Post("orders/:orderId/funding-events/initiate") @HttpCode(201) async initiateFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: InitiateRentalFundingDto) { return this.committed(req.user.tenantId, await this.funding.recordEvent(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId, { instrument: body.instrument, action: "initiate", idempotencyKey: body.idempotencyKey, reason: body.reason, paymentMethod: parseRentalOfflinePaymentMethod(body.paymentMethod) }, req.user.displayName)); }
   @Post("orders/:orderId/funding-events/append") @HttpCode(201) async appendFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: RentalFundingAmountDto) {
     if (body.offlineDeposit || body.offlineRentalRefund) throw new BadRequestException("线下处置凭证不能用于追加收款");
@@ -384,12 +387,13 @@ export class RentalBusinessController {
     const proof = body.offlineRentalRefund ?? body.offlineDeposit;
     if (proof) {
       const instrument = body.offlineRentalRefund ? "rental" : "deposit";
+      const captureRefund = body.offlineDeposit?.refundCapture === true;
       if (body.offlineDeposit && body.offlineRentalRefund || body.instrument !== instrument || !req.user.id
-        || instrument === "rental" && action !== "refund" || Array.isArray(proof))
+        || instrument === "rental" && action !== "refund" || captureRefund && action !== "refund" || Array.isArray(proof))
         throw new BadRequestException("线下处置必须与原款项和动作一致");
       await this.core.getOrder(tenantId, orderId);
       const result = await this.funding.recordOfflineDisposition(tenantId, workspaceId, orderId, {
-        instrument, action, amount: body.amount, reason: body.reason, idempotencyKey: body.idempotencyKey,
+        instrument, action: captureRefund ? "capture_refund" : action, amount: body.amount, reason: body.reason, idempotencyKey: body.idempotencyKey,
         sourceEventId: proof.sourceEventId, evidenceFileAssetId: proof.evidenceFileAssetId,
         paymentMethod: action === "refund" ? parseRentalOfflinePaymentMethod(body.paymentMethod) : undefined
       }, { id: req.user.id, name: req.user.displayName }, async tx => {

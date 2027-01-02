@@ -4,7 +4,8 @@ import { Decimal, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { OrderFundingCashSource } from "./confirmed-rent-cash";
 import type { InsuranceClaimCustomerFunds } from "./insurance-claim";
-import { RENTAL_CURRENCY_CODES } from "./contracts";
+import { RENTAL_CURRENCY_CODES, RENTAL_OFFLINE_PAYMENT_METHOD_CODES } from "./contracts";
+import { offlineDepositReceipts } from "./offline-deposit-receipts";
 import { roundMoney, sumMoney } from "./money";
 
 type Tx = Pick<RentalCoreFactTransaction, "$queryRaw">;
@@ -18,7 +19,7 @@ type Refund = { id: string; paymentIntentId: string; provider: string; method: s
   status: string; revision: number; externalRefundId: string | null; succeededAt: Date | null; fundedAt: Date | null;
   createdAt: Date; updatedAt: Date };
 type Registration = { id: string; instrument: string; amount: unknown; status: string; confirmedAt: Date | null;
-  confirmedBy: string | null; fundingEventId: string | null };
+  confirmedBy: string | null; fundingEventId: string | null; paymentMethod: string; evidenceFileAssetId: string | null };
 type Disposition = { id: string; action: string; fundingEventId: string | null; sourceEventId: string | null;
   amount: unknown; idempotencyKey: string | null; paymentMethod: string | null; hasEvidence: boolean; createdAt: Date };
 const invalid = () => new ConflictException("原客户资金、收退凭据或原款关系待核");
@@ -48,7 +49,7 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
     tx.$queryRaw<Refund[]>(sql`SELECT id,"paymentIntentId",provider,method,amount,currency,status,revision,"externalRefundId",
       "succeededAt","fundedAt","createdAt","updatedAt" FROM rental_payment_refunds
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId} ORDER BY "createdAt",id LIMIT 201`),
-    tx.$queryRaw<Registration[]>(sql`SELECT id,instrument,amount,status,"confirmedAt","confirmedBy","fundingEventId"
+    tx.$queryRaw<Registration[]>(sql`SELECT id,instrument,amount,status,"confirmedAt","confirmedBy","fundingEventId","paymentMethod","evidenceFileAssetId"
       FROM rental_offline_payment_registrations WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
       ORDER BY "registeredAt",id LIMIT 201`),
     tx.$queryRaw<Disposition[]>(sql`SELECT id,action,"createdAt",detail->>'fundingEventId' AS "fundingEventId",
@@ -56,7 +57,7 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
       detail#>>'{request,idempotencyKey}' AS "idempotencyKey",detail#>>'{request,paymentMethod}' AS "paymentMethod",
       NULLIF(detail#>>'{request,evidenceFileAssetId}','') IS NOT NULL AS "hasEvidence"
       FROM "OperationLog" WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "rentalOrderId"=${orderId}
-      AND action IN ('deposit.offline.refund','deposit.offline.capture','rental.offline.refund') ORDER BY "createdAt",id LIMIT 201`)
+      AND action IN ('deposit.offline.refund','deposit.offline.capture','deposit.offline.capture_refund','rental.offline.refund') ORDER BY "createdAt",id LIMIT 201`)
   ]);
   if ([raw, payments, refunds, registrations, dispositions].some(rows => rows.length > 200) || raw.length !== facts.events.length)
     throw new ConflictException("原资金勾稽超过完整读取上限或读取期间已变化");
@@ -80,7 +81,8 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
     if (!row || row.instrument !== original.instrument || row.action !== original.action || cashEvidenceAmount(row.amount) !== original.amount
       || cashEvidenceTime(row.at) !== original.at || providers.recordedProvider !== undefined && providers.recordedProvider !== row.provider
       || !["rental", "deposit", "preauthorization"].includes(original.instrument)
-      || !["initiate", "append", "capture", "refund", "release", "fail"].includes(original.action)
+      || !["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"].includes(original.action)
+      || original.action === "capture_refund" && (row.instrument !== "deposit" || row.provider !== "offline")
       || !["original_recorded_funds", "simulation_or_unverified_not_real_funds"].includes(original.accounting)
       || providers.accountingProvider !== undefined && providers.accountingProvider !== row.provider
         && !(row.provider === "mock" && providers.accountingProvider === "offline")) throw invalid();
@@ -105,6 +107,9 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
           && payment.currency === facts.currency && cashEvidenceAmount(payment.amount) === event.amount)
           event.receipt = { kind: "online_payment", id: payment.id, originalId: null, revision: null, status: payment.status };
       }
+    } else if (row.action === "capture_refund") {
+      // 抵扣实退引用抵扣而非收押。等全部原件可见后再一起验，不能靠同毫秒流水排序。
+      return event;
     } else if (offline) {
       const logs = disposed.get(row.id) ?? [], log = logs.length === 1 ? logs[0] : undefined;
       const source = log?.sourceEventId ? eventsById.get(log.sourceEventId) : undefined;
@@ -139,6 +144,30 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
     if (!event.receipt) gaps.push("funding_receipt_unverified");
     return event;
   });
+  const returns = events.filter(event => event.action === "capture_refund");
+  if (returns.length) {
+    const logs = await tx.$queryRaw<Array<{ action: string; detail: unknown }>>(sql`SELECT action,
+      jsonb_build_object('fundingEventId', detail->'fundingEventId','request',detail->'request') AS detail
+      FROM "OperationLog" WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "rentalOrderId"=${orderId}
+      AND action IN ('deposit.offline.refund','deposit.offline.capture','deposit.offline.capture_refund') LIMIT 201`);
+    const deposits = events.filter(event => event.instrument === "deposit" && event.accounting === "original_recorded_funds");
+    const book = offlineDepositReceipts(deposits.map(event => {
+      const row = eventsById.get(event.id)!;
+      // 历史 mock 须有原确认登记。其他渠道不得当作线下实收或处置。
+      const provider = row.provider === "offline" || row.provider === "mock" && event.receipt?.kind === "offline_registration"
+        ? "offline" as const : "mock" as const;
+      return { ...event, provider, at: row.at, idempotencyKey: row.idempotencyKey,
+        paymentMethod: RENTAL_OFFLINE_PAYMENT_METHOD_CODES.find(value => value === row.paymentMethod) };
+    }), registrations.filter(row => row.instrument === "deposit" && row.status === "confirmed"), logs);
+    for (const event of returns) {
+      const original = book?.refunds.get(event.id), audits = disposed.get(event.id);
+      const captures = original && disposed.get(original.captureEventId);
+      if (original && audits?.length === 1 && captures?.length === 1) {
+        event.originalEventId = original.captureEventId;
+        event.receipt = { kind: "offline_disposition", id: audits[0].id, originalId: captures[0].id, revision: null, status: "recorded" };
+      } else event.gaps.push("funding_receipt_unverified");
+    }
+  }
   const receipts = new Map<string, Projection[]>();
   for (const event of events) if (event.receipt) {
     const key = JSON.stringify([event.receipt.kind,event.receipt.id]), uses = receipts.get(key) ?? [];
@@ -155,5 +184,8 @@ export async function readOrderCashEvidence(tx: Tx, scope: OrderCashScope,
   }
   for (const [id, rows] of used) if (sumMoney(rows.map(row => row.amount)) > projected.get(id)!.amount)
     rows.forEach(row => row.gaps.push("original_receipt_overdrawn"));
+  // 先核完收押的原款占用和抵扣身份，再让实退沿该抵扣分到同一损失。
+  for (const event of returns) if (event.originalEventId && projected.get(event.originalEventId)?.gaps.length
+    && !event.gaps.includes("original_receipt_unverified")) event.gaps.push("original_receipt_unverified");
   return { events, payments, refunds, dispositions, receipts };
 }

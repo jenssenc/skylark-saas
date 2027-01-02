@@ -638,8 +638,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   RentalPostPickupExchangeResult: objectOf({ order: objectSchema, change: ref("RentalOrderChangeRecord") }, ["order", "change"]),
   RentalFundingEvent: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
     instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
-    action: { type: "string", enum: ["initiate", "append", "capture", "refund", "release", "fail"] },
+    action: { type: "string", enum: ["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"] },
     amount: numberSchema, balanceAfter: numberSchema,
+    captureSource: objectOf({ depositEventId: stringSchema, remaining: numberSchema,
+      paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] } }, ["depositEventId", "paymentMethod", "remaining"]),
+    captureReturn: objectOf({ depositEventId: stringSchema, captureEventId: stringSchema,
+      evidenceHash: { type: "string", pattern: "^[a-f0-9]{64}$" } }, ["depositEventId", "captureEventId", "evidenceHash"]),
     provider: { type: "string", enum: ["mock", "offline", "alipay", "wechat_pay", "stripe"] },
     paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] },
     idempotencyKey: stringSchema, reason: stringSchema, operator: stringSchema, failureCode: stringSchema,
@@ -721,11 +725,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer", null], nullable: true, description: "追加或退款时省略或 null 采用 offline_cash，抵扣时原 Controller 采用 undefined。" },
       offlineDeposit: {
         ...objectOf({
+          refundCapture: { type: "boolean", enum: [true], description: "仅在退回已抵扣款时提供。sourceEventId 必须指向原抵扣流水。" },
           sourceEventId: { type: "string", minLength: 1, maxLength: 191 },
           evidenceFileAssetId: { type: "string", minLength: 1, maxLength: 191 }
         }, ["sourceEventId", "evidenceFileAssetId"]),
         nullable: true,
-        description: "仅原线下实收押金的退款或抵扣，绑定本订单原 offline 收款事件和同空间已完成的线下凭证。退款方式须匹配原实收方式。"
+        description: "抵扣与退余押引用原线下收押。退回已抵扣款须明确引用原抵扣，复核原收押方式和整单可退额。均只登记已核凭证，不发起划款。"
       },
       offlineRentalRefund: {
         ...objectOf({
@@ -770,6 +775,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
       ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),
     deposit: objectOf({ collected: numberSchema, captured: numberSchema, refunded: numberSchema, balance: numberSchema,
+      captureRefunded: { type: "number", minimum: 0, description: "已退抵扣额，已计入 refunded 并从 captured 扣除。" },
       requiredAmount: numberSchema, pendingExtensionAmount: numberSchema, due: numberSchema },
       ["collected", "captured", "refunded", "balance", "requiredAmount", "pendingExtensionAmount", "due"]),
     preauthorization: objectOf({ frozen: numberSchema, captured: numberSchema, released: numberSchema, balance: numberSchema,

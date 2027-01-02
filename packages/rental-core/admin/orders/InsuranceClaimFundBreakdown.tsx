@@ -4,7 +4,7 @@ import { Alert, DataTableText, RecordDetailStack, RecordDisclosure, RecordFacts,
 import { claimFundReference } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceClaimFundVerification, insuranceFundDirections as directions,
+import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceClaimFundVerification, insuranceFundDirectionText,
   insuranceFundInstruments as instruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 type FundSources = NonNullable<NonNullable<InsuranceClaimDetail["reconciliation"]>["sources"]>;
@@ -59,7 +59,7 @@ export function OriginalFundLines({ rows, action, title = "逐笔原款与损失
       { key: "version", label: t("原款来源版本"), value: line.reference.version, wide: true },
       ...(line.reference.kind === "insurance_transaction" ? [{ key: "insurance", label: t("原保险编号"), value: line.reference.insuranceId, wide: true }] : []),
       { key: "instrument", label: t("账户"), value: t(instruments[line.instrument]) },
-      { key: "direction", label: t("类型"), value: t(directions[line.direction]) },
+      { key: "direction", label: t("类型"), value: t(insuranceFundDirectionText(line)) },
       { key: "amount", label: t("原款金额"), value: <InsuranceClaimAmount value={line.amount} currency={line.currency} /> },
       { key: "beneficiary", label: t("原受益方"), value: t(insuranceCaseBeneficiaries[line.beneficiary]) },
       { key: "at", label: t("实际发生时间（UTC）"), value: insuranceCaseTime(line.occurredAt) ?? t("待核实") },
@@ -95,7 +95,7 @@ export function OriginalFundLines({ rows, action, title = "逐笔原款与损失
     {toggle}<Table dataSource={rows} rowKey={row => referenceKey(row.reference)} pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? details : undefined} expandable={compact ? undefined : { expandedRowRender: details }} columns={[
         { title: t("逐笔原款编号"), render: (_, row) => <DataTableText primary={referenceId(row.reference)}
-          secondary={t(instruments[row.instrument]) + " · " + t(directions[row.direction])} /> },
+          secondary={t(instruments[row.instrument]) + " · " + t(insuranceFundDirectionText(row))} /> },
         { title: t("原款金额"), render: (_, row) => <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
         { title: t("逐损失未归属金额"), render: (_, row) => <InsuranceClaimAmount value={row.unassignedAmount} currency={row.currency} /> },
         { title: t("原交易核实状态"), render: (_, row) => <DataTableText
@@ -121,8 +121,8 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
         { key: "charge", label: t("原客户应收"), value: money(loss.customerCharge) },
         { key: "waiver", label: t("原免赔减免"), value: money(loss.waiverReduction) },
         { key: "received", label: t("本损失客户实收"), value: money(loss.customer?.received) },
-        { key: "refunded", label: t("本损失客户实退"), value: money(loss.customer?.refunded) },
-        { key: "captured", label: t("本损失客户抵扣"), value: money(loss.customer?.captured) },
+        { key: "refunded", label: t("本损失客户实退（租金及抵扣实退）"), value: money(loss.customer?.refunded) },
+        { key: "captured", label: t("本损失客户原押金抵扣"), value: money(loss.customer?.captured) },
         { key: "net", label: t("本损失客户已核净额"), value: money(loss.customer?.net) },
         { key: "overpayment", label: t("本损失客户多收待核退"), value: money(loss.customerSameLoss === undefined
           ? loss.customerOverpayment : loss.customerSameLoss?.refundPending) },
@@ -154,8 +154,8 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
       <RecordDisclosure title={t("同损失客户原款")}>
         {loss.customerSameLoss ? <RecordFacts items={[
           { key: "received", label: t("同损失客户实收"), value: money(loss.customerSameLoss.received) },
-          { key: "captured", label: t("同损失客户押金抵扣"), value: money(loss.customerSameLoss.captured) },
-          { key: "refunded", label: t("同损失客户实退"), value: money(loss.customerSameLoss.refunded) },
+          { key: "captured", label: t("同损失客户原押金抵扣"), value: money(loss.customerSameLoss.captured) },
+          { key: "refunded", label: t("同损失客户实退（租金及抵扣实退）"), value: money(loss.customerSameLoss.refunded) },
           { key: "net", label: t("同损失客户已核净额"), value: money(loss.customerSameLoss.net) }
         ]} /> : <span>{t(loss.customerSameLoss === undefined
           ? "旧版原件未提供同损失客户资金，待核实。" : "同损失客户资金依据待核实。")}</span>}
@@ -175,8 +175,8 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
     </RecordDetailStack>;
   };
   return <RecordDisclosure title={t("逐损失收退与赔偿核对")}><RecordDetailStack>
-    <Alert type="info" title={t(showInsurance ? "客户净额含本损失已核抵扣，实际收退分列。保险金额按原受益方分别核对。"
-      : "客户净额含本损失已核抵扣，实际收退分列。")} />
+    <Alert type="info" title={t("逐损失抵扣保留原抵扣额，实退包含该损失租金退款与抵扣实退。净额沿原账显示。")}
+      description={showInsurance ? t("保险金额按原受益方分别核对。") : undefined} />
     <p>{t("多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。")}</p>
     <p>{t("费用核减、免赔减免与同损失客户收退分别核对。独立费用沿原合同，实际退款沿原单和原收据核对。")}</p>
     {toggle}<Table dataSource={rows} rowKey={row => lossKey(row.source)} pagination={false} scroll={{ x: "max-content" }}

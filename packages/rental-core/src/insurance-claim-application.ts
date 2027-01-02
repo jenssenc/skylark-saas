@@ -53,6 +53,7 @@ export interface InsuranceClaimSourceReads {
 }
 type Services = Pick<RentalApplication, "foundation" | "claimMaterials"> & InsuranceClaimSourceReads & { entitlement: RentalIndustryEntitlement<Tx> };
 type Intent = { request: InsuranceClaimRequest; originVersion: string; userId: string };
+type QuerySource = { request: InsuranceClaimRequest; scope: ClaimIdentity; userId: string };
 type Params = Pick<ClaimIdentity, "orderId" | "insuranceId" | "caseId">;
 const uuid = z.string().uuid();
 const scopeOf = (actor: ClaimScope, p: Params): ClaimIdentity => ({ tenantId: actor.tenantId, workspaceId: actor.workspaceId,
@@ -544,28 +545,46 @@ export class InsuranceClaimApplication {
 
   async query(p: Params, requestId: string) {
     if (!uuid.safeParse(requestId).success) throw absent();
-    const request = await this.within(p, "read", undefined, async (tx, scope, actor) => {
-      if (!has(CLAIM_SUBMIT) && !has(CLAIM_VERIFY)) throw denied();
-      const { ledger } = await readClaimLedger(tx, scope);
-      const request = ledger.applications.get(requestId)?.request;
-      if (!request) throw absent();
-      await this.permit(tx, scope, actor, request, "query");
-      return request;
-    });
+    let source: QuerySource | undefined, dispatched = false;
     let result: InsuranceClaimResult;
-    try { result = await waitForInsuranceProvider(signal => this.provider!.claims!.query(structuredClone(request), signal)); }
-    catch { result = { status: "unknown" }; }
-    await this.accept(p, request, result);
+    try {
+      result = await waitForInsuranceProvider(signal => {
+        if (!source) throw claimMismatch();
+        dispatched = true;
+        return this.provider!.claims!.query(structuredClone(source.request), signal);
+      }, 8000, async () => {
+        // 原申请和当前查询许可在同一原单锁内核对，等待锁和复权也计入本次出站预算。
+        // 案件核定或重开不意味着旧申请再无赔款、追回，不能改查最新申请或跳过原号。
+        source = await this.within(p, "write", undefined, async (tx, scope, actor) => {
+          if (!has(CLAIM_SUBMIT) && !has(CLAIM_VERIFY)) throw denied();
+          const { ledger } = await readClaimLedger(tx, scope);
+          const request = ledger.applications.get(requestId)?.request;
+          if (!request) throw absent();
+          await this.permit(tx, scope, actor, request, "query");
+          return { request, scope, userId: actor.userId };
+        });
+      });
+    } catch (error) {
+      // 未出站的拒绝不能冒作供方未知并追加观察；已出站失败仍只核原申请。
+      if (!dispatched) throw error;
+      result = { status: "unknown" };
+    }
+    if (!source) throw claimMismatch();
+    await this.accept(p, source.request, result, source);
     return this.detail(p);
   }
 
-  private accept(p: Params, request: InsuranceClaimRequest, result: InsuranceClaimResult) {
+  private accept(p: Params, request: InsuranceClaimRequest, result: InsuranceClaimResult,
+    query?: Pick<QuerySource, "scope" | "userId">) {
     return this.within(p, "write", undefined, async (tx, scope, actor) => {
       if (!has(CLAIM_SUBMIT) && !has(CLAIM_VERIFY)) throw denied();
+      if (query && (query.userId !== actor.userId || !same(query.scope, scope))) throw denied();
       const { ledger } = await readClaimLedger(tx, scope);
       const original = ledger.applications.get(request.requestId);
       if (!original || !ledger.limitKey || !same(original.request, request)) throw claimMismatch();
-      if (!await this.configured(tx, scope, request.binding)) throw new ServiceUnavailableException("原保险商户或配置已变化");
+      // 查询答复只可沿原查询主体及其当前许可落账；提交答复仍沿原派发语义核配置。
+      if (query) await this.permit(tx, scope, actor, request, "query");
+      else if (!await this.configured(tx, scope, request.binding)) throw new ServiceUnavailableException("原保险商户或配置已变化");
       if (result.status === "unknown") {
         if (ledger.pending?.requestId === request.requestId && ledger.pending.status === "dispatching")
           await appendClaim(tx, scope, ledger, actor.userId, original.caseRevision, request.requestId, ledger.limitKey, { kind: "unknown" });

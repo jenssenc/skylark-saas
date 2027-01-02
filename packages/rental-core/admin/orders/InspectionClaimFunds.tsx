@@ -53,7 +53,9 @@ export function InspectionClaimFunds({ operation, caseId }: { operation: ReturnT
       <Alert type="info" title={t("收退金额按整单列示。请逐项核对客户应收，不能将整单实收或未抵扣的押金计为本案赔偿。")} />
       <RecordFacts items={[
         { key: "net", label: t("原单租金与费用净实收"), value: <InsuranceClaimAmount value={customer?.rental?.netReceived} currency={funds.currency} /> },
-        { key: "captured", label: t("原单押金抵扣"), value: <InsuranceClaimAmount value={customer?.deposit?.captured} currency={funds.currency} /> },
+        { key: "captured", label: t("原单押金净抵扣"), value: <InsuranceClaimAmount value={customer?.deposit?.captured} currency={funds.currency} /> },
+        { key: "refunded", label: t("原单押金累计实退"), value: <InsuranceClaimAmount value={customer?.deposit?.refunded} currency={funds.currency} /> },
+        { key: "captureRefunded", label: t("其中已抵扣押金实退"), value: <InsuranceClaimAmount value={customer?.deposit?.captureRefunded} currency={funds.currency} /> },
         { key: "balance", label: t("原单押金余额"), value: <InsuranceClaimAmount value={customer?.deposit?.balance} currency={funds.currency} /> },
         { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, funds.gaps), wide: true },
         { key: "version", label: t("原资金来源版本"), value: funds.sourceVersion, wide: true }

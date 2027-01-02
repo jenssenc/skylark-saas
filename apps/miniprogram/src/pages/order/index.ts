@@ -841,7 +841,13 @@ Page({
         : balance < 0 ? "多收待核 " + formatMoney(-balance, currency || undefined)
           : pendingExtension ? "租金无待付，续租尚未生效，请勿重复付款" : "租金无待付",
       refundText: funding && funding.rental.refunded > 0 ? `已退款 ${formatMoney(funding.rental.refunded, currency || undefined)}` : "",
-      depositText: funding ? `应收 ${formatMoney(funding.deposit.requiredAmount, currency || undefined)} · 已收 ${formatMoney(funding.deposit.collected, currency || undefined)} · 已退 ${formatMoney(funding.deposit.refunded, currency || undefined)} · 已抵扣 ${formatMoney(funding.deposit.captured, currency || undefined)}` : "",
+      depositText: funding ? [
+        `应收 ${formatMoney(funding.deposit.requiredAmount, currency || undefined)}`,
+        `已收 ${formatMoney(funding.deposit.collected, currency || undefined)}`,
+        `净抵扣 ${formatMoney(funding.deposit.captured, currency || undefined)}`,
+        `累计实退 ${formatMoney(funding.deposit.refunded, currency || undefined)}`,
+        `其中抵扣实退 ${formatMoney(funding.deposit.captureRefunded, currency || undefined, { missing: "待核实" })}`
+      ].join(" · ") : "",
       preAuthText: funding ? `应冻 ${formatMoney(funding.preauthorization.requiredAmount, currency || undefined)} · 已冻 ${formatMoney(funding.preauthorization.frozen, currency || undefined)} · 已扣 ${formatMoney(funding.preauthorization.captured, currency || undefined)} · 已释放 ${formatMoney(funding.preauthorization.released, currency || undefined)}` : "",
       overdue: order.status === "renting" && Date.parse(effectiveEnd) < serverNow(),
       extensions: extensions.map((row) => ({

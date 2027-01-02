@@ -4,8 +4,8 @@ import { formatMoney } from "../../core/money";
 import { canEditClaimFund } from "./fund-editor";
 
 const missing = "待核实";
-const instruments = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权" };
-const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", release: "释放", fail: "记录失败" };
+const instruments = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权", insurance: "保险赔款" };
+const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", capture_refund: "退还已抵扣押金", release: "释放", fail: "记录失败" };
 const receiptKinds = { online_payment: "原线上收款", online_refund: "原线上退款", offline_registration: "原线下登记",
   offline_disposition: "原线下处置" };
 const pendingKinds = { payment: "原收款请求", refund: "原退款请求", offline_registration: "原线下登记" };
@@ -69,18 +69,23 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
     facts: ["原案件修订 " + value.caseRevision, "原订单资金更新时间 " + at(value.sourceOrderUpdatedAt),
       "原单租金与费用实收 " + money(customer?.rental?.collected), "原单租金与费用实退 " + money(customer?.rental?.refunded),
       "原单租金与费用净实收 " + money(customer?.rental?.netReceived),
-      "原单押金实收 " + money(customer?.deposit?.collected), "原单押金抵扣 " + money(customer?.deposit?.captured),
-      "原单押金实退 " + money(customer?.deposit?.refunded), "原单押金余额 " + money(customer?.deposit?.balance),
+      "原单押金实收 " + money(customer?.deposit?.collected), "原单押金净抵扣 " + money(customer?.deposit?.captured),
+      "原单押金累计实退 " + money(customer?.deposit?.refunded),
+      "其中已抵扣押金实退 " + money(customer?.deposit?.captureRefunded), "原单押金余额 " + money(customer?.deposit?.balance),
+      "押金累计实退包含余额退回与抵扣实退，其中抵扣实退已计入累计实退并冲减净抵扣。旧版缺少拆分时保留待核。",
       "原单预授权冻结 " + money(customer?.preauthorization?.frozen), "原单预授权抵扣 " + money(customer?.preauthorization?.captured),
       "原单预授权释放 " + money(customer?.preauthorization?.released), "原单预授权余额 " + money(customer?.preauthorization?.balance)].join("\n"),
     sourceVersion: value.sourceVersion,
     gaps: reasons(value.gaps),
     customerAvailable: !!customer,
     events: (customer?.events ?? []).map(row => ({ id: row.id,
-      title: (instruments[row.instrument] ?? missing) + " · " + (actions[row.action] ?? missing) + " · " + money(row.amount),
+      title: (instruments[row.instrument] ?? missing) + " · "
+        + (row.instrument === "deposit" && row.action === "refund" ? "退还押金余额" : actions[row.action] ?? missing) + " · " + money(row.amount),
       facts: ["原资金事件 " + row.id,
         "资金口径 " + (row.accounting === "original_recorded_funds" ? "原实际资金记录" : "模拟或未核资金"),
-        "对应原资金事件 " + (row.originalEventId ?? "未提供"), "实际发生 " + at(row.occurredAt), "登记于 " + at(row.recordedAt),
+        (row.action === "capture_refund" ? "原抵扣资金事件 " : "对应原资金事件 ")
+          + (row.originalEventId ?? (row.action === "capture_refund" ? missing : "未提供")),
+        "实际发生 " + at(row.occurredAt), "登记于 " + at(row.recordedAt),
         "原凭据 " + (row.receipt ? (receiptKinds[row.receipt.kind] ?? missing) + " · " + row.receipt.id : missing),
         "原凭据修订 " + (row.receipt?.revision ?? missing), "对应原凭据 " + (row.receipt?.originalId ?? "未提供")].join("\n"),
       gaps: reasons(row.gaps) })),
@@ -95,7 +100,9 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
     allocations: (allocation?.allocations ?? []).map(row => ({
       id: row.reference.kind === "customer_funding_event" ? row.reference.eventId : "",
       canEdit: canVerify && canEditClaimFund(value, row),
-      title: (directions[row.direction] ?? missing) + " · " + money(row.amount),
+      title: (instruments[row.instrument] ?? missing) + " · "
+        + (row.instrument === "deposit" && row.direction === "refund" ? "退还已抵扣押金" : directions[row.direction] ?? missing)
+        + " · " + money(row.amount),
       facts: ["原资金事件 " + (row.reference.kind === "customer_funding_event" ? row.reference.eventId : missing),
         "原资金版本 " + row.reference.version, "发生时刻 " + at(row.occurredAt),
         "原款核验 " + (row.verified ? "已核实" : missing),
@@ -115,8 +122,10 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
       title: "原检查 " + row.source.inspectionId + " · 异常项 " + (row.source.exceptionIndex + 1),
       facts: ["原检查修订 " + row.inspectionRevision, "原始核损 " + money(row.assessed), "原客户应收 " + money(row.customerCharge),
         "原免赔减免 " + money(row.waiverReduction), "本损失客户已核实收 " + money(row.customer?.received),
-        "本损失客户已核实退 " + money(row.customer?.refunded), "本损失已核押金抵扣 " + money(row.customer?.captured),
+        "本损失客户已核实退（租金及抵扣实退） " + money(row.customer?.refunded),
+        "本损失原押金抵扣 " + money(row.customer?.captured),
         "本损失客户已核净额（含抵扣） " + money(row.customer?.net),
+        "逐损失抵扣保留原抵扣额，实退包含该损失租金退款与抵扣实退。净额沿原账显示。",
         "本损失客户多收待核退 " + money(row.customerSameLoss === undefined ? row.customerOverpayment : row.customerSameLoss?.refundPending),
         "多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。"].join("\n"),
       liabilityFacts: row.customerLiability ? [
@@ -131,8 +140,8 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
       ].join("\n") : row.customerLiability === undefined ? "旧版原件未提供客户费用裁定变化，待核实。" : "客户费用裁定依据待核实。",
       sameLossFacts: row.customerSameLoss ? [
         "同损失客户实收 " + money(row.customerSameLoss.received),
-        "同损失客户押金抵扣 " + money(row.customerSameLoss.captured),
-        "同损失客户实退 " + money(row.customerSameLoss.refunded),
+        "同损失客户原押金抵扣 " + money(row.customerSameLoss.captured),
+        "同损失客户实退（租金及抵扣实退） " + money(row.customerSameLoss.refunded),
         "同损失客户已核净额 " + money(row.customerSameLoss.net)
       ].join("\n") : row.customerSameLoss === undefined ? "旧版原件未提供同损失客户资金，待核实。" : "同损失客户资金依据待核实。",
       gaps: reasons(row.gaps) }))

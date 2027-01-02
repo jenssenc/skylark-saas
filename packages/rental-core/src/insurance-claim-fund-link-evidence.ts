@@ -13,7 +13,7 @@ const common = { key: insuranceHash, identity: insuranceHash, amount: claimFundL
   instrument: z.enum(["insurance", "rental", "deposit"]), beneficiary: z.enum(["tenant", "order_customer", "repairer"]) };
 export const claimFundSource = z.object({ ...common, reference: claimFundReference,
   direction: z.enum(["payment", "recovery", "receipt", "refund", "capture"]),
-  original: z.object({ ...common, direction: z.enum(["payment", "receipt"]) }).strict().nullable()
+  original: z.object({ ...common, direction: z.enum(["payment", "receipt", "capture"]) }).strict().nullable()
 }).strict();
 export type ClaimFundSource = z.infer<typeof claimFundSource>;
 export const claimFundRoot = (source: ClaimFundSource) => source.original?.key ?? source.key;
@@ -53,16 +53,18 @@ export function customerClaimFundEvidence(scope: Pick<ClaimIdentity, "orderId" |
   if (!event || !customer || customer.orderId !== scope.orderId || customer.caseId !== scope.caseId
     || reference.version !== hash(event) || event.accounting !== "original_recorded_funds" || !event.receipt || event.gaps.length) throw invalid();
   const fact = (row: typeof event) => customerFundingFact(scope.orderId, row);
-  const refund = event.instrument === "rental" && event.action === "refund";
+  const returnedCapture = event.instrument === "deposit" && event.action === "capture_refund";
+  const refund = returnedCapture || event.instrument === "rental" && event.action === "refund";
   const receipt = event.instrument === "rental" && (event.action === "initiate" || event.action === "append");
   const capture = event.instrument === "deposit" && event.action === "capture";
   const original = refund && customer.events.find(row => row.id === event.originalEventId);
-  if (!refund && !receipt && !capture || refund && (!original || original.instrument !== "rental"
-    || original.action !== "initiate" && original.action !== "append" || !original.receipt || original.gaps.length
+  if (!refund && !receipt && !capture || refund && (!original || original.instrument !== event.instrument
+    || (returnedCapture ? original.action !== "capture" : original.action !== "initiate" && original.action !== "append")
+    || !original.receipt || original.gaps.length
     || original.accounting !== "original_recorded_funds" || original.currency !== event.currency)) throw invalid();
   const source = claimFundSource.parse({ ...fact(event), reference, beneficiary: refund ? "order_customer" : "tenant",
     direction: refund ? "refund" : capture ? "capture" : "receipt",
-    original: original ? { ...fact(original), direction: "receipt" } : null });
+    original: original ? { ...fact(original), direction: returnedCapture ? "capture" : "receipt" } : null });
   return checkedSource(line, source);
 }
 

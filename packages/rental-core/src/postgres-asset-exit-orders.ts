@@ -10,12 +10,13 @@ import { RENTAL_OFFLINE_PAYMENT_METHOD_CODES, type RentalRuleConfig } from "./co
 import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
 import { pendingExtensionCountsAsDue } from "./extension-lifecycle";
+import { depositOperations, offlineDepositReceipts, type DepositAudit } from "./offline-deposit-receipts";
 import { assertActionApplies, deriveFundingLedgers, isRealFundingEvent, resolveOfflineFundingEvents } from "./funding-events";
 import { hasOriginalRentalCurrency, sumMoney } from "./money";
 import { postgresUtc } from "./postgres-utc";
 
 const eventSchema = z.object({ id: z.string(), tenantId: z.string(), workspaceId: z.string(), orderId: z.string(),
-  instrument: z.enum(["deposit", "preauthorization"]), action: z.enum(["initiate", "append", "capture", "refund", "release", "fail"]),
+  instrument: z.enum(["deposit", "preauthorization"]), action: z.enum(["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"]),
   amount: z.number().finite().nonnegative(), at: z.date(), provider: z.enum(["mock", "offline", "alipay", "wechat_pay", "stripe"]),
   paymentMethod: z.enum(RENTAL_OFFLINE_PAYMENT_METHOD_CODES).optional(), idempotencyKey: z.string().min(1) });
 const reservationBuffers = z.object({ fulfillment: z.object({ pickupBufferMinutes: z.number().int().nonnegative().optional(),
@@ -55,41 +56,6 @@ function unresolvedHandover(order: OrderSecurity, at: Date) {
     || signed < sent || !carrierBillableWindow({ signedAt: signed, handoffAt: handoff }) || received < handoff || received > at;
 }
 
-type DepositAudit = { action: string; detail: unknown };
-const adjustmentProof = z.object({ fundingEventId: z.string().min(1), request: z.object({
-  sourceEventId: z.string().min(1), evidenceFileAssetId: z.string().trim().min(1), idempotencyKey: z.string().min(1),
-  amount: z.number().positive(), action: z.enum(["capture", "refund"]), paymentMethod: z.enum(RENTAL_OFFLINE_PAYMENT_METHOD_CODES).nullable()
-}) });
-
-/** 余额相抵仍须能追到每笔线下登记及其抵扣或退款的原操作。凭证标识只在事务内比对。 */
-function verifiedDeposit(events: z.infer<typeof eventSchema>[], registrations: OrderSecurity["offlinePaymentRegistrations"], logs: DepositAudit[]) {
-  const receipts = new Map(events.filter(event => event.action === "initiate" || event.action === "append").map(row => [row.id, row]));
-  const debits = new Map(events.filter(event => event.action === "refund" || event.action === "capture").map(row => [row.id, row]));
-  if (receipts.size !== registrations.length || debits.size !== logs.length) return false;
-  const evidence = new Set(registrations.map(row => row.evidenceFileAssetId).filter(Boolean));
-  const remaining = new Map<string, number>();
-  for (const row of registrations) {
-    const receipt = row.fundingEventId && receipts.get(row.fundingEventId);
-    if (!receipt || remaining.has(receipt.id) || row.status !== "confirmed" || !row.confirmedAt || !row.confirmedBy
-      || row.instrument !== "deposit" || receipt.amount !== Number(row.amount) || receipt.paymentMethod !== row.paymentMethod
-      || receipt.idempotencyKey !== `staff-offline:${row.id}`) return false;
-    remaining.set(receipt.id, receipt.amount);
-  }
-  for (const log of logs) {
-    const proof = adjustmentProof.safeParse(log.detail);
-    if (!proof.success) return false;
-    const { fundingEventId, request } = proof.data;
-    const source = receipts.get(request.sourceEventId), debit = debits.get(fundingEventId);
-    if (!source || !debit || debit.at < source.at || debit.action !== request.action || log.action !== "deposit.offline." + debit.action
-      || request.idempotencyKey !== debit.idempotencyKey || request.amount !== debit.amount || evidence.has(request.evidenceFileAssetId)
-      || request.paymentMethod !== (debit.paymentMethod ?? null) || debit.action === "refund" && source.paymentMethod !== debit.paymentMethod) return false;
-    debits.delete(debit.id);
-    evidence.add(request.evidenceFileAssetId);
-    remaining.set(source.id, sumMoney([remaining.get(source.id)!, -debit.amount]));
-  }
-  return [...remaining.values()].every(amount => amount === 0);
-}
-
 function unresolvedSecurity(order: OrderSecurity, at: Date, logs: DepositAudit[]) {
   const { fundingEvents, offlinePaymentRegistrations: offline, extensions } = order;
   // 现有在线支付端口只核租金。单独出现的非租金支付意图缺少原域结清依据，不能按已收或已退放行。
@@ -111,9 +77,9 @@ function unresolvedSecurity(order: OrderSecurity, at: Date, logs: DepositAudit[]
   const resolved = resolveOfflineFundingEvents(events, offline);
   const real = resolved.filter(isRealFundingEvent);
   // 原服务的外部渠道只办理租金，保证金实款目前须有完整的线下登记和原凭证。
-  if (real.some(event => event.provider !== "offline" || event.instrument !== "deposit" || event.amount <= 0)
-    || !verifiedDeposit(real, offline, logs)) return true;
-  if (resolved.some(event => event.provider === "mock" && (event.paymentMethod || event.idempotencyKey.startsWith("staff-offline:")))) return true;
+  const evidence = offlineDepositReceipts(real, offline, logs);
+  if (!evidence || [...evidence.balances.values()].some(value => value !== 0)) return true;
+  if (resolved.some(event => event.provider === "mock" && (event.action === "capture_refund" || event.paymentMethod || event.idempotencyKey.startsWith("staff-offline:")))) return true;
   // 分开核对真实和演练余额，禁止用模拟退款抵消真实押金或用预授权释放抵消押金。
   const { deposit, preauthorization } = deriveFundingLedgers(real);
   const simulated = resolved.filter(event => event.provider === "mock");
@@ -321,7 +287,7 @@ export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: As
   if (deposits.length) {
     const limit = deposits.reduce((n, order) => n + order.fundingEvents.length, 0);
     const rows = await tx.operationLog.findMany({ where: { tenantId, workspaceId, rentalOrderId: { in: deposits.map(order => order.id) },
-      action: { in: ["deposit.offline.refund", "deposit.offline.capture"] } }, take: limit + 1,
+      action: { in: depositOperations } }, take: limit + 1,
       select: { rentalOrderId: true, action: true, detail: true } });
     if (rows.length > limit) throw new ConflictException("原保证金处置记录超过可核资金流水，请核对原订单");
     for (const row of rows) {

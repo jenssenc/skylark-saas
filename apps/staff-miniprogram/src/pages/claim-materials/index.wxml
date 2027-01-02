@@ -99,6 +99,7 @@
         <button class="btn btn--outline btn--block mt-12" bindtap="originalFund" disabled="{{busy || !fundOperation}}">读取原分款结果</button>
       </view>
     </view>
+    <view wx:if="{{materialsNotice}}" class="notice notice--warning mt-12" role="alert">{{materialsNotice}}</view>
     <view wx:if="{{revision}}" class="muted small mt-12">案件修订 {{revision}} · 照片按原检查及异常序号核对</view>
     <view wx:if="{{revision && attachmentStorageUnavailable}}" class="notice notice--warning mt-12" role="alert">当前存储无法核验补件原图，请先核对默认文件存储。已披露的材料仍可按权限撤回。</view>
     <view wx:for="{{materials}}" wx:key="id" class="card">
@@ -143,7 +144,7 @@
       <label for="claim-reason">本次办理原因</label>
       <textarea id="claim-reason" class="choice" value="{{reason}}" maxlength="1000" data-name="reason" bindinput="field" disabled="{{busy || pending}}" placeholder="补件、逐件披露或停止查看的原因"></textarea>
     </view>
-    <view class="card">
+    <view wx:if="{{canReadMaterials}}" class="card">
       <view class="subtitle">核对本人原材料操作</view>
       <text wx:if="{{pending}}" class="small mt-8" selectable="true">待核原号 {{pending}}</text>
       <input class="choice" value="{{operation}}" maxlength="128" placeholder="原操作号" data-name="operation" bindinput="field" disabled="{{busy || pending}}" />

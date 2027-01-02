@@ -19,6 +19,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { sumMoney } from "./money";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 import { insuranceAllocationOrigins, type InsuranceAllocationOrigin } from "./rental-insurance-subject-origins";
 import { attachInsuranceCompensationFunds, type CompensationFundLedgerReader } from "./postgres-asset-accounting-compensation-insurance";
 
@@ -52,8 +53,8 @@ function targetOf(item: InspectionClaimItem, bases: readonly AccountingRentBasis
       // 原冻结整份领取只归一个批次时，已核拆行可沿原领取份额反查。多批共享同一领取仍不能猜损失份额。
       const inherited = origin?.status === "available" && origin.quantity === item.quantity
         && slice.allocationId === origin.pickup.sourceAllocationId && slice.quantity === origin.pickup.quantity;
-      if ((direct || inherited) && Date.parse(slice.pickedUpAt) <= Date.parse(item.discoveredAt)
-        && (!at || Date.parse(slice.pickedUpAt) <= Date.parse(at) && Date.parse(at) <= Date.parse(slice.returnedAt)))
+      if ((direct || inherited) && insuranceCompareTime(slice.pickedUpAt, item.discoveredAt) <= 0
+        && (!at || insuranceCompareTime(slice.pickedUpAt, at) <= 0 && insuranceCompareTime(at, slice.returnedAt) <= 0))
         candidates.add(share.lotId);
     }
   }
@@ -88,7 +89,8 @@ function compensation(item: InspectionClaimItem, order: RentalOrder, bases: read
   const times = [item.discoveredAt, item.reviewedAt, ...item.adjustments.map(row => row.adjustedAt),
     ...item.responses.map(row => row.respondedAt), ...(group?.history.map(row => row.recordedAt) ?? [])]
     .filter((time): time is string => time !== null);
-  const recordedAt = times.length ? new Date(Math.max(...times.map(Date.parse))).toISOString() : null;
+  const recordedAt = times.reduce<string | null>((latest, time) =>
+    latest === null || insuranceCompareTime(time, latest) > 0 ? time : latest, null);
   const caseRevision = group?.revision ?? null;
   return { orderId: order.id, source: { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex },
     inspectionRevision: item.revision, caseId: item.caseId, caseRevision, caseSourceVersion: book.view.sourceVersion,
@@ -159,14 +161,14 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
       if (!group) throw invalid();
       const ledger = await readLinks(subject);
       // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。
+      // 逐笔版本覆盖本原款及其收退，跨案守恒复用原读口核验。
       for (const event of ledger.events) {
         if (event.body.source.reference.kind !== "customer_funding_event") continue;
         const previous = rootStates.get(event.rootKey);
         const recordedAt = event.recordedAt;
         const state = previous ?? { recordedAt, versions: new Set<string>() };
-        if (Date.parse(recordedAt) > Date.parse(state.recordedAt)) state.recordedAt = recordedAt;
+        if (insuranceCompareTime(recordedAt, state.recordedAt) > 0) state.recordedAt = recordedAt;
         state.versions.add(event.fingerprint);
-        state.versions.add(ledger.conservationVersion);
         rootStates.set(event.rootKey, state);
       }
       for (const event of ledger.current.values()) {
@@ -175,8 +177,8 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
         const current = events.get(source.reference.eventId);
         if (current) {
           const previous = linkStates.get(current.id);
-          linkStates.set(current.id, { recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(event.recordedAt)
-            ? previous.recordedAt : event.recordedAt, versions: [...(previous?.versions ?? []), event.fingerprint, ledger.conservationVersion] });
+          linkStates.set(current.id, { recordedAt: previous && insuranceCompareTime(previous.recordedAt, event.recordedAt) > 0
+            ? previous.recordedAt : event.recordedAt, versions: [...(previous?.versions ?? []), event.fingerprint] });
         }
         if (!current || current.gaps.length || !current.receipt || current.accounting !== "original_recorded_funds"
           || !sameCustomerSource(source, current, projection.orderId) || ledger.correctionRequired) {
@@ -195,7 +197,7 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
           const allocation = { revision: event.revision, recordedAt: event.recordedAt, amount: part.amount,
             purpose: part.purpose, contractReference: input.contractReference };
           rows.set(key, { amount: sumMoney([previous?.amount ?? 0, part.amount]), parts: [...(previous?.parts ?? []), allocation],
-            recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(event.recordedAt) ? previous.recordedAt : event.recordedAt,
+            recordedAt: previous && insuranceCompareTime(previous.recordedAt, event.recordedAt) > 0 ? previous.recordedAt : event.recordedAt,
             gaps: [...(previous?.gaps ?? []), ...gaps] });
         }
         allocated.set(current.id, rows);
@@ -203,10 +205,14 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
     }
   }
   for (const event of customer.events) {
-    const root = rootStates.get(hash(["customer_funding_event", projection.orderId, event.originalEventId ?? event.id]));
+    // 抵扣自成原款，抵扣实退沿该抵扣；退余押仍归收押原件，不能合并这两条来源。
+    const isRefund = event.instrument === "rental" && event.action === "refund"
+      || event.instrument === "deposit" && event.action === "capture_refund";
+    const rootId = isRefund ? event.originalEventId : event.id;
+    const root = rootId && rootStates.get(hash(["customer_funding_event", projection.orderId, rootId]));
     if (!root) continue;
     const previous = linkStates.get(event.id);
-    linkStates.set(event.id, { recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(root.recordedAt)
+    linkStates.set(event.id, { recordedAt: previous && insuranceCompareTime(previous.recordedAt, root.recordedAt) > 0
       ? previous.recordedAt : root.recordedAt, versions: [...new Set([...(previous?.versions ?? []), ...root.versions])] });
   }
   // 原租金分配与损失分配共用一笔原款时，各自只消费有据份额，不能都认作整笔实收。
@@ -218,13 +224,27 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
   for (const item of result) for (const event of customer.events) {
     const receipt = event.instrument === "rental" && ["initiate", "append"].includes(event.action);
     const capture = event.instrument === "deposit" && event.action === "capture";
-    const refund = event.instrument === "rental" && event.action === "refund";
+    const captureRefund = event.instrument === "deposit" && event.action === "capture_refund";
+    const refund = event.instrument === "rental" && event.action === "refund" || captureRefund;
     // 与原分款入口采用同一资金范围，退余押继续沿订单押金原件核对。
     if (!receipt && !capture && !refund) continue;
     const part = allocated.get(event.id)?.get(sourceKey(item.source)), gaps = [...event.gaps, ...(part?.gaps ?? [])];
+    if (captureRefund) {
+      const captured = event.originalEventId ? events.get(event.originalEventId) : undefined;
+      const deposit = captured?.originalEventId ? events.get(captured.originalEventId) : undefined;
+      if (!captured || captured.instrument !== "deposit" || captured.action !== "capture"
+        || captured.currency !== event.currency || captured.gaps.length || !captured.receipt
+        || captured.accounting !== "original_recorded_funds"
+        || !deposit || deposit.instrument !== "deposit" || !["initiate", "append"].includes(deposit.action)
+        || deposit.currency !== event.currency || deposit.gaps.length || !deposit.receipt
+        || deposit.accounting !== "original_recorded_funds"
+        || !(insuranceCompareTime(captured.occurredAt, event.occurredAt) <= 0
+          && insuranceCompareTime(deposit.occurredAt, captured.occurredAt) <= 0))
+        gaps.push("fund_original_capture_unverified");
+    }
     const exclusion = !part && item.caseId && !item.gaps.includes("compensation_fund_links_restricted")
       ? exclusions.get(exclusionKey(event.id, item.caseId)) : undefined;
-    const excluded = exclusion && item.recordedAt && Date.parse(item.recordedAt) <= Date.parse(exclusion.recordedAt)
+    const excluded = exclusion && item.recordedAt && insuranceCompareTime(item.recordedAt, exclusion.recordedAt) <= 0
       ? exclusion : undefined;
     // 明确零裁定、免赔且无历史收费的异常不消费无关订单款。已有明确分款仍须保留核对。
     if (!part && !needsFundEvidence(item)) continue;
@@ -234,13 +254,13 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
     const link = linkStates.get(event.id);
     if (!part && !excluded) gaps.push("fund_loss_allocation_unverified");
     if (conflicts.has(event.id)) gaps.push("fund_source_overlap");
-    if (link && Date.parse(link.recordedAt) > Date.parse(projection.observedAt)) gaps.push("fund_link_history_unverified");
+    if (link && !(insuranceCompareTime(link.recordedAt, projection.observedAt) <= 0)) gaps.push("fund_link_history_unverified");
     const fund: AssetCompensationFund = { eventId: event.id, originalEventId: event.originalEventId, instrument: event.instrument,
       action: capture ? "capture" : refund ? "refund" : "receipt", currency: event.currency, occurredAt: event.occurredAt,
       recordedAt: event.recordedAt, linkRecordedAt: link?.recordedAt ?? null, linkVersion: link ? hash([...link.versions].sort()) : null,
       orderAmount: event.amount, allocatedAmount: gaps.length ? null : part?.amount ?? (excluded ? 0 : null),
-      linkRevision: part?.parts.length === 1 ? part.parts[0].revision : !gaps.length && excluded ? excluded.revision : null,
-      allocations: part?.parts ?? [],
+      linkRevision: gaps.length ? null : part?.parts.length === 1 ? part.parts[0].revision : excluded ? excluded.revision : null,
+      allocations: gaps.length ? [] : part?.parts ?? [],
       receipt: event.receipt ? { ...event.receipt } : null,
       accounting: event.accounting,
       gaps: [...new Set(gaps)].sort() };

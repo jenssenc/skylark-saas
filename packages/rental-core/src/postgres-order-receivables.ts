@@ -90,7 +90,8 @@ export class RentalOrderReceivableRepository<TTransaction extends RentalOrderRec
     }
     if (event.tenantId !== tenantId || event.workspaceId !== workspaceId || event.orderId !== orderId || event.provider === "mock"
       || !(event.instrument === "rental" && ["initiate", "append", "refund"].includes(event.action)
-        || event.instrument !== "rental" && event.action === "capture")) throw new ConflictException("企业核销必须来自本单真实资金变动");
+        || event.instrument !== "rental" && event.action === "capture"
+        || event.instrument === "deposit" && event.action === "capture_refund")) throw new ConflictException("企业核销必须来自本单真实资金变动");
     if (!credit) throw new ConflictException("企业原授信账户缺失，原资金保持待入账核对");
     const key = `order.cash.reconcile:${createHash("sha256").update(`${orderId}:${event.id}`).digest("hex")}`;
     const existing = await tx.customerCorporateCreditLedger.findUnique({ where: {

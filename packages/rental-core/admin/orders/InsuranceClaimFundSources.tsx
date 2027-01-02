@@ -13,7 +13,7 @@ import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceClaimFu
 import { useRentalOrderContext } from "./page-context";
 
 const instruments = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权" };
-const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", release: "释放", fail: "记录失败" };
+const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", capture_refund: "退还已抵扣押金", release: "释放", fail: "记录失败" };
 const receipts = { online_payment: "原线上收款", online_refund: "原线上退款", offline_registration: "原线下登记", offline_disposition: "原线下处置" };
 const pendingKinds = { payment: "原收款请求", refund: "原退款请求", offline_registration: "原线下登记" };
 const pendingStates: Record<string, string> = {
@@ -33,10 +33,11 @@ function CustomerFunds({ value }: { value: InsuranceClaimCustomerFunds }) {
   const eventFacts = (row: InsuranceClaimCustomerFunds["events"][number]) => [
     { key: "event", label: t("原资金事件"), value: row.id, wide: true },
     { key: "instrument", label: t("账户"), value: t(instruments[row.instrument]) },
-    { key: "action", label: t("动作"), value: t(actions[row.action]) },
+    { key: "action", label: t("动作"), value: t(row.instrument === "deposit" && row.action === "refund" ? "退还押金余额" : actions[row.action]) },
     { key: "amount", label: t("金额"), value: <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
     { key: "accounting", label: t("资金口径"), value: t(row.accounting === "original_recorded_funds" ? "原实际资金记录" : "模拟或未核资金") },
-    { key: "original", label: t("对应原资金事件"), value: row.originalEventId ?? "—", wide: true },
+    { key: "original", label: t(row.action === "capture_refund" ? "原抵扣资金事件" : "对应原资金事件"),
+      value: row.originalEventId ?? (row.action === "capture_refund" ? t("待核实") : "—"), wide: true },
     { key: "occurred", label: t("实际发生时间（UTC）"), value: time(row.occurredAt) },
     { key: "recorded", label: t("登记时间（UTC）"), value: time(row.recordedAt) },
     { key: "receiptKind", label: t("原凭据类型"), value: row.receipt ? t(receipts[row.receipt.kind]) : t("待核实") },
@@ -55,8 +56,9 @@ function CustomerFunds({ value }: { value: InsuranceClaimCustomerFunds }) {
       { key: "rentalRefunded", label: t("原单租金与费用实退"), value: money(value.rental?.refunded) },
       { key: "rentalNet", label: t("原单租金与费用净实收"), value: money(value.rental?.netReceived) },
       { key: "depositCollected", label: t("原单押金实收"), value: money(value.deposit?.collected) },
-      { key: "depositCaptured", label: t("原单押金抵扣"), value: money(value.deposit?.captured) },
-      { key: "depositRefunded", label: t("原单押金实退"), value: money(value.deposit?.refunded) },
+      { key: "depositCaptured", label: t("原单押金净抵扣"), value: money(value.deposit?.captured) },
+      { key: "depositRefunded", label: t("原单押金累计实退"), value: money(value.deposit?.refunded) },
+      { key: "depositCaptureRefunded", label: t("其中已抵扣押金实退"), value: money(value.deposit?.captureRefunded) },
       { key: "depositBalance", label: t("原单押金余额"), value: money(value.deposit?.balance) },
       { key: "frozen", label: t("原单预授权冻结"), value: money(value.preauthorization?.frozen) },
       { key: "captured", label: t("原单预授权抵扣"), value: money(value.preauthorization?.captured) },
@@ -64,12 +66,13 @@ function CustomerFunds({ value }: { value: InsuranceClaimCustomerFunds }) {
       { key: "balance", label: t("原单预授权余额"), value: money(value.preauthorization?.balance) },
       { key: "gaps", label: t("待核依据"), value: gaps(value.gaps), wide: true }
     ]} />
+    <p>{t("押金累计实退包含余额退回与抵扣实退，其中抵扣实退已计入累计实退并冲减净抵扣。旧版缺少拆分时保留待核。")}</p>
     {toggle}
     <Table dataSource={value.events} rowKey="id" pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? row => <RecordFacts items={eventFacts(row)} /> : undefined}
       expandable={compact ? undefined : { expandedRowRender: row => <RecordFacts items={eventFacts(row)} /> }} columns={[
         { title: t("原资金事件"), render: (_, row) => <DataTableText primary={row.id} secondary={t(instruments[row.instrument])} /> },
-        { title: t("动作"), render: (_, row) => t(actions[row.action]) },
+        { title: t("动作"), render: (_, row) => t(row.instrument === "deposit" && row.action === "refund" ? "退还押金余额" : actions[row.action]) },
         { title: t("金额"), render: (_, row) => <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
         { title: t("资金口径"), render: (_, row) => t(row.accounting === "original_recorded_funds" ? "原实际资金记录" : "模拟或未核资金") },
         { title: t("待核依据"), render: (_, row) => gaps(row.gaps) }

@@ -127,6 +127,7 @@ const FUNDING_ACTION_LABELS: Record<RentalFundingAction, string> = {
   initiate: "发起",
   append: "追加",
   capture: "抵扣",
+  capture_refund: "退还抵扣款",
   refund: "退款",
   release: "释放",
   fail: "记录失败"

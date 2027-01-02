@@ -42,6 +42,8 @@ interface ClaimMaterialsData {
   uploadMustEnd: boolean;
   orderNo: string;
   revision: number;
+  canReadMaterials: boolean;
+  materialsNotice: string;
   canAttach: boolean;
   canDisclose: boolean;
   attachmentStorageUnavailable: boolean;
@@ -79,7 +81,7 @@ interface ClaimMaterialsData {
   uploadReady: boolean;
 }
 const initial = (): ClaimMaterialsData => ({ loading: true, busy: false, error: "", result: "", receiptResult: "", uploadMustEnd: false,
-  orderNo: "", revision: 0, canAttach: false, canDisclose: false,
+  orderNo: "", revision: 0, canReadMaterials: false, materialsNotice: "", canAttach: false, canDisclose: false,
   attachmentStorageUnavailable: false,
   cases: [], caseIndex: -1, caseRecord: null, caseExpanded: false, canReadFunds: false, funds: null, fundsError: "",
   canAllocateFunds: false, fundRecoveryReady: false, fundPending: "", fundOperation: "", fundReceipt: "", fundEdit: null,
@@ -123,7 +125,7 @@ Page({
     return this.shown && (epoch === undefined || epoch === this.epoch) && !!this.scope && this.scope === assetPageScopeKey() && canReadClaimMaterials();
   },
   recovery() {
-    if (!this.caseId) return;
+    if (!this.caseId || !this.data.canReadMaterials) return;
     const ref = pendingMaterialOperation(this.id, this.caseId), upload = pendingMaterialUpload(this.id, this.caseId);
     this.setData({ pending: ref?.operationId ?? "", operation: ref?.operationId ?? this.data.operation,
       uploadKey: upload?.operationKey ?? "", uploaded: upload?.fileAssetId ?? "", uploadReady: !!upload?.completed });
@@ -142,6 +144,7 @@ Page({
   },
   async load() {
     this.clear(true); const epoch = this.epoch;
+    let chargeTarget: ChargeReductionTarget | null = null;
     try {
       if (!originalId.test(this.id) || !canReadClaimMaterials()) throw new Error("请从获权原订单进入检查材料");
       this.scope = assetPageScopeKey() ?? "";
@@ -197,6 +200,16 @@ Page({
       this.setData({ caseRecord: presentClaimCase(book, target),
         canReadFunds: can("rental-os:finance:view", "rental-os:finance:reconcile") });
       this.fundRecovery();
+      chargeTarget = { scope: this.scope, orderId: this.id, caseId: this.caseId, caseRevision: target.revision };
+      // 案件、财务和原检查材料分别核权，材料按本案实际检查阶段读取。
+      const items = book.items.filter(item => item.caseId === this.caseId);
+      const canReadMaterials = items.length > 0 && items.every(item =>
+        (item.stage === "pickup" || item.stage === "return") && can("rental-os:order:" + item.stage));
+      this.setData({ canReadMaterials, materialsNotice: canReadMaterials ? "" : items.length
+        ? "当前缺少本案原检查阶段的材料读权。案件与原款可按各自权限核对。材料原操作保留，恢复权限后再查原号。"
+        : "本案原检查阶段依据待核，暂不能读取材料。案件与原款可按各自权限核对。" });
+      if (!canReadMaterials) return;
+      this.recovery();
       const view = await claimMaterials.detail(this.id, this.caseId);
       if (!this.current(epoch)) return;
       if (view.orderId !== this.id || view.caseId !== this.caseId) throw new Error("原案件材料范围已变化");
@@ -226,10 +239,12 @@ Page({
             item.uploadedAt && "上传 " + item.uploadedAt, item.occurredAt && "发生 " + item.occurredAt,
             item.retentionBasis && "保留依据 " + item.retentionBasis].filter(Boolean).join("\n"),
           history: item.history.map(row => "修订 " + row.revision + " · " + labels[row.action] + " · " + row.recordedAt + "\n" + row.reason) })) });
-      this.setData({ chargeTarget: canReduceClaimCharge()
-        ? { scope: this.scope, orderId: this.id, caseId: this.caseId, caseRevision: target.revision } : null });
       this.sourceZone(); this.recovery();
     } catch (error) { this.fail(error, epoch); }
+    finally {
+      // 合同核减另核原案件和保险依据，材料失联仍可沿已核案件查原号。
+      if (this.current(epoch)) this.setData({ chargeTarget: canReduceClaimCharge() ? chargeTarget : null });
+    }
   },
   async showReceipt(receipt: MaterialOperationReceipt) {
     this.completed = { scope: this.scope, receipt, minimumRevision: Math.max(this.completed?.minimumRevision ?? 1,
@@ -255,7 +270,7 @@ Page({
       || receipt.status !== "committed" && receipt.status !== "rejected") return;
     this.completedReduction = { scope: this.scope, receipt };
     await this.load();
-    if (this.current() && this.book && !this.data.error) await this.readFunds();
+    if (this.current() && this.book) await this.readFunds();
   },
   toggleCase() {
     if (this.current() && this.data.caseRecord && !this.data.busy)
@@ -450,7 +465,7 @@ Page({
     finally { if (this.current(epoch)) this.setData({ busy: false }); }
   },
   async recoverUpload() {
-    if (!this.current() || this.data.busy || !this.data.uploadKey) return;
+    if (!this.current() || !this.data.canReadMaterials || this.data.busy || !this.data.uploadKey) return;
     const epoch = this.epoch; this.setData({ busy: true, error: "" });
     try {
       await verifyMaterialUpload(() => this.current(epoch), this.id, this.caseId);
@@ -460,7 +475,7 @@ Page({
     finally { if (this.current(epoch)) this.setData({ busy: false }); }
   },
   async endUpload() {
-    if (!this.current() || this.data.busy || this.data.pending || !this.data.uploadKey) return;
+    if (!this.current() || !this.data.canReadMaterials || this.data.busy || this.data.pending || !this.data.uploadKey) return;
     const epoch = this.epoch;
     this.setData({ busy: true, error: "" });
     try {
@@ -516,7 +531,7 @@ Page({
     finally { if (this.current(epoch)) this.setData({ busy: false }); }
   },
   async original() {
-    if (!this.current() || this.data.busy || !operationId.test(this.data.operation.trim()) || !this.caseId) return;
+    if (!this.current() || !this.data.canReadMaterials || this.data.busy || !operationId.test(this.data.operation.trim()) || !this.caseId) return;
     const epoch = this.epoch, id = this.data.operation.trim();
     this.setData({ busy: true, error: "" });
     try {

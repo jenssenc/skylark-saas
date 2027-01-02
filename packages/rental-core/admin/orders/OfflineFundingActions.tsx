@@ -61,12 +61,15 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
   const canReadProof = canReadOfflineProof(session);
   const sources = offlineSources(order, session, funding, account);
   const receipts = sources.filter(knownMethod);
-  const choices = action === "capture" ? sources : receipts;
+  const captures = account === "deposit" ? offlineSources(order, session, funding, account, "capture_refund").filter(knownMethod) : [];
+  const returning = action === "capture_refund";
+  const choices = returning ? captures : action === "capture" ? sources : receipts;
   const selected = choices.find(row => row.id === sourceId);
   const limit = dispositionLimit(funding, account, action ?? "refund");
-  const max = selected ? Math.min(limit, selected.amount) : limit;
+  const max = selected ? Math.min(limit, returning ? selected.captureSource?.remaining ?? 0 : selected.amount) : limit;
   const rental = account === "rental";
-  const title = (mode: Action) => t(rental ? "确认线下退租金" : mode === "capture" ? "确认押金抵扣" : "确认线下退押");
+  const title = (mode: Action) => t(rental ? "确认线下退租金" : mode === "capture" ? "确认押金抵扣"
+    : mode === "capture_refund" ? "登记已退抵扣款" : "确认线下退押");
   const money = (amount: number) => formatRentalMoney(amount, order.currency);
   const showMethod = (row: RentalFundingEvent) => row.paymentMethod && knownMethod(row) ? t(methods[row.paymentMethod]) : t("待核实");
   const close = () => { setAction(undefined); setNotice(""); form.resetFields(); };
@@ -115,8 +118,10 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
       if (state.blocked || state.pending) throw new Error(t("请核对原线下处置流水"));
       const fresh = await context.api.fundingEvents(order.id);
       check();
-      const source = offlineSources(order, session, fresh, account).find(row => row.id === selected.id);
+      const source = offlineSources(order, session, fresh, account, action).find(row => row.id === selected.id);
       if (latest.current.loading || latest.current.funding !== funding || !source || source.amount !== selected.amount
+        || source.captureSource?.depositEventId !== selected.captureSource?.depositEventId
+        || source.captureSource?.remaining !== selected.captureSource?.remaining
         || source.paymentMethod !== selected.paymentMethod || dispositionLimit(fresh, account, action) !== limit
         || fresh.events.length !== funding.events.length) {
         await refresh();
@@ -167,6 +172,7 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
   const ready = !loading && !editor.busy && !uploading;
   const canRefund = dispositionLimit(funding, account, "refund") > 0 && receipts.length > 0;
   const canCapture = !rental && dispositionLimit(funding, account, "capture") > 0 && sources.length > 0;
+  const canReturnCapture = captures.length > 0 && dispositionLimit(funding, account, "capture_refund") > 0;
   if (!session.hasPermission("rental-os:order:settle")) return null;
   if (pending && !editor.busy && !uploading) return <Alert type="warning" title={t("请核对原线下处置流水")}
     description={<div className={styles.proofControls}>
@@ -181,7 +187,7 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
       }} />
       {notice && <span role="status">{notice}</span>}
     </div>} />;
-  if (!canRefund && !canCapture && !action && !verified) return null;
+  if (!canRefund && !canCapture && !canReturnCapture && !action && !verified) return null;
   if (!canReadProof) return <span className={styles.note}>{t("核实线下处置需要本单凭证读取权限")}</span>;
   if (blocked || !locks) return <Alert type="warning" title={t("当前浏览器无法可靠保留线下处置原操作")} />;
   return <>
@@ -193,28 +199,33 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
       </div>} />}
     {canRefund && <Button disabled={!ready} onClick={() => open("refund")}>{title("refund")}</Button>}
     {canCapture && <Button disabled={!ready} onClick={() => open("capture")}>{title("capture")}</Button>}
+    {canReturnCapture && <Button disabled={!ready} onClick={() => open("capture_refund")}>{title("capture_refund")}</Button>}
     <Modal presentation="side" open={!!action} title={title(action ?? "refund")} destroyOnHidden
       onCancel={() => { if (!uploading) editor.dismiss(close); }} closable={!uploading && !editor.busy} cancelButtonProps={{ disabled: uploading || editor.busy }}
       confirmLoading={editor.busy} okText={t("核实并登记")} onConfirm={editor.confirm} okButtonProps={{ disabled: !ready || !selected || max <= 0 }}>
       <div className={styles.stack}>
-        <Alert type="warning" showIcon title={t(rental ? "只登记已在线下实际退回的租金，本操作不会划款。" : "仅登记已完成的线下退押或核准抵扣，本操作不会划款。")}
-          description={order.orderNo + " · " + t(rental ? "待退款" : "押金余额") + " " + money(rental ? limit : funding.deposit.balance)} />
+        <Alert type="warning" showIcon title={t(returning ? "只登记已退回的抵扣款，不发起转账，押金余额保持不变。"
+          : rental ? "只登记已在线下实际退回的租金，本操作不会划款。" : "仅登记已完成的线下退押或核准抵扣，本操作不会划款。")}
+          description={order.orderNo + " · " + t(returning ? "本次登记上限" : rental ? "待退款" : "押金余额")
+            + " " + money(returning ? max : rental ? limit : funding.deposit.balance)} />
         {notice && <Alert type="error" title={notice} />}
-        <Form form={form} layout="vertical" disabled={!ready} clearOnDestroy
+        <Form name={"order-offline-" + account} form={form} layout="vertical" disabled={!ready} clearOnDestroy
           initialValues={{ sourceEventId: choices.length === 1 ? choices[0].id : undefined, confirmed: false }}
           {...editor.formProps} onValuesChange={(changed, values) => {
           if (!("confirmed" in changed)) form.setFieldValue("confirmed", false);
           if ("sourceEventId" in changed) form.setFieldValue("amount", undefined);
           editor.formProps.onValuesChange?.(changed, values);
         }}>
-          <Form.Item name="sourceEventId" label={t(rental ? "原线下租金实收" : "原线下押金实收")} rules={[{ required: true }]}>
-            <Select showSearch={{ optionFilterProp: "label" }} placeholder={t("选择原实收流水")}
+          <Form.Item name="sourceEventId" label={t(returning ? "原抵扣流水号" : rental ? "原线下租金实收" : "原线下押金实收")} rules={[{ required: true }]}>
+            <Select showSearch={{ optionFilterProp: "label" }} placeholder={t(returning ? "选择原抵扣流水" : "选择原实收流水")}
               options={choices.map(row => ({ value: row.id,
                 label: [new Date(row.at).toLocaleString(locale), showMethod(row), money(row.amount), row.id].join(" · ") }))} />
           </Form.Item>
-          {selected && <p className={styles.location}>{t("原资金流水号")} · {selected.id}<br />
-            {t("原实收金额")} · {money(selected.amount)}{action === "refund" && <> · {t("退款方式")} · {showMethod(selected)}</>}</p>}
-          <Form.Item name="amount" label={t(action === "refund" ? "退款金额" : "抵扣金额")} extra={t("原笔剩余额度及凭证使用情况以提交时核验为准。")}
+          {selected && <p className={styles.location}>{t(returning ? "原抵扣流水号" : "原资金流水号")} · {selected.id}<br />
+            {returning && selected.captureSource && <>{t("原收押流水号")} · {selected.captureSource.depositEventId}<br />
+              {t("本笔未退抵扣款")} · {money(selected.captureSource.remaining)}<br /></>}
+            {t(returning ? "原抵扣金额" : "原实收金额")} · {money(selected.amount)}{action !== "capture" && <> · {t("退款方式")} · {showMethod(selected)}</>}</p>}
+          <Form.Item name="amount" label={t(action === "capture" ? "抵扣金额" : "退款金额")} extra={t("原笔剩余额度及凭证使用情况以提交时核验为准。")}
             rules={[{ required: true }, { validator: async (_, amount) => {
               if (!(amount > 0 && amount <= max) || roundMoney(amount) !== amount) throw new Error(t("请填写精确到分且不超过原实收和当前余额的金额"));
             } }]}>
@@ -229,7 +240,8 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
           <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, yes) => {
             if (yes !== true) throw new Error(t("请确认实际线下处置"));
           } }]}>
-            <Checkbox>{t(rental ? "已核对原收款和本单退款凭证，确认租金已按原方式在线下退回。" : "已核实实际退押或批准的应收抵扣，并核对本单凭证")}</Checkbox>
+            <Checkbox>{t(returning ? "已核对原抵扣、收押和本单退款凭证，确认抵扣款已按原方式退回。"
+              : rental ? "已核对原收款和本单退款凭证，确认租金已按原方式在线下退回。" : "已核实实际退押或批准的应收抵扣，并核对本单凭证")}</Checkbox>
           </Form.Item>
         </Form>
       </div>

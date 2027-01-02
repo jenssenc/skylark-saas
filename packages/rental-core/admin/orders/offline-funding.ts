@@ -1,4 +1,4 @@
-/** 线下退租、退押与抵扣只登记原实收对应的事实。金额上限用于录入校验，原笔剩余和在途款由订单事务裁定。 */
+/** 线下退款按收款或已核抵扣分别办理。金额上限只用于录入，原笔剩余和在途款由订单事务裁定。 */
 import { isAxiosError } from "axios";
 import { RENT_CASH_FINANCE_READ, type RentalFundingAmountRequest, type RentalFundingBalance, type RentalFundingEvent, type RentalOrder } from "@rental-os/rental-core";
 import { hasOriginalRentalCurrency, roundMoney } from "@rental-os/rental-core/money";
@@ -17,17 +17,28 @@ export function canReadOfflineProof(session: RentalOrderSession) {
     && RENT_CASH_FINANCE_READ.some(code => session.hasPermission(code));
 }
 
-export function offlineSources(order: RentalOrder, session: RentalOrderSession, balance: RentalFundingBalance, account: OfflineAccount) {
+export function offlineSources(order: RentalOrder, session: RentalOrderSession, balance: RentalFundingBalance, account: OfflineAccount,
+  action?: Disposition["action"]) {
   if (balance.orderId !== order.id || balance.balanceBasis !== "real" || order.tenantId !== session.tenant?.tenantId
     || !session.currentWorkspaceId || !hasOriginalRentalCurrency(order.currency, order.currency)) return [];
-  return balance.events.filter(row => row.orderId === order.id && row.tenantId === order.tenantId && row.workspaceId === session.currentWorkspaceId
-    && row.instrument === account && row.provider === "offline" && (row.action === "initiate" || row.action === "append")
+  const eligible = balance.events.filter(row => row.orderId === order.id && row.tenantId === order.tenantId && row.workspaceId === session.currentWorkspaceId
+    && row.instrument === account && row.provider === "offline"
     && !!row.id && validProofId.test(row.id) && row.amount > 0 && Number.isFinite(row.amount) && roundMoney(row.amount) === row.amount);
+  const receipts = eligible.filter(row => row.action === "initiate" || row.action === "append");
+  if (action !== "capture_refund") return receipts;
+  // 退款方式来自原收押。旧版缺少原抵扣关系时，不按时间或相同金额配对。
+  return eligible.flatMap(row => {
+    const source = row.captureSource;
+    if (account !== "deposit" || row.action !== "capture" || !source || !(source.remaining > 0 && source.remaining <= row.amount)
+      || !receipts.some(item => item.id === source.depositEventId && item.paymentMethod === source.paymentMethod)) return [];
+    return [{ ...row, paymentMethod: source.paymentMethod }];
+  });
 }
 
 export function dispositionLimit(balance: RentalFundingBalance, account: OfflineAccount, action: Disposition["action"]) {
   if (balance.balanceBasis !== "real") return 0;
-  const limit = account === "rental" ? Math.min(rentalExcess(balance) ?? 0, roundMoney(balance.rental.collected - balance.rental.refunded)) : action === "capture"
+  const limit = action === "capture_refund" ? Math.min(balance.deposit.captured, rentalExcess(balance) ?? 0)
+    : account === "rental" ? Math.min(rentalExcess(balance) ?? 0, roundMoney(balance.rental.collected - balance.rental.refunded)) : action === "capture"
     ? Math.min(balance.deposit.balance, balance.rental.balance) : balance.deposit.balance;
   return Number.isFinite(limit) && limit > 0 ? limit : 0;
 }
@@ -35,8 +46,8 @@ export function dispositionLimit(balance: RentalFundingBalance, account: Offline
 export function dispositionInput(instrument: OfflineAccount, action: Disposition["action"], source: RentalFundingEvent,
   values: Pick<OfflineValues, "evidenceFileAssetId" | "amount" | "reason">): Omit<RentalFundingAmountRequest, "idempotencyKey"> {
   const proof = { sourceEventId: source.id, evidenceFileAssetId: values.evidenceFileAssetId.trim() };
-  return { instrument, amount: values.amount, reason: values.reason.trim(), paymentMethod: action === "refund" ? source.paymentMethod : undefined,
-    ...(instrument === "rental" ? { offlineRentalRefund: proof } : { offlineDeposit: proof }) };
+  return { instrument, amount: values.amount, reason: values.reason.trim(), paymentMethod: action === "capture" ? undefined : source.paymentMethod,
+    ...(instrument === "rental" ? { offlineRentalRefund: proof } : { offlineDeposit: { ...proof, ...(action === "capture_refund" && { refundCapture: true as const }) } }) };
 }
 
 /** 只信任本次受权读取的单一实款事件。旧版退押引用只有原键和摘要，沿原键及实款动作核对。 */
@@ -45,17 +56,20 @@ export async function sameOfflineReceipt(reference: ReturnOperationReference, ro
   if ((kind !== "deposit" && kind !== "rental") || !row.id || row.idempotencyKey !== key || row.orderId !== orderId
     || row.tenantId !== session.tenant?.tenantId || row.workspaceId !== session.currentWorkspaceId || row.provider !== "offline"
     || row.instrument !== kind || !(row.amount > 0) || !Number.isFinite(row.amount)
-    || (row.action !== "refund" && !(row.action === "capture" && kind === "deposit"))) return false;
-  if (!funding) return kind === "deposit";
+    || (row.action !== "refund" && !(kind === "deposit" && (row.action === "capture" || row.action === "capture_refund")))) return false;
+  if (!funding) return kind === "deposit" && row.action !== "capture_refund";
   if (row.action !== funding.action || !row.reason?.trim()) return false;
+  if (row.action === "capture_refund" && (row.captureReturn?.captureEventId !== funding.sourceEventId
+    || row.captureReturn.evidenceHash !== await returnOperationHash([funding.sourceEventId, funding.evidenceFileAssetId]))) return false;
   const proof = { sourceEventId: funding.sourceEventId, evidenceFileAssetId: funding.evidenceFileAssetId };
   const input = { instrument: kind, action: row.action, amount: row.amount, reason: row.reason, paymentMethod: row.paymentMethod,
-    ...(kind === "rental" ? { offlineRentalRefund: proof } : { offlineDeposit: proof }) };
+    ...(kind === "rental" ? { offlineRentalRefund: proof } : { offlineDeposit: { ...proof, ...(row.action === "capture_refund" && { refundCapture: true }) } }) };
   return await returnOperationHash(input) === reference.hash;
 }
 
 // 仅对原接口明确拒绝的输入开放纠正。原键冲突、收据不一致和通讯失败仍须查原流水。
 const rejected = new Set([
+  "原抵扣或收押凭据不完整，请核对原单", "实退金额超过原抵扣尚未退回的份额", "退款不能超过扣除在途退款后的核准应退额", "抵扣实退不能超过本单净抵扣",
   "凭证缺少原文件内容核验结果", "企业资金核销不可用，原资金保持待核对",
   "不能将原收款凭证用作退款或抵扣凭证", "该凭证已关联处置记录，请核对原操作", "处置金额超过所选原实收流水的剩余额度",
   "须提供本订单同空间已完成的线下凭证", "模拟附件不能用于正式空间的资金凭证", "退款方式须与原线下实收方式一致",

@@ -25,10 +25,18 @@ export function OrderPayment({ order, scope, current, reload, personal }: Props)
   useEffect(() => {
     active.current = true;
     let stopped = false;
-    const changed = (event: StorageEvent) => {
-      if (event.key === null || event.key === key) { stopped = true; setIntent(undefined); setPending(undefined); setError(true); setBusy(false); }
+    const withdraw = () => {
+      stopped = true; active.current = false;
+      setView(undefined); setIntent(undefined); setPending(undefined); setMethods([]); setError(true); setBusy(false);
     };
+    const changed = (event: StorageEvent) => {
+      if (event.key === null || event.key === key) withdraw();
+    };
+    const hidden = () => { if (document.hidden) withdraw(); };
     window.addEventListener("storage", changed);
+    window.addEventListener("pagehide", withdraw);
+    document.addEventListener("visibilitychange", hidden);
+    hidden();
     void Promise.all([readOrderBalance(order), sessionApi.paymentCapabilities().catch(() => null)])
       .then(([original, caps]) => {
         if (stopped || !live()) return;
@@ -38,7 +46,12 @@ export function OrderPayment({ order, scope, current, reload, personal }: Props)
         setPending(paymentReference(key));
       }).catch(() => { if (!stopped && live()) setError(true); })
       .finally(() => { if (!stopped && live()) setBusy(false); });
-    return () => { active.current = false; stopped = true; window.removeEventListener("storage", changed); };
+    return () => {
+      active.current = false; stopped = true;
+      window.removeEventListener("storage", changed);
+      window.removeEventListener("pagehide", withdraw);
+      document.removeEventListener("visibilitychange", hidden);
+    };
   }, [key, order]);
 
   async function run(request?: PaymentReference) {
@@ -116,7 +129,16 @@ export function OrderPayment({ order, scope, current, reload, personal }: Props)
       {extension && <div><dt>{en ? "Deposit due" : "押金待补"}</dt><dd>{cash(view.funding.deposit.due)}</dd></div>}
       {extension && <div><dt>{en ? "Preauthorization held / required" : "预授权已冻结 / 要求"}</dt>
         <dd>{cash(view.funding.preauthorization.balance)} / {cash(view.funding.preauthorization.requiredAmount)}</dd></div>}
+      <div><dt>{en ? "Deposit received" : "押金实收"}</dt><dd>{cash(view.funding.deposit.collected)}</dd></div>
+      <div><dt>{en ? "Net deposit applied" : "押金净抵扣"}</dt><dd>{cash(view.funding.deposit.captured)}</dd></div>
+      <div><dt>{en ? "Total deposit refunded" : "押金累计实退"}</dt><dd>{cash(view.funding.deposit.refunded)}</dd></div>
+      <div><dt>{en ? "Including refunds of applied deposit" : "其中已抵扣押金实退"}</dt>
+        <dd>{cash(view.funding.deposit.captureRefunded)}</dd></div>
+      <div><dt>{en ? "Deposit balance held" : "押金余额"}</dt><dd>{cash(view.funding.deposit.balance)}</dd></div>
     </dl>}
+    {view && <p>{en
+      ? "Total deposit refunds include remaining-balance and applied-deposit refunds. Applied-deposit refunds are included in that total and reduce the net amount applied. A missing breakdown in older records remains unverified."
+      : "押金累计实退包含余额退回与抵扣实退，其中抵扣实退已计入累计实退并冲减净抵扣。旧版缺少拆分时保留待核。"}</p>}
     {view && !view.real && <p>{en ? "Simulation only. Online collection is unavailable." : "当前为演练账，不能在线收款。"}</p>}
     {extension && <p>{en ? "Renewal requested through " : "申请续租至 "}{new Date(extension.newEndAt).toISOString().slice(0, 16).replace("T", " ")} UTC
       {en ? ". The original return time applies until activation." : "。生效前仍按原归还时间办理。"}</p>}

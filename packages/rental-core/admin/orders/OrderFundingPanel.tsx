@@ -7,7 +7,7 @@ import { newestFundingEvents, rentalExcess } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
 
 const instruments: Record<RentalFundingInstrument, string> = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权" };
-const actionLabels: Record<RentalFundingAction, string> = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", release: "释放", fail: "记录失败" };
+const actionLabels: Record<RentalFundingAction, string> = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", capture_refund: "退还抵扣款", release: "释放", fail: "记录失败" };
 export const fundingPaymentMethodLabels: Record<RentalOfflinePaymentMethod, string> = { offline_cash: "线下现金", offline_transfer: "线下转账" };
 export const fundingProviderLabels: Record<RentalFundingEvent["provider"], string> = {
   mock: "模拟", offline: "线下确认", alipay: "支付宝", wechat_pay: "微信支付", stripe: "Stripe"
@@ -28,7 +28,9 @@ export function OrderFundingPanel({ order, funding, loading, error, refresh, dep
       values: [["现金实收", funding.rental.collected], ["企业回款已核销", funding.rental.corporatePaid], ["累计退款", funding.rental.refunded], ["保证金抵扣", funding.rental.securityCaptured], [funding.rental.creditSettlement === true ? "企业账期待收" : "当前待收", funding.rental.due],
         ...(excess !== 0 ? [["多收待核", excess]] : []), ...(funding.rental.pendingExtensionAmount !== 0 ? [["续租申请增量", funding.rental.pendingExtensionAmount]] : [])] },
     { key: "deposit" as const, name: "押金", target: "应收押金", amount: depositRequirement,
-      values: [["已收押金", funding.deposit.collected], ["已抵扣", funding.deposit.captured], ["已退押金", funding.deposit.refunded], ["押金余额", funding.deposit.balance], ...(funding.deposit.pendingExtensionAmount !== 0 ? [["续租申请增量", funding.deposit.pendingExtensionAmount], ["当前待收", funding.deposit.due]] : [])] },
+      values: [["已收押金", funding.deposit.collected], ["净抵扣", funding.deposit.captured], ["已退押金", funding.deposit.refunded],
+        ...(funding.deposit.captureRefunded !== undefined ? [["其中已退抵扣款", funding.deposit.captureRefunded]] : []),
+        ["押金余额", funding.deposit.balance], ...(funding.deposit.pendingExtensionAmount !== 0 ? [["续租申请增量", funding.deposit.pendingExtensionAmount], ["当前待收", funding.deposit.due]] : [])] },
     { key: "preauthorization" as const, name: "预授权", target: "应冻结额度", amount: preauthorizationRequirement,
       values: [["累计冻结", funding.preauthorization.frozen], ["已转扣", funding.preauthorization.captured], ["已释放", funding.preauthorization.released], ["冻结余额", funding.preauthorization.balance], ...(funding.preauthorization.pendingExtensionAmount !== 0 ? [["续租申请增量", funding.preauthorization.pendingExtensionAmount]] : [])] },
   ];
@@ -49,7 +51,8 @@ export function OrderFundingPanel({ order, funding, loading, error, refresh, dep
         { title: t("方式"), dataIndex: "paymentMethod", render: value => value ? t(fundingPaymentMethodLabels[value as RentalOfflinePaymentMethod]) : "—" },
         { title: t("金额"), dataIndex: "amount", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
         { title: t("事件后余额"), dataIndex: "balanceAfter", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
-        { title: t("原资金流水号"), dataIndex: "id", render: id => <span className={styles.location}>{id}</span> },
+        { title: t("原资金流水号"), dataIndex: "id", render: (id, row) => <span className={styles.location}>{id}
+          {row.captureReturn && <><br />{t("原抵扣流水号")} · {row.captureReturn.captureEventId}<br />{t("原收押流水号")} · {row.captureReturn.depositEventId}</>}</span> },
         { title: t("原因"), dataIndex: "reason" },
         { title: t("来源"), dataIndex: "provider", render: value => t(fundingProviderLabels[value as RentalFundingEvent["provider"]] ?? "待核对") },
         { title: t("状态"), render: (_, row) => row.action === "fail" ? <span>{t("失败")} · {row.failureCode ?? "—"}</span> : t(row.provider === "mock" ? "模拟记录" : "已记录") },

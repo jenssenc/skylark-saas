@@ -33,7 +33,7 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
   const paymentById = new Map(payments.map(row => [row.id, row]));
   const gaps: string[] = [];
   // 收押、退押或冻结本身均不抵偿损失。仅原收退和确有抵扣的金额需要继续核对损失归属。
-  if (events.some(row => row.amount > 0 && (row.action === "capture" || row.instrument === "rental"
+  if (events.some(row => row.amount > 0 && (row.action === "capture" || row.action === "capture_refund" || row.instrument === "rental"
     && ["initiate", "append", "refund"].includes(row.action)))) gaps.push("order_funds_not_allocated_to_loss");
   if (facts.rentalCash.coverage !== "available") gaps.push("rental_funds_unverified");
   if (facts.deposit.coverage !== "available") gaps.push("deposit_funds_unverified");
@@ -80,7 +80,8 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
     rental: facts.rentalCash.coverage === "available" && !incomplete("rental") ? { collected: facts.rentalCash.collected,
       refunded: facts.rentalCash.refunded, netReceived: facts.rentalCash.netReceived } : null,
     deposit: facts.deposit.coverage === "available" && !incomplete("deposit") ? { collected: facts.deposit.collected,
-      captured: facts.deposit.captured, refunded: facts.deposit.refunded, balance: facts.deposit.balance } : null,
+      captured: facts.deposit.captured, refunded: facts.deposit.refunded, balance: facts.deposit.balance,
+      captureRefunded: facts.deposit.captureRefunded ?? 0 } : null,
     preauthorization: facts.preauthorization.coverage === "available" && !incomplete("preauthorization")
       ? { frozen: facts.preauthorization.frozen, captured: facts.preauthorization.captured,
         released: facts.preauthorization.released, balance: facts.preauthorization.balance } : null,

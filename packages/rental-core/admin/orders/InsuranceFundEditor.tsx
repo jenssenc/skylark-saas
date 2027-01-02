@@ -8,7 +8,7 @@ import { claimFundLink, claimOperationId, type ClaimFundLink, type InsuranceClai
   type InsuranceClaimFundLinks, type InsuranceClaimLossFunds } from "@rental-os/rental-core";
 import { sumMoney } from "@rental-os/rental-core/money";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries, insuranceFundDirections, insuranceFundInstruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { insuranceCaseBeneficiaries, insuranceFundDirectionText, insuranceFundInstruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import type { InsuranceClaimCaseWork } from "./useInsuranceClaimCase";
 import { useOrderEditor } from "./useOrderEditor";
 
@@ -118,7 +118,7 @@ export function ClaimFundEditor({ orderId, caseId, policyReference, identity, li
         ...(policyReference ? [{ key: "policy", label: t("原保单号"), value: policyReference, wide: true }] : []),
         { key: "ref", label: t("逐笔原款编号"), value: id, wide: true },
         { key: "instrument", label: t("账户"), value: t(insuranceFundInstruments[line.instrument]) },
-        { key: "direction", label: t("类型"), value: t(insuranceFundDirections[line.direction]) },
+        { key: "direction", label: t("类型"), value: t(insuranceFundDirectionText(line)) },
         { key: "version", label: t("原款来源版本"), value: ref.version, wide: true },
         { key: "original", label: t("对应原款编号"), value: original ? (original.kind === "insurance_transaction" ? original.transactionId : original.eventId) : "—", wide: true },
         ...(original ? [{ key: "originalVersion", label: t("对应原款版本"), value: original.version, wide: true }] : []),

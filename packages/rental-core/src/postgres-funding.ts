@@ -14,11 +14,15 @@ import type { RentalFundingStorage, RentalFundingTransaction, RentalFundingReque
 export type { RentalFundingStorage, RentalFundingTransaction, RentalFundingRequestContext, RentalFundingReceivables } from "./funding-storage";
 import { aggregatePendingExtensionFunding, assertActionApplies, deriveFundingLedgers, isRealFundingEvent, nextBalanceAfter, rentalFundingPosition, rentalPaymentBalance, resolveOfflineFundingEvents } from "./funding-events";
 import { hasOriginalRentalCurrency, roundMoney, sumMoney } from "./money";
-import { checkOfflineSource } from "./postgres-offline-disposition";
+import { checkOfflineSource, depositReceiptBook, assertUnusedDispositionProof } from "./postgres-offline-disposition";
+import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { z } from "zod";
 import { pendingExtensionCountsAsDue } from "./extension-lifecycle";
 import { assertCurrentOfflinePaymentMethod, parseRentalOfflinePaymentMethod } from "./postgres-offline-payment-method";
+
+// 只能由同一原订单事务核完线下抵扣及凭据后传入，任何 HTTP 请求都不能指定。
+const checkedCapture = Symbol("checkedCapture");
 
 type FundingOrder = { depositAmount: number; preAuthAmount: number; payable: number; status: string;
   membershipSnapshot?: unknown; payerSubjectCustomerId?: string | null; contractSubjectCustomerId?: string | null; currency?: string;
@@ -164,7 +168,16 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
     };
   }
 
-  async listEvents(tenantId: string, workspaceId: string, orderId: string, tx?: TTransaction, options: { realOnly?: boolean } = {}): Promise<RentalFundingBalance> {
+  private mayReadCaptures(tenantId: string, workspaceId: string) {
+    const actor = this.contacts.getRequestIdentity();
+    const has = (code: string) => actor?.isPlatformAdmin || actor?.permissions?.some(value => value === "*" || value === code);
+    return actor?.audience === "operator" && actor.tenantId === tenantId && actor.workspaceId === workspaceId
+      && actor.userId && !actor.staffApi && !actor.isSaasAdmin && has("rental-os:order:settle")
+      && (has("rental-os:order:view") || has("rental-os:order:offline-payment")) && RENT_CASH_FINANCE_READ.some(has);
+  }
+
+  async listEvents(tenantId: string, workspaceId: string, orderId: string, tx?: TTransaction,
+    options: { realOnly?: boolean; includeCaptureSources?: boolean } = {}): Promise<RentalFundingBalance> {
     const db = tx ?? this.prisma;
     const order = await db.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId } });
     if (!order) throw new NotFoundException("订单不存在或不属于当前经营空间");
@@ -201,6 +214,21 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       tenantId, workspaceId, orderId, order, tx, options.realOnly);
     const ledgers = deriveFundingLedgers(accountingEvents);
     const cashBase = rentalPaymentBalance(Number(order.finalPayableAmount), accountingEvents);
+    // 原件只在后台资金页按结算权限和当前订单范围投影。客户、账期和单据读取不携带办理信息。
+    if (options.includeCaptureSources && this.mayReadCaptures(tenantId, workspaceId)
+      && accountingEvents.some(event => event.instrument === "deposit" && event.provider === "offline" && event.action === "capture")) {
+      const identity = requestFingerprint(this.contacts.getRequestIdentity());
+      const visible = await tx.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId,
+        AND: [this.contacts.requestRentalOrderVisibilityWhere()] }, select: { id: true } });
+      if (!visible) throw new NotFoundException("订单不存在或不属于当前经营空间");
+      const book = await depositReceiptBook(tx, { tenantId, workspaceId, orderId }, accountingEvents);
+      if (identity !== requestFingerprint(this.contacts.getRequestIdentity())) throw new ForbiddenException("线下处置读取期间身份已变化");
+      if (book) for (const event of events) {
+        const capture = book.captures.get(event.id), returned = book.refunds.get(event.id);
+        if (capture) event.captureSource = capture;
+        if (returned) event.captureReturn = returned;
+      }
+    }
     const rentalBase = { ...cashBase, corporatePaid, ...(creditSettlement === undefined ? {} : { creditSettlement }),
       balance: roundMoney(cashBase.balance - corporatePaid) };
     const depositRequired = Number(order.depositAmount) + effective.depositAmount + pending.depositAmount;
@@ -208,10 +236,9 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       orderId, balanceBasis, simulationAllowed,
       rental: { ...rentalBase, pendingExtensionAmount: pending.payableAmount, ...rentalFundingPosition(rentalBase.balance, pending.payableAmount) },
       deposit: {
-        collected: ledgers.deposit.collected,
-        captured: ledgers.deposit.captured,
-        refunded: ledgers.deposit.refunded,
-        balance: ledgers.deposit.balance,
+        ...ledgers.deposit,
+        // 此处读取的是完整的同口径订单流水，未出现抵扣实退才可报零。
+        captureRefunded: ledgers.deposit.captureRefunded ?? 0,
         requiredAmount: depositRequired,
         pendingExtensionAmount: pending.depositAmount,
         due: roundMoney(Math.max(0, depositRequired - ledgers.deposit.collected))
@@ -299,7 +326,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       }
       const events = raw.map(row => {
         const instrument = z.enum(['rental', 'deposit', 'preauthorization']).parse(row.instrument);
-        const action = z.enum(['initiate', 'append', 'capture', 'refund', 'release', 'fail']).parse(row.action);
+        const action = z.enum(['initiate', 'append', 'capture', 'refund', 'capture_refund', 'release', 'fail']).parse(row.action);
         assertActionApplies(instrument, action);
         return { id: row.id, tenantId, workspaceId, orderId, instrument, action, amount: amount(row.amount),
           provider: z.enum(['mock', 'offline', 'alipay', 'wechat_pay', 'stripe']).parse(row.provider),
@@ -529,14 +556,14 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
   /** 只记录已线下发生的处置。与线上退款共用订单锁和应退额，凭证和资金流水同事务提交。
    * 已提交的原键先按原收据核实，不用今天的收款配置或剩余额度重裁。 */
   async recordOfflineDisposition(tenantId: string, workspaceId: string, orderId: string,
-    input: { instrument: "deposit" | "rental"; action: "refund" | "capture"; amount: number; idempotencyKey: string; reason: string;
+    input: { instrument: "deposit" | "rental"; action: "refund" | "capture" | "capture_refund"; amount: number; idempotencyKey: string; reason: string;
       paymentMethod?: RentalOfflinePaymentMethod; sourceEventId: string; evidenceFileAssetId: string }, actor: { id: string; name: string },
     assertEvidence: (tx: TTransaction) => Promise<void>) {
     const { instrument, action, paymentMethod, amount, sourceEventId, evidenceFileAssetId } = input;
     const idempotencyKey = input.idempotencyKey.trim(), reason = input.reason.trim();
     if (!Number.isFinite(amount) || amount <= 0 || roundMoney(amount) !== amount || !reason || reason.length > 500
       || !idempotencyKey || idempotencyKey.length > 191 || !sourceEventId?.trim() || !evidenceFileAssetId?.trim()
-      || instrument === "rental" && action !== "refund" || action === "refund" && !paymentMethod)
+      || instrument === "rental" && action !== "refund" || action !== "capture" && !paymentMethod)
       throw new ConflictException("须提供精确到分的线下处置金额、原流水、凭证、原因和有效操作键");
     const reference = { sourceEventId, evidenceFileAssetId, amount, action, idempotencyKey, reason, paymentMethod: paymentMethod ?? null };
     return this.prisma.$transaction(async tx => {
@@ -547,11 +574,21 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
         || !identity.isPlatformAdmin && !identity.permissions?.some(code => code === "*" || code === "rental-os:order:settle"))
         throw new ForbiddenException("须由当前有结算权限的后台人员确认线下处置");
       const events = await this.loadEvents(tx, tenantId, workspaceId, orderId, true);
+      const returning = action === "capture_refund";
+      if (returning && !this.mayReadCaptures(tenantId, workspaceId)) throw new ForbiddenException("请核对原订单、结算和财务查看权限");
       const source = events.find(row => row.id === sourceEventId && row.instrument === instrument && row.provider === "offline"
-        && ["initiate", "append"].includes(row.action));
+        && (returning ? row.action === "capture" : ["initiate", "append"].includes(row.action)));
       if (!source || !hasOriginalRentalCurrency(order.currency, order.currency)) throw new ConflictException("原订单线下实收流水或币种待核对");
-      if (action === "refund" && source.paymentMethod !== paymentMethod) throw new ConflictException("退款方式须与原线下实收方式一致");
+      const book = returning ? await depositReceiptBook(tx, { tenantId, workspaceId, orderId }, events) : undefined;
+      const capture = book?.captures.get(source.id);
+      if (returning && !capture) throw new ConflictException("原抵扣或收押凭据不完整，请核对原单");
+      if (action !== "capture" && (returning ? capture?.paymentMethod : source.paymentMethod) !== paymentMethod)
+        throw new ConflictException("退款方式须与原线下实收方式一致");
       const scope = { tenantId, workspaceId, rentalOrderId: orderId }, logAction = instrument + ".offline." + action;
+      // 两种退款共用同一个 HTTP 入口。原号不能在退余押和退抵扣之间变更用途。
+      if (instrument === "deposit" && action !== "capture" && events.some(row => row.instrument === instrument
+        && row.action === (returning ? "refund" : "capture_refund") && row.idempotencyKey === idempotencyKey))
+        throw new ConflictException("原处置键已绑定其他凭证、金额或原因");
       const prior = await tx.operationLog.findFirst({ where: { ...scope, action: logAction, detail: { path: ["idempotencyKey"], equals: idempotencyKey } } });
       if (prior) {
         const detail = prior.detail as unknown as { request: typeof reference; fundingEventId: string };
@@ -562,16 +599,33 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
           && row.action === action && row.amount === amount && row.idempotencyKey === idempotencyKey
           && (row.paymentMethod ?? null) === reference.paymentMethod);
         if (!receipt) throw new ConflictException("原处置资金收据待核对，不能重做");
-        return receipt;
+        if (!returning) return receipt;
+        const captureReturn = book?.refunds.get(receipt.id);
+        if (!captureReturn || captureReturn.captureEventId !== source.id || prior.userId !== actor.id)
+          throw new ConflictException("原处置资金收据待核对，不能重做");
+        return { ...receipt, captureReturn };
       }
       if (events.some(row => row.instrument === instrument && row.action === action && row.idempotencyKey === idempotencyKey))
         throw new ConflictException("原操作存在资金事件但缺少完整凭证，不得重新绑定");
       await assertEvidence(tx);
-      await checkOfflineSource(tx, { tenantId, workspaceId, orderId }, events, source, amount, evidenceFileAssetId);
+      if (capture) {
+        if (amount > capture.remaining) throw new ConflictException("实退金额超过原抵扣尚未退回的份额");
+        if (await tx.rentalOfflinePaymentRegistration.findFirst({ where: { tenantId, workspaceId, orderId, evidenceFileAssetId }, select: { id: true } }))
+          throw new ConflictException("不能将原收款凭证用作退款或抵扣凭证");
+        await assertUnusedDispositionProof(tx, { tenantId, workspaceId, orderId }, evidenceFileAssetId);
+      } else await checkOfflineSource(tx, { tenantId, workspaceId, orderId }, events, source, amount, evidenceFileAssetId);
       const receipt = await this.recordEvent(tenantId, workspaceId, orderId, { instrument, action, amount, idempotencyKey, reason,
-        paymentMethod, provider: "offline", verifiedOfflineDisposition: true }, actor.name + " (" + actor.id + ")", tx);
+        paymentMethod, provider: "offline", verifiedOfflineDisposition: true,
+        captureRefund: capture ? checkedCapture : undefined }, actor.name + " (" + actor.id + ")", tx);
       await tx.operationLog.create({ data: { ...scope, userId: actor.id, action: logAction,
         detail: { ...reference, request: reference, fundingEventId: receipt.id } } });
+      if (capture) {
+        const checked = await depositReceiptBook(tx, { tenantId, workspaceId, orderId }, [...events, receipt]);
+        const captureReturn = checked?.refunds.get(receipt.id);
+        if (!captureReturn || captureReturn.captureEventId !== source.id || captureReturn.depositEventId !== capture.depositEventId)
+          throw new ConflictException("原处置资金收据待核对，不能重做");
+        return { ...receipt, captureReturn };
+      }
       return receipt;
     }, { isolationLevel: "ReadCommitted" });
   }
@@ -600,6 +654,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       offlineRegistrationId?: string;
       /** 只由 recordOfflineDisposition 在原收款和凭证核验后传入。 */
       verifiedOfflineDisposition?: boolean;
+      captureRefund?: typeof checkedCapture;
     },
     operator?: string,
     tx?: TTransaction
@@ -615,13 +670,15 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       const order = await this.lockedOrderScope(tx, tenantId, workspaceId, orderId);
       assertActionApplies(input.instrument, input.action);
       const provider = input.provider ?? "mock";
+      if (input.action === "capture_refund" && (!input.verifiedOfflineDisposition || input.captureRefund !== checkedCapture))
+        throw new ConflictException("抵扣实退必须沿原线下抵扣和退款凭据登记");
       const externalReceipt = input.verifiedExternalReceipt === true;
       if (externalReceipt && (input.instrument !== "rental" || !["initiate", "refund"].includes(input.action)
         || !["alipay", "wechat_pay", "stripe"].includes(provider))) {
         throw new ConflictException("真实到账只能由已核验的支付平台登记原收退款");
       }
       if (input.verifiedOfflineDisposition && (!tx || provider !== "offline" || input.instrument === "preauthorization"
-        || !(input.action === "refund" || input.instrument === "deposit" && input.action === "capture"))) {
+        || !(input.action === "refund" || input.instrument === "deposit" && (input.action === "capture" || input.action === "capture_refund")))) {
         throw new ConflictException("线下处置缺少原确认事务或款项不符");
       }
       if (provider === "offline" && !input.verifiedOfflineDisposition) {
@@ -717,21 +774,22 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       if (input.action !== "fail" && (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0)) throw new ConflictException("金额必须为正数");
       if (["completed", "cancelled"].includes(order.status) && ["initiate", "append"].includes(input.action) && input.instrument !== "rental") throw new ConflictException("终态订单不能新增保证金");
       if (input.action === "capture" && effectiveAmount > Math.max(0, payment.balance)) throw new ConflictException("保证金抵扣不能超过尚未支付的应收费用");
+      if (input.action === "capture_refund" || input.instrument === "rental" && !externalReceipt && input.action === "refund") {
+        // 原租金和抵扣款退款消耗同一整单应退额。线上退款的在途份额不得再次线下退回。
+        const reserved = input.verifiedOfflineDisposition ? await tx.$queryRaw<Array<{ amount: Decimal }>>(sql`
+          SELECT amount FROM rental_payment_refunds WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+            AND "orderId"=${orderId} AND status IN ('pending','accepted','funding_pending')
+        `) : [];
+        const limit = input.action === "capture_refund" ? excess : Math.min(excess, Math.max(0, roundMoney(payment.collected - payment.refunded)));
+        if (sumMoney([effectiveAmount, ...reserved.map(row => Number(row.amount))]) > limit)
+          throw new ConflictException(input.action === "capture_refund" ? "退款不能超过扣除在途退款后的核准应退额"
+            : "退款不能超过扣除在途退款后的核准应退额及原租金实收，企业回款须沿原账务处理");
+      }
       let balanceAfter: number;
       if (input.instrument === "rental") {
         // 已核验收退款按原操作如实入账；当前应收变化形成待退或待收，
         // 不能否定外部已发生事实。新申请仍由原支付退款入口核准额度。
         if (!externalReceipt && ["initiate", "append"].includes(input.action) && effectiveAmount > Math.max(0, due)) throw new ConflictException("收款不能超过订单及待补款续租应收");
-        if (!externalReceipt && input.action === "refund") {
-          // 线上申请也在同一订单锁下预占。已成功的退款已扣减实收，未决的不能再线下退一次。
-          const reserved = input.verifiedOfflineDisposition ? await tx.$queryRaw<Array<{ amount: Decimal }>>(sql`
-            SELECT amount FROM rental_payment_refunds WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-              AND "orderId"=${orderId} AND status IN ('pending','accepted','funding_pending')
-          `) : [];
-          const limit = Math.min(excess, Math.max(0, roundMoney(payment.collected - payment.refunded)));
-          if (sumMoney([effectiveAmount, ...reserved.map(row => Number(row.amount))]) > limit)
-            throw new ConflictException("退款不能超过扣除在途退款后的核准应退额及原租金实收，企业回款须沿原账务处理");
-        }
         balanceAfter = roundMoney(payment.collected - payment.refunded + (input.action === "refund" ? -effectiveAmount : input.action === "fail" ? 0 : effectiveAmount));
       } else balanceAfter = nextBalanceAfter(input.instrument, input.action, effectiveAmount, ledgers);
       if (input.paymentMethod !== undefined) {
@@ -759,7 +817,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       });
       const recorded = this.toEvent(created);
       if (provider !== "mock" && (input.instrument === "rental" && ["initiate", "append", "refund"].includes(input.action)
-        || input.instrument !== "rental" && input.action === "capture")) {
+        || input.instrument !== "rental" && (input.action === "capture" || input.action === "capture_refund"))) {
         if ((order.membershipSnapshot as { enterpriseContractAndPayer?: boolean } | null)?.enterpriseContractAndPayer === true) {
           if (!this.receivables) throw new ConflictException("企业资金核销不可用，原资金保持待核对");
           await this.receivables.reconcileCash(tenantId, workspaceId, orderId, recorded, [...events, recorded], tx);

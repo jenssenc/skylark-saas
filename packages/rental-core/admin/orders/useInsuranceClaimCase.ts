@@ -1,7 +1,7 @@
 /** 理赔沿原案件、保单及材料修订办理。只持久化原号，隐藏、换权和读取失败撤下原投影。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
-import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_CLAIM_ACTIONS, INSURANCE_CLAIM_STATES, assetProfileId, claimOperationId,
+import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_CLAIM_ACTIONS, INSURANCE_CLAIM_STATES, claimOperationId,
   type ClaimChargeReduction, type ClaimReductionResult,
   claimFundLink, claimFundLinkReceipt, insuranceClaimFundLinks, type ClaimFundLink, type InsuranceClaimFundLine, type InsuranceClaimFundReceipt,
   claimPaymentCheck, claimProviderEvidence, claimSubmission, coveredLoss, insuranceClaimPayment, insuranceHash, insuranceTime } from "@rental-os/rental-core";
@@ -12,6 +12,8 @@ import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { claimFundReturnSource } from "./claim-fund-return";
 import { checkedReduction, matchingReduction, reductionReference, verifiedReductionView,
   type AppliedReduction, type ReductionOption, type ReductionReference } from "./insurance-charge-reduction";
+import { insuranceCaseDecisionMatches, insuranceCaseObservation, insuranceCaseRequestObservation,
+  insuranceCaseSubmission } from "./InsuranceClaimCaseFacts";
 
 export type InsuranceClaimCaseProps = { orderId: string; caseId: string; scope: string; revision: number; orderCurrency?: string;
   onReduced(receipt: AppliedReduction): Promise<void> };
@@ -44,25 +46,33 @@ function validDetail(value: InsuranceClaimDetail, props: InsuranceClaimCaseProps
     && Number.isSafeInteger(value.insuranceRevision) && value.insuranceRevision > 0
     && Array.isArray(value.allowed) && value.allowed.every(action => INSURANCE_CLAIM_ACTIONS.includes(action))
     && Array.isArray(value.gaps) && value.gaps.every(gap => typeof gap === "string")
-    && Array.isArray(value.history) && value.history.every(row => Number.isSafeInteger(row.revision) && row.revision > 0
+    && Array.isArray(value.history) && value.history.every(row => row && typeof row === "object"
+      && Number.isSafeInteger(row.revision) && row.revision > 0 && row.revision <= value.revision
       && insuranceTime.safeParse(row.recordedAt).success && uuid(row.requestId)
       && (row.state === undefined || INSURANCE_CLAIM_STATES.includes(row.state))
+      && (row.evidenceReference === undefined || claimProviderEvidence.shape.evidenceReference.safeParse(row.evidenceReference).success)
+      && (row.reason === undefined || claimProviderEvidence.shape.reason.safeParse(row.reason).success)
+      && (row.observation === undefined || !!insuranceCaseObservation(row))
       && [...actions, "observation", "unknown"].includes(row.action))
-    && Array.isArray(value.payments) && value.payments.every(row => insuranceClaimPayment.strip().safeParse(row).success
+    && new Set(value.history.map(row => row.revision)).size === value.history.length
+    && Array.isArray(value.payments) && value.payments.every(row => row && insuranceClaimPayment.strip().safeParse(row).success
       && uuid(row.requestId) && insuranceHash.safeParse(row.transactionVersion).success
       && (row.conflict === undefined || typeof row.conflict === "boolean")
       && (row.verifiedAt === null || insuranceTime.safeParse(row.verifiedAt).success))
     && new Set(value.payments.map(row => row.transactionId)).size === value.payments.length
     && Array.isArray(value.losses) && value.losses.every(loss => coveredLoss.safeParse(loss).success)
-    && Array.isArray(value.materials) && new Set(value.materials.map(row => row.materialId)).size === value.materials.length
-    && value.materials.every(row => insuranceHash.safeParse(row.materialId).success && insuranceHash.safeParse(row.contentHash).success
-      && assetProfileId.safeParse(row.source?.inspectionId).success && Number.isSafeInteger(row.source.exceptionIndex) && row.source.exceptionIndex >= 0)
+    && Array.isArray(value.materials) && value.materials.every(row => row && insuranceHash.safeParse(row.materialId).success
+      && insuranceHash.safeParse(row.contentHash).success && coveredLoss.shape.source.safeParse(row.source).success)
+    && new Set(value.materials.map(row => row.materialId)).size === value.materials.length
     && (value.latestRequestId === null || uuid(value.latestRequestId)) && typeof value.canQuery === "boolean"
     && (value.queryableRequestIds === undefined || Array.isArray(value.queryableRequestIds)
       && value.queryableRequestIds.every(uuid) && new Set(value.queryableRequestIds).size === value.queryableRequestIds.length)
     && typeof value.canVerify === "boolean"
-    && (value.decision === null || INSURANCE_CLAIM_STATES.includes(value.decision.state)
-      && claimProviderEvidence.shape.decisions.safeParse(value.decision.decisions).success);
+    && (value.decision === null || value.decision && claimProviderEvidence.pick({ externalClaimId: true, state: true,
+      requirementId: true, approved: true, reason: true, observedAt: true, decisions: true }).safeParse(value.decision).success)
+    && value.history.filter(row => row.observation?.currentDecision).length <= 1
+    && value.history.every(row => !row.observation?.currentDecision || insuranceCaseDecisionMatches(value, row)
+      && insuranceCaseRequestObservation(value.history, row.requestId).row === row);
 }
 
 export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
@@ -86,8 +96,18 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       && !session.user?.isSaasAdmin && rentalOrderSessionIdentity(session, runtime.currentSessionEpoch()) === scope
       && [CLAIM_VIEW, "rental-os:order:view", "rental-core:insurance:view"].every(code => session.hasPermission(code));
   };
-  const check = () => { if (!permitted()) throw new DOMException("Aborted", "AbortError"); };
-  const ticket = () => { const version = generation.current; return () => { check(); if (version !== generation.current) throw new DOMException("Aborted", "AbortError"); }; };
+  const check = () => {
+    if (permitted()) return;
+    if (mounted.current) clear();
+    throw new DOMException("Aborted", "AbortError");
+  };
+  const ticket = () => {
+    const version = generation.current;
+    return () => {
+      if (version !== generation.current) throw new DOMException("Aborted", "AbortError");
+      check();
+    };
+  };
   const request: Parameters<typeof createRentalStaffInsuranceClaimsApi>[0]["request"] = (path, options) => context.requestOriginal(path, {
     method: options?.method === "POST" ? "post" : "get", data: options?.data, retryAuthentication: false,
     headers: options?.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : undefined
@@ -136,7 +156,12 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
     // 查询旧轮申请也会推进理赔修订，切换保单后重读仍须守住各自已核版本。
     knownClaimRevisions.current.set(insuranceId, next.revision);
-    return next;
+    // 可选历史清单缺证时整份撤下，原申请、观察及原号仍按各自获权范围保留。
+    return { ...next, history: next.history.map(row => {
+      const { submission: _submission, ...history } = row;
+      const submission = insuranceCaseSubmission(next, row);
+      return submission ? { ...history, submission } : history;
+    }) };
   };
   const fetchDetail = async (insuranceId: string, current: () => void) => {
     const next = await api.detail(orderId, caseId, insuranceId); current();
@@ -367,8 +392,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       || !same(latest.queryableRequestIds, original.queryableRequestIds))
       throw new Error(t("原申请查询范围或来源已变化，请重新读取原理赔。"));
     snapshot.current = undefined; setView(undefined); setPolicies(undefined);
-    const next = await api.query(orderId, caseId, original.insuranceId, requestId); current();
-    checkDetail(next, original.insuranceId);
+    const response = await api.query(orderId, caseId, original.insuranceId, requestId); current();
+    const next = checkDetail(response, original.insuranceId);
     if (next.revision < latest.revision || next.caseRevision < latest.caseRevision || next.insuranceRevision < latest.insuranceRevision)
       throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
     snapshot.current = next; setView(next);

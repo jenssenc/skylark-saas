@@ -153,13 +153,14 @@ export function periodCompensations(rows: readonly AssetCompensation[] | null, m
         if (!historical) return [];
         return [known ? historical : unverifiedFundLink(historical, "fund_link_history_unverified")];
       });
-    const insuranceFunds = !known && row.insuranceFunds !== undefined ? null
-      : row.insuranceFunds?.filter(fund => knownAt(fund.recordedAt) && (basis === "recorded"
+    // 案件后续关闭、重开或补件后，各笔实际保险收退仍沿独立证据截止。
+    const insuranceFunds = row.insuranceFunds?.filter(fund => knownAt(fund.recordedAt) && (basis === "recorded"
       ? inMonth(fund.recordedAt) || inMonth(fund.basisRecordedAt) || fund.verifiedAt !== null && inMonth(fund.verifiedAt)
         || fund.linkRecordedAt !== null && inMonth(fund.linkRecordedAt) : inMonth(fund.occurredAt)))
       .flatMap(fund => {
         const historical = insuranceFundAt(fund, observedAt);
-        return historical ? [historical] : [];
+        if (!historical) return [];
+        return [known ? historical : unverifiedInsuranceFund(historical, "insurance_fund_history_unverified")];
       }) ?? row.insuranceFunds;
     // 原引用的登记时点不能证明当前争议、替代和跨协议占用状态在当时已存在。
     const partner = known ? row.partner?.filter(part => knownAt(part.recordedAt) && (basis === "recorded"

@@ -1,20 +1,68 @@
 /** 原核损、决定依据、申请清单及逐笔实收分别展示，观察顺序沿原序号和标识核对。 */
 import { Alert, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { insuranceTime } from "@rental-os/rental-core";
+import { claimProviderEvidence, claimSubmission, coveredLoss, INSURANCE_CLAIM_ACTIONS, insuranceCompareTime,
+  insuranceHash, insuranceProduct, insuranceTime } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
 import { OrderMoney } from "./OrderDetailSummary";
 import { insuranceCaseActions, insuranceCaseBeneficiaries, insuranceCaseStates, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 export type InsuranceCasePayment = InsuranceClaimDetail["payments"][number];
 type InsuranceCaseHistory = InsuranceClaimDetail["history"][number];
+export function insuranceCaseObservation(row: InsuranceCaseHistory) {
+  const observation = row.observation;
+  return row.action === "observation" && row.state !== undefined && observation && typeof observation === "object"
+    && !Array.isArray(observation) && claimProviderEvidence.shape.sequence.safeParse(observation.sequence).success
+    && insuranceTime.safeParse(observation.occurredAt).success && insuranceTime.safeParse(observation.observedAt).success
+    && ["recorded", "superseded"].includes(observation.receiptStatus)
+    && typeof observation.latestForRequest === "boolean" && typeof observation.currentDecision === "boolean"
+    ? observation : undefined;
+}
+export function insuranceCaseDecisionMatches(value: InsuranceClaimDetail, row: InsuranceCaseHistory) {
+  const decision = value.decision;
+  if (!decision || row.action !== "observation" || row.state !== decision.state
+    || row.reason !== undefined && row.reason !== decision.reason) return false;
+  if (row.observation === undefined) return true;
+  const observation = insuranceCaseObservation(row);
+  return !!observation && observation.currentDecision && observation.latestForRequest
+    && observation.receiptStatus === "recorded" && insuranceTime.safeParse(decision.observedAt).success
+    && insuranceCompareTime(observation.observedAt, decision.observedAt) === 0 && row.reason === decision.reason;
+}
+/** 历史接收方沿当时申请保留，材料必须全部仍在本次获权清单中唯一命中。 */
+export function insuranceCaseSubmission(value: InsuranceClaimDetail, row: InsuranceCaseHistory) {
+  const submission = row.submission;
+  if (!submission || typeof submission !== "object" || Array.isArray(submission)
+    || !INSURANCE_CLAIM_ACTIONS.some(action => action === row.action)
+    || !Number.isSafeInteger(submission.caseRevision) || submission.caseRevision < 1 || submission.caseRevision > value.caseRevision
+    || !claimProviderEvidence.shape.policyVersion.safeParse(submission.policyVersion).success
+    || !insuranceProduct.shape.insurer.safeParse(submission.recipient).success
+    || !Array.isArray(submission.materials) || !Array.isArray(value.materials) || !Array.isArray(value.losses)
+    || !claimSubmission.shape.materials.safeParse(submission.materials.map(material => ({
+      materialId: material?.materialId, contentHash: material?.contentHash
+    }))).success) return undefined;
+  const materials: InsuranceClaimDetail["materials"] = [];
+  for (const selected of submission.materials) {
+    if (!coveredLoss.shape.source.safeParse(selected.source).success) return undefined;
+    const matches = value.materials.filter(material => material?.materialId === selected.materialId);
+    const current = matches[0];
+    if (matches.length !== 1 || !current || !insuranceHash.safeParse(current.materialId).success
+      || !insuranceHash.safeParse(current.contentHash).success || current.contentHash !== selected.contentHash
+      || !coveredLoss.shape.source.safeParse(current.source).success
+      || current.source.inspectionId !== selected.source.inspectionId || current.source.exceptionIndex !== selected.source.exceptionIndex
+      || !value.losses.some(loss => loss?.source?.inspectionId === current.source.inspectionId
+        && loss.source.exceptionIndex === current.source.exceptionIndex)) return undefined;
+    materials.push({ materialId: current.materialId, contentHash: current.contentHash,
+      source: { inspectionId: current.source.inspectionId, exceptionIndex: current.source.exceptionIndex } });
+  }
+  return { caseRevision: submission.caseRevision, policyVersion: submission.policyVersion,
+    recipient: { id: submission.recipient.id, name: submission.recipient.name }, materials };
+}
 export function insuranceCaseObservationText(row: InsuranceCaseHistory) {
   if (row.action === "unknown") return "原请求结果待核";
   if (row.action === "observation") return row.state ? insuranceCaseStates[row.state] : "待核实";
   return "—";
 }
 function observationSequence(row: InsuranceCaseHistory) {
-  const sequence = row.observation?.sequence;
-  return sequence != null && Number.isSafeInteger(sequence) && sequence > 0 ? sequence : undefined;
+  return insuranceCaseObservation(row)?.sequence;
 }
 export function insuranceCaseRequestObservation(history: InsuranceClaimDetail["history"], requestId: string): {
   row?: InsuranceCaseHistory; text: string;
@@ -52,7 +100,7 @@ export function InsuranceClaimAmount({ value, currency }: { value?: number | nul
 }
 export function InsuranceClaimObservationFacts({ row }: { row: InsuranceCaseHistory }) {
   const { t } = useInsuranceClaimCaseText();
-  const observation = row.observation;
+  const observation = insuranceCaseObservation(row);
   return <RecordFacts items={[
     { key: "sequence", label: t("原观察序号"), value: observationSequence(row) ?? t("待核实") },
     { key: "occurred", label: t("实际发生时间（UTC）"), value: insuranceCaseTime(observation?.occurredAt) ?? t("待核实"), wide: true },
@@ -66,9 +114,9 @@ export function InsuranceClaimObservationFacts({ row }: { row: InsuranceCaseHist
       : observation?.currentDecision === false ? "该观察未作为当前案件决定" : "待核实"), wide: true }
   ]} />;
 }
-function InsuranceClaimSubmissionFacts({ row }: { row: InsuranceCaseHistory }) {
+function InsuranceClaimSubmissionFacts({ value, row }: { value: InsuranceClaimDetail; row: InsuranceCaseHistory }) {
   const { t } = useInsuranceClaimCaseText();
-  const submission = row.submission;
+  const submission = insuranceCaseSubmission(value, row);
   if (!submission) return ["report", "supplement", "reopen"].includes(row.action)
     ? <span>{t("当前未提供获权的当时申请清单，提交与收件状态请沿原收据核对。")}</span> : <>—</>;
   return <RecordDisclosure title={t("当时申请清单")}>
@@ -116,8 +164,10 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
   const decisionRows = observations.filter(row => row.observation?.currentDecision === true);
   const currentDecision = decisionRows.length === 1
     && insuranceCaseRequestObservation(value.history, decisionRows[0].requestId).row === decisionRows[0]
+    && insuranceCaseDecisionMatches(value, decisionRows[0])
     ? decisionRows[0] : undefined;
-  const legacyDecision = observations.length === 1 && observations[0].observation === undefined ? observations[0] : undefined;
+  const legacyDecision = observations.length === 1 && observations[0].observation === undefined
+    && insuranceCaseDecisionMatches(value, observations[0]) ? observations[0] : undefined;
   const decisionObservation = currentDecision ?? legacyDecision;
   return <RecordDetailStack>
     <p>{t("原件时间统一换算为 UTC，保留原小数精度。")}</p>
@@ -201,7 +251,7 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
           { key: "reason", label: t("原依据"), value: row.reason ?? t("待核实"), wide: true }
         ]} />
         <InsuranceClaimObservationFacts row={row} />
-        <InsuranceClaimSubmissionFacts row={row} />
+        <InsuranceClaimSubmissionFacts value={value} row={row} />
       </RecordDetailStack> : undefined} columns={[
         { title: t("理赔修订"), dataIndex: "revision" },
         { title: t("动作"), render: (_, row) => t(row.action === "observation" ? "保险人原结果观察" : row.action === "unknown" ? "原请求结果待核" : insuranceCaseActions[row.action]) },
@@ -210,7 +260,7 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
         { title: t("原观察依据"), render: (_, row) => <InsuranceClaimObservationFacts row={row} /> },
         { title: t("原观察凭证"), render: (_, row) => row.evidenceReference ?? t("待核实") },
         { title: t("原依据"), render: (_, row) => row.reason ?? t("待核实") },
-        { title: t("当时申请清单"), render: (_, row) => <InsuranceClaimSubmissionFacts row={row} /> }
+        { title: t("当时申请清单"), render: (_, row) => <InsuranceClaimSubmissionFacts value={value} row={row} /> }
       ]} /></RecordDisclosure>}
   </RecordDetailStack>;
 }

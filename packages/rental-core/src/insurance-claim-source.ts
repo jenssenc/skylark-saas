@@ -134,6 +134,7 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
   // 每次核验只为当前原件和当次投保快照建索引，缓存不跨订单、修订或事务复用。
   const current = sourceSnapshot(order), frozen = accepted && sourceSnapshot(accepted.dispatch.source);
   const losses: CoveredLoss[] = [];
+  const coveredShares = new Map<InsurancePolicy["subjects"][number], Map<string, number>>();
   for (const item of items) {
     const allocations = current.subjects.get("allocation:" + item.allocationId) ?? [];
     const origin = allocationOrigin(current, item.allocationId), allocation = allocations[0];
@@ -161,10 +162,25 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
       && frozen && coversOriginalShare(subject, origin, current, frozen)
       && insuranceCompareTime(subject.coverageFrom, at) <= 0 && insuranceCompareTime(at, subject.coverageTo) < 0);
     if (matching?.length !== 1) gaps.add("受损对象缺少唯一的承保标的");
+    else {
+      const subject = matching[0], shares = coveredShares.get(subject) ?? new Map<string, number>();
+      // 领取检查仍指向原整份；后续归还检查指向拆出的份额。按现有互斥份额求并集，
+      // 避免根行与子行重算，也不把同一件的多条损伤当成多件。各异常及金额保持逐项原件。
+      const portions = item.stage === "pickup" && origin.allocationId === origin.pickup.sourceAllocationId
+        ? current.portions.get(origin.pickup.sourceAllocationId) ?? [] : [origin];
+      for (const portion of portions) shares.set(portion.allocationId, portion.quantity);
+      coveredShares.set(subject, shares);
+    }
     const reduction = item.interests.find(interest => interest.kind === "liability_reduction");
     losses.push({ source: { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex },
       allocationId: item.allocationId, itemGroupId: item.itemGroupId, assetId: item.assetId, quantity: item.quantity,
       assessed: item.assessed, customerCharge: item.chargeNet, waiverReduction: reduction?.amount ?? null });
+  }
+  for (const [subject, shares] of coveredShares) {
+    const quantity = [...shares.values()].reduce((sum, value) => sum + value, 0);
+    // 每个领取根的拆行守恒不等于多个根可重复使用同一承保量，尤其是起租前按行投保的旧原件。
+    if (!shares.size || !Number.isSafeInteger(quantity) || quantity > subject.quantity)
+      gaps.add("同一承保标的的不同受损份额超出原承保数量或来源待核");
   }
   if (!losses.length || losses.length > 100) gaps.add("受损项目缺失或超过单次报案范围");
   const binding = accepted?.binding;

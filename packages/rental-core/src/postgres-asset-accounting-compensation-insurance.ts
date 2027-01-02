@@ -113,16 +113,18 @@ export async function attachInsuranceCompensationFunds(tx: Prisma.TransactionCli
     for (const payment of payments) {
       const registration = registrations.get(payment.transactionId);
       if (!registration) throw invalid();
-      const root = payment.originalTransactionId ?? payment.transactionId, check = ledger.paymentChecks.get(payment.transactionId);
-      const basis = cashBases.get(root) ?? { revision: 0, recordedAt: 0, facts: [] };
-      basis.revision = Math.max(basis.revision, registration.revision, check?.revision ?? 0);
-      basis.recordedAt = Math.max(basis.recordedAt, Date.parse(registration.recordedAt), Date.parse(payment.verifiedAt ?? registration.recordedAt));
-      basis.facts.push([registration, check ?? null, payment.verifiedAt, payment.conflict]);
-      cashBases.set(root, basis);
+      const check = ledger.paymentChecks.get(payment.transactionId);
+      cashBases.set(payment.transactionId, { revision: Math.max(registration.revision, check?.revision ?? 0),
+        recordedAt: Math.max(Date.parse(registration.recordedAt), Date.parse(payment.verifiedAt ?? registration.recordedAt)),
+        facts: [registration, check ?? null, payment.verifiedAt, payment.conflict] });
     }
-    const localLinkTimes = new Map<string, number>();
-    for (const event of links.events) localLinkTimes.set(event.rootKey,
-      Math.max(localLinkTimes.get(event.rootKey) ?? 0, Date.parse(event.recordedAt)));
+    const localRootEvents = new Map<string, string[]>();
+    for (const event of links.events) {
+      const fingerprints = localRootEvents.get(event.rootKey) ?? [];
+      fingerprints.push(event.fingerprint);
+      localRootEvents.set(event.rootKey, fingerprints);
+    }
+    const localRootVersions = new Map([...localRootEvents].map(([key, fingerprints]) => [key, hash(fingerprints)]));
     const requestedLosses = lossRequestBasis(ledger);
     const policyBases = new Map<string, ReturnType<typeof policyBasis>>();
     const policyFor = (requestId: string) => {
@@ -149,14 +151,25 @@ export async function attachInsuranceCompensationFunds(tx: Prisma.TransactionCli
       const key = hash(["insurance_transaction", paymentIdentity(original.request, payment.transactionId)]);
       const linked = links.current.get(key), gaps = new Set(line.gaps);
       const rootKey = hash(["insurance_transaction", paymentIdentity(original.request, payment.originalTransactionId ?? payment.transactionId)]);
-      const cashBasis = cashBases.get(payment.originalTransactionId ?? payment.transactionId)!;
+      // 每笔追回分别绑定自身及对应原款的首次登记与核款依据。
+      const cashEvidence = [cashBases.get(payment.transactionId)!];
+      if (payment.originalTransactionId !== null) {
+        const originalBasis = cashBases.get(payment.originalTransactionId);
+        if (!originalBasis) throw invalid();
+        cashEvidence.push(originalBasis);
+      }
       const policy = policyFor(original.request.requestId), firstPolicy = policyFor(first.request.requestId);
       const root = links.insuranceRoots?.get(rootKey);
+      // 全组指纹与本账原件完全一致时，才能使用本账逐笔时点。跨案组继续核原共享依据。
+      const localRoot = root !== undefined && root.version === localRootVersions.get(rootKey);
+      const originalLink = payment.originalTransactionId !== null ? links.current.get(rootKey) : undefined;
       const inferred = !links.current.has(rootKey) ? requestedLosses : null;
-      const localRecordedAt = Math.max(cashBasis.recordedAt, policy.recordedAt ?? 0, firstPolicy.recordedAt ?? 0,
-        localLinkTimes.get(rootKey) ?? 0, inferred?.recordedAt ?? 0);
+      const localRecordedAt = Math.max(...cashEvidence.map(basis => basis.recordedAt),
+        policy.recordedAt ?? 0, firstPolicy.recordedAt ?? 0, inferred?.recordedAt ?? 0,
+        linked ? Date.parse(linked.recordedAt) : 0, originalLink ? Date.parse(originalLink.recordedAt) : 0,
+        localRoot && root.correctionRequired ? Date.parse(root.recordedAt) : 0);
       // 他案原件参与守恒，但具体时间不属于本案投影。无法用本案已知时点覆盖时保留历史待核。
-      const basisRecordedAt = payment.conflict || root && Date.parse(root.recordedAt) > localRecordedAt
+      const basisRecordedAt = payment.conflict || root && !localRoot && Date.parse(root.recordedAt) > localRecordedAt
         ? null : new Date(localRecordedAt).toISOString();
       if (line.currency !== book.view.currency) gaps.add("fund_currency_conflict");
       if (!claimPolicyVersionAtIncident(insurance, { policy: application.policy, binding: original.request.binding,
@@ -170,8 +183,10 @@ export async function attachInsuranceCompensationFunds(tx: Prisma.TransactionCli
         const evidence = insuranceClaimFundEvidence(actor, line, ledger, null);
         if (linked && hash(linked.body.source) !== hash(evidence)) gaps.add("fund_link_source_changed");
       }
-      const linkVersion = hash([cashBasis.facts, policy.version, firstPolicy.version, inferred?.version ?? null, root?.version ?? null,
-        linked?.fingerprint ?? null, line, [...gaps].sort()]);
+      // 本账已核平的原款组使用逐笔版本，超占及跨案组继续绑定全组依据。
+      const rootVersion = localRoot && !root.correctionRequired ? null : root?.version ?? null;
+      const linkVersion = hash([cashEvidence.map(basis => basis.facts), policy.version, firstPolicy.version, inferred?.version ?? null,
+        rootVersion, linked?.fingerprint ?? null, originalLink?.fingerprint ?? null, line, [...gaps].sort()]);
       for (const item of items) {
         const parts = line.allocations.filter(part => sourceKey(part.source) === sourceKey(item.source));
         const allocations: AssetCompensationInsuranceFund["allocations"] = linked?.body.input.allocations
@@ -181,7 +196,7 @@ export async function attachInsuranceCompensationFunds(tx: Prisma.TransactionCli
         const fund: AssetCompensationInsuranceFund = { caseId, insuranceId,
           requestId: registration.requestId, policyVersion: firstApplication.policy.policyVersion,
           insuranceRevision: Math.max(policy.revision ?? 0, firstPolicy.revision ?? 0) || null,
-          claimRevision: Math.max(cashBasis.revision, inferred?.revision ?? 0),
+          claimRevision: Math.max(...cashEvidence.map(basis => basis.revision), inferred?.revision ?? 0),
           transactionId: payment.transactionId, originalTransactionId: payment.originalTransactionId,
           transactionVersion: registration.version, beneficiary: payment.beneficiary, direction: payment.direction,
           currency: payment.currency, transactionAmount: payment.amount, allocatedAmount: line.verified && !gaps.size

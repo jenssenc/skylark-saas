@@ -13,6 +13,7 @@ import { assertCategoryAdoptionAllowed, categoryScopeAllows } from "./postgres-c
 import { resolveRentalCategoryVersionBody } from "./category-runtime";
 import { readRentalCategoryCode } from "./category-identity";
 import { prepareCategoryAdoptionRecords } from "./category-adoption-records";
+import { assetReentryFacts } from "./postgres-asset-reentry";
 import { categoryDefinitionDifferences } from "./category-definition-diff";
 import { readCategoryAdoptionCompatibility } from "./category-adoption-compatibility-reader";
 import { categoryCommercialCompatibility, categoryCommercialRequirements } from "./category-adoption-commercial";
@@ -114,7 +115,9 @@ export class CategoryAdoptionPreparationService {
       tx.rentalAsset.findMany({ where: { tenantId: user.tenantId, workspaceId }, orderBy: { id: "asc" } }),
       tx.workspaceCapabilityInstance.findMany({ where: { tenantId: user.tenantId, workspaceId }, select: { code: true, status: true, revision: true, implementationVersion: true, configVersion: true, config: true } })
     ]);
-    const records = { groups: groups.map((row) => ({ ...row, attributes: row.attributes as Record<string, unknown> })), assets: assets.map((row) => ({ ...row, attributes: row.attributes as Record<string, unknown> })) };
+    const reentries = await assetReentryFacts(tx, user.tenantId, workspaceId, assets.map(row => row.id));
+    const records = { groups: groups.map((row) => ({ ...row, attributes: row.attributes as Record<string, unknown> })),
+      assets: assets.map((row) => ({ ...row, ...reentries.get(row.id), attributes: row.attributes as Record<string, unknown> })) };
     const capabilityInstances = capabilityRows.map((row) => ({ ...row, code: row.code as RentalCapability, status: row.status as RentalCapabilityLifecycleStatus, config: row.config as RentalCapabilityConfig }));
     return { workspace, workspaceId, targetPolicyRevision, target: target!, definition, sourceDefinition, preparation, records, capabilityInstances };
   }

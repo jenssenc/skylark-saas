@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { assertCategoryAdoptionAllowed } from "./postgres-category-policy";
 import { lockActiveCategoryBinding, replaceCategoryUniqueClaims, validateActiveCategoryWrite, type CategoryWriteBinding } from "./postgres-category-write";
 import { readCreatedRentalWorkspaceConfiguration } from "./postgres-workspace-scope";
+import { assertWaitPolicyManager, mergeWaitPolicy } from "./waitlist-policy";
+import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import type { Prisma, $Enums, RentalCouponTemplate as CouponTemplateRow } from "@prisma/client";
 import { Decimal, sqltag as sql, join, empty, PrismaClientKnownRequestError } from "@prisma/client/runtime/library";
 import type { RentalCoreConfigurationTransaction, RentalCoreConfigurationStorage, RentalCoreConfigurationContacts } from "./core-configuration-storage";
@@ -1303,6 +1305,22 @@ export class RentalCoreConfigRepository<TTransaction extends RentalCoreConfigura
     const write = async (client: TTransaction) => {
       const workspaceId = await this.contacts.resolveWorkspaceId(client, settings.tenantId);
       const { definition } = await lockActiveCategoryBinding(client, settings.tenantId, workspaceId, expectedBinding, settings.categoryCode);
+      // 经营设置沿原空间锁整体替换。只从锁内旧值继承未传的候补策略，避免旧表单放宽通知。
+      const [stored] = await client.$queryRaw<Array<{ present: boolean; policy: unknown; alerts: boolean; sms: boolean }>>(sql`
+        SELECT settings ? 'waitlist' AS present, settings->'waitlist' AS policy,
+          settings->'notifications'->'enabledEvents' ? 'waitlist.available' AS alerts,
+          settings->'notifications'->'editableChannels' ? 'sms' AS sms FROM rental_tenant_business_settings
+        WHERE "workspaceId"=${workspaceId} AND "tenantId"=${settings.tenantId} FOR UPDATE`);
+      const scope = { tenantId: settings.tenantId, workspaceId };
+      const { policy, changed } = mergeWaitPolicy(stored?.present ? stored.policy : undefined, settings.waitlist);
+      // 未开通时仍可停用提醒或保存其他经营设置，不能借通用设置入口新开提醒或变更策略。
+      const enableAlerts = settings.notifications.enabledEvents.includes("waitlist.available")
+        && (!stored?.alerts || !stored.sms && settings.notifications.editableChannels.includes("sms"));
+      if (changed || enableAlerts) {
+        assertWaitPolicyManager(scope);
+        await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, client, scope, RENTAL_INDUSTRY_FEATURES.waitlist);
+      }
+      if (policy && settings.waitlist === undefined) settings.waitlist = policy;
       const model = definition.businessModel;
       if (!settings.pricing.enabledUnits.length || settings.pricing.enabledUnits.some((unit) => !model.pricingUnits.includes(unit)) || !settings.pricing.enabledUnits.includes(settings.pricing.defaultUnit)) throw new BadRequestException("当前经营品类不支持该计价设置");
       if (!settings.fulfillment.enabledModes.length || settings.fulfillment.enabledModes.some((mode) => !model.fulfillmentModes.includes(mode))) throw new BadRequestException("当前经营品类不支持该履约设置");

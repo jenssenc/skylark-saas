@@ -7,10 +7,10 @@ import { enterpriseExtensionOperation } from "../../core/enterprise-extension-op
 import { contextVersion, currentSession, sessionEvents } from "../../core/session";
 import { activatePaidExtension, applyExtension, fetchFunding, fetchOrder, listExtensions, previewExtension } from "../../api/orders";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { actionKey, releaseActionKey } from "../../core/keys";
-import { describeDelta } from "../../core/money";
+import { describeDelta, formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
 import { rentalDue } from "../../core/payment";
 import { currentServiceCode, isSignedIn } from "../../core/session";
@@ -20,7 +20,7 @@ import { zoneOf, ensureCurrentZone } from "../../core/zones";
 
 /**
  * P10 续租（需求 §10.2）。只选一个新的归还时间；金额由服务端预览返回，正/零/负差额分别说明。
- * 正差额：申请后进入收银台补款，到账后再执行“生效”动作；零差额：服务端确认资源后生效；
+ * 待生效申请按原订单资金核对待付金额，到账后再让服务端确认资源与保障；
  * 负差额：进入审核/退款，不显示“已退款”。已有待补款申请时优先恢复它，不重复提交。
  */
 interface ExtendData {
@@ -41,6 +41,7 @@ interface ExtendData {
   submitting: boolean;
   pending?: RentalOrderExtension;
   pendingText: string;
+  pendingAction: "review" | "pay" | "activate";
   currency: string;
   blockedReason: string;
   unknownResult: boolean;
@@ -55,6 +56,21 @@ interface ExtendData {
   serviceLocations: Array<{ id: string; name: string }>;
   serviceRows: Array<{ serviceId: string; quantity: number; startDate: string; startTime: string; endDate: string; endTime: string; locationId: string; name: string; locationName: string }>;
   serviceError: string;
+}
+
+async function pendingFunding(order: ClientOrderView, pending: RentalOrderExtension | undefined, zone: string):
+  Promise<Pick<ExtendData, "pendingAction" | "pendingText">> {
+  if (!pending) return { pendingAction: "review", pendingText: "" };
+  const summary = "申请延长至 " + formatBusinessDateTime(pending.newEndAt, zone) + "，费用变化 "
+    + describeDelta(pending.payableAmount, order.currency) + "。原归还时间仍有效。";
+  const funding = await fetchFunding(order.id).catch(() => undefined);
+  const due = funding && funding.orderId === order.id && pending.orderId === order.id ? rentalDue(funding) : undefined;
+  if (!funding || due === undefined || !Number.isFinite(funding.rental.pendingExtensionAmount))
+    return { pendingAction: "review", pendingText: summary + "原单资金待核，请刷新，勿重复申请或付款。" };
+  if (funding.rental.creditSettlement === true && funding.rental.pendingExtensionAmount === 0)
+    return { pendingAction: "activate", pendingText: summary + "企业账期沿原单结算，押金与预授权另核。" };
+  if (due > 0) return { pendingAction: "pay", pendingText: summary + "整单当前待付 " + formatMoney(due, order.currency) + "，已计入续租申请。" };
+  return { pendingAction: "activate", pendingText: summary + "租金与费用无待付，请勿重复付款。押金、预授权和续租生效结果另核。" };
 }
 
 Page({
@@ -73,7 +89,7 @@ Page({
     previewLoading: false,
     previewError: "",
     submitting: false,
-    pendingText: "",
+    pendingText: "", pendingAction: "review",
     currency: "",
     blockedReason: "",
     unknownResult: false,
@@ -101,7 +117,7 @@ Page({
     this.serviceCatalog = undefined; this.serviceVersion++; this.previewServiceKey = "";
     this.viewEpoch++; this.enterpriseOperation = undefined; this.viewIdentity = "";
     this.setData({ view: loadingState(), order: undefined, preview: undefined, pending: undefined, endDate: "", endTime: "10:00",
-      currentEndText: "", pendingText: "", previewError: "", previewLoading: false, submitting: false, unknownResult: false,
+      currentEndText: "", pendingText: "", pendingAction: "review", previewError: "", previewLoading: false, submitting: false, unknownResult: false,
       enterpriseRequired: undefined, enterpriseApproval: undefined, enterpriseReason: "", enterprisePending: false, enterpriseCanClose: false, enterpriseResult: "", enterpriseError: "",
       serviceChoices: [], serviceLocations: [], serviceRows: [], serviceError: "" });
   },
@@ -140,9 +156,15 @@ Page({
     if (this.viewIdentity !== this.sessionIdentity()) this.invalidateView();
     const customerId = currentSession()?.customer.customerId;
     let epoch = ++this.viewEpoch, identity = this.sessionIdentity();
-    this.setData({ submitting: false, previewLoading: false, enterpriseRequired: undefined, enterpriseError: "" });
+    this.setData({ submitting: false, previewLoading: false, pendingAction: "review", enterpriseRequired: undefined, enterpriseError: "" });
     try {
       if (this.serviceCode && currentServiceCode() !== this.serviceCode) {
+        const target = await resolveOrderService(this.serviceCode);
+        if (!this.viewCurrent(epoch, identity)) return;
+        if (!target) {
+          this.setData({ view: blockedState("原订单所属服务暂不可用", "请先核对原订单。", "返回订单", "none") });
+          return;
+        }
         let switchedIdentity: string | undefined, changedOwner = false;
         const unsubscribe = sessionEvents.on(event => {
           if (event.type === "refreshed") return;
@@ -150,20 +172,33 @@ Page({
           else changedOwner = true;
         });
         let ok: boolean;
-        try { ok = await ensureServiceForOrder(this.serviceCode); } finally { unsubscribe(); }
+        try { ok = await ensureServiceForOrder(target.code, target.name); } finally { unsubscribe(); }
         // Only this explicit service-switch event may refresh the captured owner.
         // Re-login, hide/show or a second switch must not restart the old load.
         if (!this.visible || changedOwner || customerId !== currentSession()?.customer.customerId
           || epoch !== this.viewEpoch && !(epoch + 1 === this.viewEpoch && switchedIdentity === this.sessionIdentity())) return;
-        if (!ok) {
+        if (!ok || currentServiceCode() !== target.code) {
           this.setData({ view: blockedState("已保留当前租赁", "续租需要切换到该订单所属的服务。", "返回订单", "none") });
           return;
         }
       }
       epoch = ++this.viewEpoch; identity = this.sessionIdentity(); this.viewIdentity = identity;
+      const bound = await verifyOrderService(this.serviceCode || currentServiceCode());
+      if (!this.viewCurrent(epoch, identity)) return;
+      if (!bound) {
+        this.invalidateView();
+        this.setData({ view: blockedState("暂时无法核实续租所属服务", "请从原订单重新核对本人和服务。", "返回订单", "none") });
+        return;
+      }
       const [order, extensions, eligibility] = await Promise.all([fetchOrder(this.orderId), listExtensions(this.orderId),
         fetchEnterpriseExtensionEligibility(this.orderId).catch(error => { if (this.viewCurrent(epoch, identity)) this.setData({ enterpriseError: describeError(error).message }); return undefined; }), ensureCurrentZone()]);
       if (!this.viewCurrent(epoch, identity)) return;
+      if (order.id !== this.orderId || extensions.some(row => row.orderId !== this.orderId)) {
+        this.invalidateView();
+        this.setData({ view: blockedState("续租记录与原订单不一致", "请重新核对原订单。", "返回订单", "none") });
+        return;
+      }
+      this.serviceCode = currentServiceCode();
       if (eligibility?.approvalRequired) {
         try {
           const catalog = await fetchCatalog(); if (!this.viewCurrent(epoch, identity)) return;
@@ -186,6 +221,8 @@ Page({
       const timeZone = eligibility?.approvalRequired && this.serviceCatalog ? this.serviceCatalog.timeZone : knownZone ?? "Asia/Shanghai";
       const currentEnd = order.effectiveEndAt ?? order.endAt;
       const pending = extensions.find((row) => row.status === "pending_payment");
+      const payment = await pendingFunding(order, pending, timeZone);
+      if (!this.viewCurrent(epoch, identity)) return;
       const status = String(order.status);
       const blockedReason = status !== "ready_for_pickup" && status !== "renting" ? "只有待取件或使用中的订单可以续租" : "";
       const split = splitInstant(currentEnd, timeZone);
@@ -200,7 +237,7 @@ Page({
         endTime: this.data.endTime || split.time || "10:00",
         currency: order.currency ?? "",
         pending,
-        pendingText: pending ? `你有一笔待补款的续租申请（延长至 ${formatBusinessDateTime(pending.newEndAt, timeZone)}，${describeDelta(pending.payableAmount, order.currency)}）。请先完成补款并生效，不要重复申请。` : "",
+        ...payment,
         blockedReason,
         unknownResult: false,
         enterpriseRequired: eligibility?.approvalRequired,
@@ -212,6 +249,11 @@ Page({
       });
     } catch (error) {
       if (!this.viewCurrent(epoch, identity) || isApiError(error, "STALE_CONTEXT")) return;
+      if (isApiError(error) && [401, 403, 404].includes(error.status)) {
+        this.invalidateView();
+        this.setData({ view: blockedState("续租记录暂不可访问", "请重新核对原订单和当前服务。", "返回订单", "none") });
+        return;
+      }
       // 二次加载失败保留当前续租信息，只在首屏无数据时整屏报错。
       if (this.data.order) toast("刷新失败，已保留当前续租信息");
       else this.setData({ view: errorState(error) });
@@ -301,7 +343,7 @@ Page({
     const preview = this.data.preview;
     if (!preview || this.data.submitting) return;
     if (this.data.pending) {
-      toast("已有待补款的续租申请，请先处理", { duration: 3000 });
+      toast("已有待生效的续租申请，请先核对", { duration: 3000 });
       return;
     }
     this.setData({ submitting: true, previewError: "" });
@@ -317,13 +359,8 @@ Page({
         return;
       }
       if (extension.status === "pending_payment") {
-        if (extension.payableAmount > 0) {
-          toast("续租申请已提交，请完成补款", { duration: 3000 });
-          navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
-        } else {
-          toast("续租申请已提交，等待商户确认", { duration: 3000 });
-          await this.load();
-        }
+        toast("续租申请已提交，正在核对原单资金", { duration: 3000 });
+        await this.load();
         return;
       }
       toast(`续租申请状态：${extension.status}`, { duration: 3000 });
@@ -345,8 +382,10 @@ Page({
   async refreshOriginalExtension(operation: ReturnType<typeof enterpriseExtensionOperation>) {
     const [order, extensions] = await Promise.all([fetchOrder(this.orderId), listExtensions(this.orderId)]); operation.current();
     const pending = extensions.find(row => row.status === "pending_payment");
+    if (order.id !== this.orderId || extensions.some(row => row.orderId !== this.orderId)) throw new Error("续租记录与原订单不一致");
+    const payment = await pendingFunding(order, pending, this.data.timeZone); operation.current();
     this.setData({ order, pending, currentEndText: formatBusinessDateTime(order.effectiveEndAt ?? order.endAt, this.data.timeZone), preview: undefined,
-      pendingText: pending ? `原续租待补款（延长至 ${formatBusinessDateTime(pending.newEndAt, this.data.timeZone)}，${describeDelta(pending.payableAmount, order.currency)}）；原租期尚未延长。` : "" });
+      ...payment });
   },
   async onRequestEnterpriseExtension() {
     const operation = this.enterpriseOperation, order = this.data.order, preview = this.data.preview, reason = this.data.enterpriseReason.trim(), epoch = this.viewEpoch, identity = this.sessionIdentity();
@@ -376,7 +415,7 @@ Page({
       if (result && "state" in result) {
         this.setData({ enterpriseApproval: undefined, preview: undefined, enterpriseReason: "", enterpriseResult: "原申请键已封闭；未撤回已成立申请或取消续租，新申请须重新试算并明确发起" });
       } else if (result) {
-        this.setData({ enterpriseApproval: result.approval, enterpriseResult: result.original.state === "observed" ? result.original.extensionState === "pending_payment" ? "待补款；当前归还时间不变，请勿重复申请" : `原续租状态：${result.original.extensionState}` : result.original.state === "closed" ? "原提交已封闭，新申请须重新试算与批准" : "原申请尚未提交至Core" });
+        this.setData({ enterpriseApproval: result.approval, enterpriseResult: result.original.state === "observed" ? result.original.extensionState === "pending_payment" ? "资金待核，当前归还时间不变，请勿重复申请" : `原续租状态：${result.original.extensionState}` : result.original.state === "closed" ? "原提交已封闭，新申请须重新试算与批准" : "原申请尚未提交至Core" });
         if (result.original.state === "observed") await this.refreshOriginalExtension(operation);
       } else { const rows = await operation.list(); this.setData({ enterpriseApproval: this.preferredApproval(rows) }); }
     } catch (error) { if (this.viewCurrent(epoch, identity)) this.setData({ enterpriseError: describeError(error).message }); }
@@ -404,11 +443,11 @@ Page({
     this.setData({ submitting: true, enterpriseError: "" });
     try {
       operation.current();
-      const answer = await wx.showModal({ title: "核对原续租费用", content: `延长至 ${formatBusinessDateTime(approval.preview.newEndAt, this.data.timeZone)}；租赁应付 ${describeDelta(approval.preview.payableAmount, approval.preview.currency)}，押金差额 ${describeDelta(approval.preview.depositDelta, approval.preview.currency)}，预授权差额 ${describeDelta(approval.preview.preAuthDelta, approval.preview.currency)}。明确提交本条批准；待补款不代表已延期。` });
+      const answer = await wx.showModal({ title: "核对原续租费用", content: `延长至 ${formatBusinessDateTime(approval.preview.newEndAt, this.data.timeZone)}；租赁应付 ${describeDelta(approval.preview.payableAmount, approval.preview.currency)}，押金差额 ${describeDelta(approval.preview.depositDelta, approval.preview.currency)}，预授权差额 ${describeDelta(approval.preview.preAuthDelta, approval.preview.currency)}。明确提交本条批准；申请生效前仍按原归还时间执行。` });
       operation.current(); if (!answer.confirm || approval !== this.data.enterpriseApproval || approvalKey !== JSON.stringify(this.data.enterpriseApproval)) return;
       const result = await operation.submit(approval, reason); operation.current(); if (!result) return;
       if ("state" in result) { this.setData({ enterpriseApproval: undefined, preview: undefined, enterpriseResult: "原申请键已封闭" }); return; }
-      this.setData({ enterpriseApproval: result.approval, enterpriseResult: result.original.state === "observed" && result.original.extensionState === "pending_payment" ? "待补款，原租期不变；请按原续租记录完成补款" : "原续租已提交，请读取原订单及续租状态" });
+      this.setData({ enterpriseApproval: result.approval, enterpriseResult: result.original.state === "observed" && result.original.extensionState === "pending_payment" ? "续租未生效，原租期不变，请核对原单待付与保障记录" : "原续租已提交，请读取原订单及续租状态" });
       if (result.original.state === "observed") await this.refreshOriginalExtension(operation);
     } catch (error) { if (this.viewCurrent(epoch, identity)) this.setData({ enterpriseError: describeError(error).message }); }
     finally { this.finishEnterprise(operation, epoch, identity); }
@@ -417,17 +456,15 @@ Page({
   /** 补款已到账后，执行服务端资金校验的生效动作（不是付款入口）。 */
   async onActivate() {
     const pending = this.data.pending, epoch = this.viewEpoch, identity = this.sessionIdentity();
-    if (!pending || this.data.submitting || !this.visible || this.viewIdentity !== identity) return;
+    const order = this.data.order;
+    if (!pending || !order || order.id !== this.orderId || this.data.pendingAction !== "activate" || this.data.blockedReason
+      || this.data.submitting || !this.visible || this.viewIdentity !== identity) return;
     this.setData({ submitting: true, previewError: "" });
     try {
-      const funding = await fetchFunding(this.orderId);
+      const payment = await pendingFunding(order, pending, this.data.timeZone);
       if (!this.viewCurrent(epoch, identity)) return;
-      // 待付 = 未付余额 + 待生效续租补款；服务端 assertExtensionPaid 按同一口径校验。
-      if (rentalDue(funding) > 0) {
-        toast("续租补款尚未到账，请先完成付款", { duration: 3000 });
-        navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
-        return;
-      }
+      this.setData(payment);
+      if (payment.pendingAction !== "activate") return;
       const key = actionKey("order.extend.pay", pending.id);
       const result = await activatePaidExtension(this.orderId, pending.id, key);
       if (!this.viewCurrent(epoch, identity)) return;
@@ -436,7 +473,7 @@ Page({
         toast("续租已生效", { icon: "success" });
         navigate(buildUrl(ROUTES.order, { id: this.orderId, service: this.serviceCode }));
       } else {
-        this.setData({ previewError: "款项已收到，但续租尚未生效，正在核对；请勿重复付款。" });
+        this.setData({ previewError: "续租尚未生效，请核对原单结果，勿重复付款。" });
       }
     } catch (error) {
       if (!this.viewCurrent(epoch, identity)) return;
@@ -448,7 +485,9 @@ Page({
   },
 
   onPay() {
-    navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
+    if (this.visible && this.viewIdentity === this.sessionIdentity() && this.data.order?.id === this.orderId
+      && this.data.pendingAction === "pay" && !this.data.blockedReason && !this.data.submitting)
+      navigate(buildUrl(ROUTES.pay, { id: this.orderId, service: this.serviceCode }));
   },
 
   onViewAction() {

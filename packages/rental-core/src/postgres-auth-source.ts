@@ -35,10 +35,14 @@ export type RentalPostgresAuthenticationDatabase = PlatformAuthDataStore & Renta
 export class RentalPostgresAuthenticationRepository extends PlatformAuthenticationRepository implements RentalAuthenticationSource {
   private readonly workspacePrincipals: RentalWorkspacePrincipalRepository<RentalWorkspaceAccessTransaction>;
 
-  constructor(private readonly database: RentalPostgresAuthenticationDatabase, sessionExtension?: PlatformAuthSessionExtension) {
+  constructor(private readonly database: RentalPostgresAuthenticationDatabase, sessionExtension?: PlatformAuthSessionExtension,
+    sessionRead: "orm" | "postgres" = "orm") {
     super(database, sessionExtension);
     this.workspacePrincipals = new RentalWorkspacePrincipalRepository<RentalWorkspaceAccessTransaction>(database, {
       findUserById: (userId, transaction) => this.findUserById(userId, transaction),
+      // 仅完整 PostgreSQL 宿主显式选用同事务关系查询。独立使用此仓储保留既有 ORM 合同。
+      readSessionAccount: sessionRead === "postgres"
+        ? (userId, transaction) => this.findUserByIdInPostgresTransaction(userId, transaction) : undefined,
       projectWorkspace: row => this.toWorkspace(row),
       projectRoleScope: scope => this.toSharedRoleScope(scope),
       projectDataScope: scope => this.toSharedDataScope(scope)

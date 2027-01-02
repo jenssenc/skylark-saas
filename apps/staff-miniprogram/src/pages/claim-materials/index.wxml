@@ -1,0 +1,191 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen claim-materials {{themeClass}}">
+  <nav-bar title="案件与材料"></nav-bar>
+  <view class="section">
+    <view class="title">{{orderNo || '原订单案件材料'}}</view>
+    <button class="btn btn--outline btn--block mt-16" bindtap="refresh" disabled="{{busy}}" loading="{{loading}}">重新读取</button>
+    <view wx:if="{{error}}" class="notice notice--warning mt-12" role="alert">{{error}}</view>
+    <view wx:if="{{result}}" class="notice mt-12" role="status">{{result}}</view>
+    <text wx:if="{{receiptResult}}" class="notice small mt-12" role="status" selectable="true">{{receiptResult}}</text>
+    <text wx:if="{{fundReceipt}}" class="notice small mt-12" role="status" selectable="true">{{fundReceipt}}</text>
+    <text wx:if="{{reductionReceipt}}" class="notice small mt-12" role="status" selectable="true">{{reductionReceipt}}</text>
+    <view wx:if="{{!loading && !cases.length && !error}}" class="card">尚无可读取的已登记案件，请从原检查异常办理。</view>
+    <picker wx:if="{{cases.length}}" range="{{cases}}" value="{{caseIndex}}" bindchange="selectCase" disabled="{{busy}}">
+      <view class="choice">{{caseIndex >= 0 ? cases[caseIndex] : '选择原案件'}}</view>
+    </picker>
+    <view wx:if="{{caseRecord}}" class="card">
+      <view class="subtitle">{{caseRecord.title}}</view>
+      <text class="small mt-8" selectable="true">{{caseRecord.facts}}</text>
+      <view wx:if="{{caseRecord.gaps}}" class="notice notice--warning mt-12">{{caseRecord.gaps}}</view>
+      <view class="muted small mt-12">责任、费用与客户回应沿原检查裁定。实际付款、押金抵扣与赔款须另核原凭据；结案不代表已退款。</view>
+      <button class="btn btn--outline btn--block mt-12" bindtap="toggleCase" disabled="{{busy}}">{{caseExpanded ? '收起原案件记录' : '查看原损失、回应与复核记录'}}</button>
+      <block wx:if="{{caseExpanded}}">
+        <view class="muted small mt-12">以下时间保留原时标；首次发现与事故发生分别核对。</view>
+        <view wx:for="{{caseRecord.items}}" wx:key="id" class="card">
+          <view class="subtitle">{{item.title}}</view>
+          <text class="small mt-8" selectable="true">{{item.facts}}</text>
+          <view wx:if="{{item.gaps}}" class="notice notice--warning mt-12">{{item.gaps}}</view>
+          <text wx:for="{{item.history}}" wx:for-item="event" wx:key="id" class="small mt-12">{{event.text}}</text>
+        </view>
+        <view wx:if="{{!caseRecord.items.length}}" class="notice notice--warning mt-12">本案原损失项目待核，请回原检查核对。</view>
+        <view class="subtitle mt-16">原案件登记历史</view>
+        <text wx:for="{{caseRecord.history}}" wx:key="id" class="small mt-12" selectable="true">{{item.text}}</text>
+      </block>
+    </view>
+    <claim-charge-reductions wx:if="{{chargeTarget}}" target="{{chargeTarget}}" locked="{{busy}}"
+      bindbusychange="chargeReductionBusy" bindunavailable="chargeReductionUnavailable"
+      bindrecorded="chargeReductionRecorded"></claim-charge-reductions>
+    <view wx:if="{{caseRecord && !canReadFunds}}" class="notice mt-12">原款明细需财务读取权限。</view>
+    <view wx:if="{{caseRecord && canReadFunds}}" class="card">
+      <view class="subtitle">客户原款与逐损失归属</view>
+      <view class="muted small mt-12">当前仅核对客户资金及本案逐损失归属。其他责任与款项由获权人员沿原件另核，待核项限本次可见范围。</view>
+      <view class="muted small mt-12">以下整单金额沿原资金记录核对，逐损失归属单独列示。收款请求、案件结案和保险核定分别保留原状态。</view>
+      <button class="btn btn--outline btn--block mt-12" bindtap="readFunds" disabled="{{busy}}">{{funds ? '重新读取本案资金' : '核对本案资金'}}</button>
+      <view wx:if="{{fundsError}}" class="notice notice--warning mt-12" role="alert">{{fundsError}}</view>
+      <block wx:if="{{funds}}">
+        <button class="btn btn--ghost btn--block mt-8" bindtap="hideFunds" disabled="{{busy}}">收起资金明细</button>
+        <text class="small mt-12" selectable="true">{{funds.facts}}</text>
+        <text class="muted small mt-8" selectable="true">原资金来源版本 {{funds.sourceVersion}}</text>
+        <view wx:if="{{funds.gaps}}" class="notice notice--warning mt-12">{{funds.gaps}}</view>
+        <view wx:if="{{!funds.customerAvailable}}" class="notice notice--warning mt-12">原客户资金依据待核，请核对原单和财务读取范围。</view>
+        <view class="subtitle mt-16">整单原资金事件</view>
+        <view wx:for="{{funds.events}}" wx:key="id" class="card">
+          <view class="subtitle">{{item.title}}</view>
+          <text class="small mt-8" selectable="true">{{item.facts}}</text>
+          <view wx:if="{{item.gaps}}" class="notice notice--warning mt-12">{{item.gaps}}</view>
+        </view>
+        <view wx:if="{{funds.customerAvailable && !funds.events.length}}" class="muted small mt-12">本次未列原资金事件，请结合来源缺口核对。</view>
+        <view wx:if="{{funds.pending.length}}" class="subtitle mt-16">原待处理资金请求</view>
+        <view wx:if="{{funds.pending.length}}" class="muted small mt-8">请求的实际收退仍按已登记原资金事件核对。</view>
+        <view wx:for="{{funds.pending}}" wx:key="id" class="card">
+          <view class="subtitle">{{item.title}}</view>
+          <text class="small mt-8" selectable="true">{{item.facts}}</text>
+        </view>
+        <view class="subtitle mt-16">本案逐损失客户收退</view>
+        <view wx:if="{{!canAllocateFunds}}" class="notice mt-12">逐损失分款明细及原分款收据需案件核款权限。</view>
+        <view wx:elif="{{!funds.allocationAvailable}}" class="notice notice--warning mt-12">当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。</view>
+        <text wx:if="{{funds.allocationAvailable}}" class="muted small mt-8" selectable="true">{{funds.allocationFacts}}</text>
+        <view wx:if="{{funds.correctionRequired}}" class="notice notice--warning mt-12">同源分款超占，逐损失实得暂不列示。请由获权人员核对原分款。</view>
+        <view wx:if="{{funds.allocationGaps}}" class="notice notice--warning mt-12">{{funds.allocationGaps}}</view>
+        <view wx:if="{{funds.allocations.length}}" class="subtitle mt-16">原资金逐笔归属核对</view>
+        <view wx:if="{{funds.allocations.length}}" class="muted small mt-8">逐笔分款沿原修订和合同依据核对，实际收退沿上方原资金事件核对。</view>
+        <view wx:for="{{funds.allocations}}" wx:key="id" class="card">
+          <view class="subtitle">{{item.title}}</view>
+          <text class="small mt-8" selectable="true">{{item.facts}}</text>
+          <view wx:if="{{item.gaps}}" class="notice notice--warning mt-12">{{item.gaps}}</view>
+          <text wx:for="{{item.portions}}" wx:for-item="portion" wx:key="id" class="small mt-12" selectable="true">{{portion.text}}</text>
+          <view wx:if="{{!item.portions.length}}" class="muted small mt-12">{{item.emptyAllocationText}}</view>
+          <button wx:if="{{canAllocateFunds && item.canEdit}}" class="btn btn--outline btn--block mt-12" data-id="{{item.id}}"
+            bindtap="openFundEdit" disabled="{{busy || fundPending || !fundRecoveryReady}}">登记或更正本笔原款归属</button>
+        </view>
+        <view wx:for="{{funds.losses}}" wx:key="id" class="card">
+          <view class="subtitle">{{item.title}}</view>
+          <text class="small mt-8" selectable="true">{{item.facts}}</text>
+          <view class="subtitle mt-16">客户费用裁定与复核</view>
+          <text class="small mt-8" selectable="true">{{item.liabilityFacts}}</text>
+          <view class="subtitle mt-16">同损失客户原款</view>
+          <text class="small mt-8" selectable="true">{{item.sameLossFacts}}</text>
+          <view class="muted small mt-8">费用核减、免赔减免与同损失客户收退分别核对。独立费用沿原合同，实际退款沿原单和原收据核对。</view>
+          <view wx:if="{{item.gaps}}" class="notice notice--warning mt-12">{{item.gaps}}</view>
+        </view>
+        <view wx:if="{{funds.allocationAvailable && !funds.losses.length}}" class="muted small mt-12">本次未列可核的逐损失收退。</view>
+      </block>
+      <view wx:if="{{canAllocateFunds}}" class="card">
+        <view class="subtitle">核对本人原分款操作</view>
+        <view class="muted small mt-8">失联只读取已保存的原操作号。原号未核清时保留原款，不另号登记。</view>
+        <text wx:if="{{fundPending}}" class="small mt-8" selectable="true">待核原号 {{fundPending}}</text>
+        <input class="choice" value="{{fundOperation}}" maxlength="128" placeholder="原分款操作号" aria-label="原分款操作号"
+          data-name="fundOperation" bindinput="fundField" disabled="{{busy || fundPending}}" />
+        <button class="btn btn--outline btn--block mt-12" bindtap="originalFund" disabled="{{busy || !fundOperation}}">读取原分款结果</button>
+      </view>
+    </view>
+    <view wx:if="{{materialsNotice}}" class="notice notice--warning mt-12" role="alert">{{materialsNotice}}</view>
+    <view wx:if="{{revision}}" class="muted small mt-12">案件修订 {{revision}} · 照片按原检查及异常序号核对</view>
+    <view wx:if="{{revision && attachmentStorageUnavailable}}" class="notice notice--warning mt-12" role="alert">当前存储无法核验补件原图，请先核对默认文件存储。已披露的材料仍可按权限撤回。</view>
+    <view wx:for="{{materials}}" wx:key="id" class="card">
+      <view class="subtitle">{{item.title}}</view>
+      <text class="small mt-8">{{item.detail}}</text>
+      <text wx:if="{{item.hash}}" class="muted small mt-8" selectable="true">内容摘要 {{item.hash}}</text>
+      <button wx:if="{{item.available}}" class="btn btn--outline btn--block mt-12" data-id="{{item.id}}" bindtap="preview" disabled="{{busy}}">{{preview === item.id ? '收起原图' : '查看这一件原图'}}</button>
+      <image wx:if="{{preview === item.id && image}}" class="material-image" src="{{image}}" mode="widthFix" show-menu-by-longpress="{{false}}" binderror="imageError"></image>
+      <button wx:if="{{canDisclose && item.available && !item.visible}}" class="btn btn--secondary btn--block mt-12" data-id="{{item.id}}" data-action="disclose" bindtap="submit" disabled="{{busy || pending || preview !== item.id}}">向原订单本人披露这一件</button>
+      <button wx:if="{{canDisclose && item.visible}}" class="btn btn--outline btn--block mt-12" data-id="{{item.id}}" data-action="withdraw" bindtap="submit" disabled="{{busy || pending}}">停止订单本人查看这一件</button>
+      <text wx:for="{{item.history}}" wx:for-item="event" wx:key="*this" class="muted small mt-12">{{event}}</text>
+    </view>
+    <view wx:if="{{canAttach || uploadKey}}" class="card">
+      <view class="subtitle">{{canAttach ? '补充原检查材料' : '核对原上传'}}</view>
+      <block wx:if="{{canAttach}}">
+        <picker range="{{sources}}" value="{{sourceIndex}}" data-name="sourceIndex" bindchange="field" disabled="{{busy || pending || uploadKey}}">
+          <view class="choice">{{sourceIndex >= 0 ? sources[sourceIndex] : '选择本案原检查异常'}}</view>
+        </picker>
+        <button class="btn btn--outline btn--block mt-12" bindtap="choosePhoto" disabled="{{busy || pending || uploadKey || sourceIndex < 0}}">拍照或选择一张材料</button>
+      </block>
+      <view wx:if="{{uploadKey}}" class="notice mt-12">
+        <text class="small" selectable="true">原上传号 {{uploadKey}}</text>
+        <text wx:if="{{uploaded}}" class="small mt-8" selectable="true">原文件号 {{uploaded}}</text>
+        <view class="small mt-8">{{uploadReady ? '原上传已核验' : '原上传结果待核，仅核对原号'}}</view>
+        <button class="btn btn--outline btn--block mt-12" bindtap="recoverUpload" disabled="{{busy}}">核验原上传</button>
+        <button class="btn btn--ghost btn--block mt-12" bindtap="endUpload" disabled="{{busy || pending}}">核对终态并结束本次选择</button>
+      </view>
+      <block wx:if="{{canAttach}}">
+        <picker range="{{providerLabels}}" value="{{providerIndex}}" data-name="providerIndex" bindchange="field" disabled="{{busy || pending}}"><view class="choice">材料提供方 · {{providerLabels[providerIndex]}}</view></picker>
+        <label for="claim-retention">保留依据</label>
+        <textarea id="claim-retention" class="choice" value="{{retention}}" maxlength="1000" placeholder="填写收集与保留这份材料的依据" data-name="retention" bindinput="field" disabled="{{busy || pending}}"></textarea>
+        <view class="small mt-12">材料发生时间 {{zone ? '· ' + zone : '· 缺证时留空'}}</view>
+        <view class="time-fields">
+          <picker mode="date" value="{{date}}" data-name="date" bindchange="field" disabled="{{busy || pending || !zone}}"><view class="choice">{{date || '发生日期（可选）'}}</view></picker>
+          <picker mode="time" value="{{time}}" data-name="time" bindchange="field" disabled="{{busy || pending || !zone}}"><view class="choice">{{time || '发生时间（可选）'}}</view></picker>
+        </view>
+        <button wx:if="{{date || time}}" class="btn btn--ghost mt-8" bindtap="clearTime" disabled="{{busy || pending}}">清空未核实时间</button>
+        <button class="btn btn--primary btn--block mt-16" data-action="attach" bindtap="submit" disabled="{{busy || pending || !uploadReady || uploadMustEnd}}">确认关联为内部材料</button>
+      </block>
+    </view>
+    <view wx:if="{{canAttach || canDisclose}}" class="card">
+      <label for="claim-reason">本次办理原因</label>
+      <textarea id="claim-reason" class="choice" value="{{reason}}" maxlength="1000" data-name="reason" bindinput="field" disabled="{{busy || pending}}" placeholder="补件、逐件披露或停止查看的原因"></textarea>
+    </view>
+    <view wx:if="{{canReadMaterials}}" class="card">
+      <view class="subtitle">核对本人原材料操作</view>
+      <text wx:if="{{pending}}" class="small mt-8" selectable="true">待核原号 {{pending}}</text>
+      <input class="choice" value="{{operation}}" maxlength="128" placeholder="原操作号" data-name="operation" bindinput="field" disabled="{{busy || pending}}" />
+      <button class="btn btn--outline btn--block mt-12" bindtap="original" disabled="{{busy || !operation}}">读取原结果</button>
+    </view>
+  </view>
+  <sheet visible="{{fundEdit !== null}}" title="登记原款归属" closable="{{!busy}}" footer="{{true}}" bindclose="closeFundEdit">
+    <view wx:if="{{fundEdit}}" class="claim-fund-editor">
+      <view class="notice">本次只登记已发生原款的合同用途。收款、退款、押金和客户责任继续沿各自原单办理。</view>
+      <text class="small mt-12" selectable="true">{{fundEdit.facts}}</text>
+      <text wx:if="{{fundEdit.returnFacts}}" class="small mt-12" selectable="true">{{fundEdit.returnFacts}}</text>
+      <view wx:if="{{funds.correctionRequired}}" class="notice notice--warning mt-12">仅能更正已有分款以核减超占，不能增加其他损失的净占用。请同时核对原收款和对应退款。</view>
+      <text wx:if="{{fundEdit.previous}}" class="small mt-12" selectable="true">{{fundEdit.previous}}</text>
+      <view wx:if="{{fundEdit.changed}}" class="notice notice--warning mt-12">原资金或损失修订已变化，上次份额仅供对照。请按当前原件重新明确本次份额。</view>
+      <view wx:for="{{fundEdit.parts}}" wx:key="id" class="card">
+        <view class="subtitle">{{item.label}}</view>
+        <text class="small mt-8" selectable="true">{{item.facts}}</text>
+        <label for="claim-fund-same-{{index}}">本项损失赔偿 · {{fundEdit.currency}}</label>
+        <view wx:if="{{!item.sameLossAllowed}}" class="notice notice--warning mt-8">对应原款未核此项用途，仅可清空或填零以清除旧份额。</view>
+        <input id="claim-fund-same-{{index}}" class="choice" type="digit" value="{{item.same_loss}}" maxlength="13"
+          placeholder="本次登记的原款份额，可留空" data-id="{{item.id}}" data-name="same_loss" bindinput="fundField" disabled="{{busy || fundPending}}" />
+        <label for="claim-fund-cost-{{index}}">独立费用 · {{fundEdit.currency}}</label>
+        <view wx:if="{{!item.independentCostAllowed}}" class="notice notice--warning mt-8">对应原款未核此项用途，仅可清空或填零以清除旧份额。</view>
+        <view class="muted small mt-8">独立费用须有原裁定、费用和明确合同依据。</view>
+        <input id="claim-fund-cost-{{index}}" class="choice" type="digit" value="{{item.independent_cost}}" maxlength="13"
+          placeholder="有原合同依据时填写，可留空" data-id="{{item.id}}" data-name="independent_cost" bindinput="fundField" disabled="{{busy || fundPending}}" />
+      </view>
+      <label for="claim-fund-unrelated">明确不归本案金额 · {{fundEdit.currency}}</label>
+      <input id="claim-fund-unrelated" class="choice" type="digit" value="{{fundEdit.unrelatedAmount}}" maxlength="13"
+        placeholder="请明确填写，零元填写 0" data-name="unrelatedAmount" bindinput="fundField" disabled="{{busy || fundPending}}" />
+      <label for="claim-fund-contract">原合同依据</label>
+      <textarea id="claim-fund-contract" class="choice" value="{{fundEdit.contractReference}}" maxlength="1000"
+        placeholder="本笔原款各项用途的合同依据" data-name="contractReference" bindinput="fundField" disabled="{{busy || fundPending}}"></textarea>
+      <label for="claim-fund-reason">本次办理原因</label>
+      <textarea id="claim-fund-reason" class="choice" value="{{fundEdit.reason}}" maxlength="1000"
+        placeholder="填写本次登记或更正的原因" data-name="reason" bindinput="fundField" disabled="{{busy || fundPending}}"></textarea>
+      <view class="muted small mt-12">逐项份额与明确不归本案金额须完整覆盖本笔原款，原服务核验通过后才登记。所有时刻保留原时标。</view>
+      <view wx:if="{{fundsError}}" class="notice notice--warning mt-12" role="alert">{{fundsError}}</view>
+    </view>
+    <view slot="footer" class="claim-fund-editor">
+      <button class="btn btn--primary btn--block" bindtap="submitFund" loading="{{busy}}" disabled="{{busy || fundPending || !fundRecoveryReady}}">核对原件并登记归属</button>
+    </view>
+  </sheet>
+</view>

@@ -707,7 +707,7 @@ Page({
   onReadBookingSubmission() { return this.aiVisible && this.aiMode ? this.aiConsumer?.reconcile() : undefined; },
   onOpenAiOrder() {
     if (this.aiVisible && this.aiMode && this.data.aiStatus === "order_observed" && this.data.aiOrderId) {
-      navigate(buildUrl(ROUTES.order, { id: this.data.aiOrderId }));
+      navigate(buildUrl(ROUTES.order, { id: this.data.aiOrderId, service: currentServiceCode() }));
     }
   },
 
@@ -1402,7 +1402,7 @@ Page({
       quoteId: operation.quoteId })) throw new Error("原委托结果尚未精确核对，保留原编号");
     this.setData({ enterpriseDelegation: result, enterpriseError: "" });
     if (result.state === "consumed" && result.original.state === "consumed") {
-      this.clearEnterpriseOperation(); if (!this.aiMode) completeSubmission(); redirect(buildUrl(ROUTES.order, { id: result.original.orderId }));
+      this.clearEnterpriseOperation(); if (!this.aiMode) completeSubmission(); redirect(buildUrl(ROUTES.order, { id: result.original.orderId, service: operation.serviceCode }));
     } else if (result.state === "revoked") {
       this.clearEnterpriseOperation();
       this.requestVersion++;
@@ -1421,7 +1421,7 @@ Page({
     if (result.approval.state !== "consumed" || result.original.state !== "observed" || !result.original.orderId) throw new Error("原提交仍需核对，不能重复执行");
     if (this.enterpriseOperation) this.clearEnterpriseOperation();
     if (!this.aiMode) completeSubmission();
-    redirect(buildUrl(ROUTES.order, { id: result.original.orderId }));
+    redirect(buildUrl(ROUTES.order, { id: result.original.orderId, service: currentServiceCode() }));
   },
   async resolveEnterpriseOperation() {
     const operation = this.enterpriseOperation;
@@ -1431,7 +1431,7 @@ Page({
     if (operation?.kind === "order") {
       const result = await readEnterpriseOrderOriginal(operation.quoteId, operation.key); current();
       if (result.state !== "observed" || !result.orderId) throw new Error("原下单结果待核对，没有订单不代表可重发");
-      this.clearEnterpriseOperation(); if (!this.aiMode) completeSubmission(); redirect(buildUrl(ROUTES.order, { id: result.orderId })); return;
+      this.clearEnterpriseOperation(); if (!this.aiMode) completeSubmission(); redirect(buildUrl(ROUTES.order, { id: result.orderId, service: operation.serviceCode })); return;
     }
     let approvalId = operation?.approvalId;
     if (operation) {
@@ -1691,6 +1691,14 @@ Page({
     });
   },
 
+  onWaitlist() {
+    const cart = getCart();
+    if (!cart || cart.submission || this.data.submitting || this.aiMode || this.data.enterprisePending || this.data.enterpriseBusy) return;
+    if (currentSession()?.customer.customerType !== "personal" || cart.bookingIdentity?.bookingIdentity === "enterprise_employee")
+      return toast("仅本人可办理个人候补");
+    navigate(buildUrl(ROUTES.waitlist, { cart: cart.revision, service: cart.serviceCode }));
+  },
+
   onRequote() {
     if (!this.aiVisible || this.aiDisposed) return;
     if (this.enterpriseOperation || this.data.enterprisePending) { toast("原企业操作待核对，不能重新报价"); return; }
@@ -1757,7 +1765,7 @@ Page({
       const result = await createOrder(submission.quoteId, submission.key);
       completeSubmission();
       toast(result.replayed ? "已找到你之前提交的订单" : "预约已提交", { icon: "success" });
-      redirect(buildUrl(ROUTES.pay, { id: result.order.id, from: "checkout" }));
+      redirect(buildUrl(ROUTES.pay, { id: result.order.id, service: cart.serviceCode, from: "checkout" }));
     } catch (error) {
       if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER")) {
         markSubmissionUnknown();

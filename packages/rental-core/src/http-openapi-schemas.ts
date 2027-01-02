@@ -17,10 +17,26 @@ import { ENTERPRISE_ORDER_DELEGATION_SCHEMAS } from "./http-openapi-enterprise-o
 import { RENTAL_ORDER_COMPONENT_SCHEMAS, shipmentBillingStageSchema } from "./http-openapi-rental-order-schemas";
 import { RENTAL_ASSET_SCHEDULE_SCHEMAS } from "./http-openapi-asset-schedule";
 import { RENTAL_ACQUISITION_SCHEMAS } from "./http-openapi-asset-acquisitions";
+import { WAITLIST_SCHEMAS } from "./http-openapi-waitlist";
+import { CYCLE_SCHEMAS } from "./http-openapi-recurring-rental";
+import { FORECAST_SCHEMAS } from "./http-openapi-forecast";
+import { PREVENTIVE_SCHEMAS } from "./http-openapi-preventive";
+import { DISPATCH_SCHEMAS } from "./http-openapi-dispatch";
+import { CARRIER_PARCEL_SCHEMAS } from "./http-openapi-carrier-parcel";
+import { INSPECTION_CLAIM_SCHEMAS } from "./http-openapi-inspection-claims";
+import { CLAIM_MATERIAL_SCHEMAS } from "./http-openapi-inspection-claim-materials";
+import { RENTAL_INSURANCE_SCHEMAS } from "./http-openapi-rental-insurance";
+import { RENTAL_INSURANCE_CLAIM_SCHEMAS } from "./http-openapi-insurance-claim";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
+import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
+import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
+import { PARTNER_SCHEMAS } from "./http-openapi-partner";
+import { ASSET_PERIOD_SCHEMAS } from "./http-openapi-asset-accounting";
+import { ASSET_TIME_REPORT_SCHEMA, ASSET_UTILIZATION_SCHEMA } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_SCHEMAS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_SCHEMA, ORDER_RENT_CONFIRMATION_SCHEMAS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_SCHEMAS } from "./http-openapi-work-order-costs";
+import { CLEANING_SCHEMAS } from "./http-openapi-work-order-cleaning";
 import { RENTAL_COMPOSITION_SCHEMAS } from "./http-openapi-fixed-compositions";
 import { RENTAL_ASSET_PROFILE_SCHEMAS } from "./http-openapi-asset-operating-profile";
 import { RENTAL_RECEIVING_SOURCE_SCHEMAS } from "./http-openapi-asset-receiving-sources";
@@ -37,13 +53,68 @@ import { AI_CATEGORY_DRAFT_HTTP_SCHEMAS, AI_EXTENSION_PREVIEW_HTTP_SCHEMAS } fro
 import { aiLeafToOpenApi30 } from "./http-openapi-json-schema";
 import { adminContainerRadiusInput, adminControlRadiusInput, storedAdminRadiusSchema, rentalCategoryCodeSchema, stringSchema, numberSchema, booleanSchema, objectSchema, ref, arrayOf, objectOf, type SchemaObject } from "./http-openapi-contract";
 
+const fundingEventTerms = {
+  instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
+  action: { type: "string", enum: ["initiate", "append", "capture", "refund", "capture_refund", "release", "fail"] },
+  provider: { type: "string", enum: ["mock", "offline", "alipay", "wechat_pay", "stripe"] },
+} satisfies Record<string, SchemaObject>;
+
+function fundingBalanceSchema(event: "RentalFundingEvent" | "ClientFundingEvent") {
+  return objectOf({ orderId: stringSchema, balanceBasis: { type: "string", enum: ["real", "simulated"] },
+    simulationAllowed: booleanSchema,
+    rental: objectOf({ payable: numberSchema, collected: numberSchema, refunded: numberSchema, securityCaptured: numberSchema,
+      corporatePaid: { type: "number", description: "Original corporate repayment allocations reconciled to their aggregate payment; not extra cash. Legacy responses may omit it." },
+      creditSettlement: { type: "boolean", description: "True only for an original corporate credit settlement. The outstanding rental balance remains due. Security, refunds and pending extensions are checked separately." },
+      balance: { type: "number", description: "Signed balance on effective charges before pending extensions. A negative balance may include a payment for a pending extension." },
+      pendingExtensionAmount: { type: "number", description: "Requested extension charge already considered in due and excess." },
+      excess: { type: "number", minimum: 0, description: "Excess after covering pending extension charges. Refunds still require original cash and reservation checks. May be absent on legacy responses." },
+      due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
+      ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),
+    deposit: objectOf({ collected: numberSchema, captured: numberSchema, refunded: numberSchema, balance: numberSchema,
+      captureRefunded: { type: "number", minimum: 0, description: "已退抵扣额，已计入 refunded 并从 captured 扣除。" },
+      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema, due: numberSchema },
+      ["collected", "captured", "refunded", "balance", "requiredAmount", "pendingExtensionAmount", "due"]),
+    preauthorization: objectOf({ frozen: numberSchema, captured: numberSchema, released: numberSchema, balance: numberSchema,
+      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema },
+      ["frozen", "captured", "released", "balance", "requiredAmount", "pendingExtensionAmount"]), events: arrayOf(event) },
+    ["orderId", "balanceBasis", "simulationAllowed", "rental", "deposit", "preauthorization", "events"], event === "RentalFundingEvent");
+}
+
+const clientFeeItemProperties = {
+  inspectionId: stringSchema, exceptionIndex: numberSchema, stage: { type: "string", enum: ["pickup", "return"] }, code: stringSchema, description: stringSchema,
+  amount: numberSchema, currency: stringSchema, reviewedAt: { type: "string", format: "date-time" },
+  responseVersion: { type: "string", pattern: "^[a-f0-9]{64}$" },
+  responseReason: stringSchema, respondedAt: { type: "string", format: "date-time" },
+  adjustments: arrayOf(objectOf({ fromAmount: numberSchema, toAmount: numberSchema, reason: stringSchema, adjustedAt: { type: "string", format: "date-time" } }, ["fromAmount", "toAmount", "reason", "adjustedAt"], false)),
+  history: arrayOf(objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema, respondedAt: { type: "string", format: "date-time" } }, ["decision", "reason", "respondedAt"], false)),
+  evidenceCount: numberSchema
+} satisfies Record<string, SchemaObject>;
+const clientFeeItemRequired = ["inspectionId", "exceptionIndex", "stage", "code", "description", "amount", "currency", "responseStatus", "adjustments", "history", "evidenceCount"];
+
 export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...RENTAL_MARKETING_SCHEMAS,
   ...RENTAL_ASSET_SCHEDULE_SCHEMAS,
   ...RENTAL_ACQUISITION_SCHEMAS,
+  ...WAITLIST_SCHEMAS,
+  ...CYCLE_SCHEMAS,
+  ...FORECAST_SCHEMAS,
+  ...PREVENTIVE_SCHEMAS,
+  ...DISPATCH_SCHEMAS,
+  ...CARRIER_PARCEL_SCHEMAS,
+  ...INSPECTION_CLAIM_SCHEMAS,
+  ...CLAIM_MATERIAL_SCHEMAS,
+  ...RENTAL_INSURANCE_SCHEMAS,
+  ...RENTAL_INSURANCE_CLAIM_SCHEMAS,
   ...RENTAL_LOT_SCHEMAS,
+  ...RENTAL_EXIT_SCHEMAS,
+  ...PURCHASE_RETURN_SCHEMAS,
+  ...PARTNER_SCHEMAS,
+  ...ASSET_PERIOD_SCHEMAS,
+  AssetUtilizationView: ASSET_UTILIZATION_SCHEMA,
+  AssetTimeReport: ASSET_TIME_REPORT_SCHEMA,
   ...RENTAL_RECEIPT_COST_SCHEMAS,
   ...RENTAL_WORK_ORDER_COST_SCHEMAS,
+  ...CLEANING_SCHEMAS,
   OrderRentBasis: ORDER_RENT_BASIS_SCHEMA,
   ...ORDER_RENT_CONFIRMATION_SCHEMAS,
   ...RENTAL_COMPOSITION_SCHEMAS,
@@ -593,10 +664,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       fullChargeLines: arrayOf(objectSchema), previousPayableAmount: numberSchema, recalculatedPayableAmount: numberSchema, differenceAmount: numberSchema }) }),
   RentalPostPickupExchangeResult: objectOf({ order: objectSchema, change: ref("RentalOrderChangeRecord") }, ["order", "change"]),
   RentalFundingEvent: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
-    instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
-    action: { type: "string", enum: ["initiate", "append", "capture", "refund", "release", "fail"] },
+    ...fundingEventTerms,
     amount: numberSchema, balanceAfter: numberSchema,
-    provider: { type: "string", enum: ["mock", "offline", "alipay", "wechat_pay", "stripe"] },
+    captureSource: objectOf({ depositEventId: stringSchema, remaining: numberSchema,
+      paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] } }, ["depositEventId", "paymentMethod", "remaining"]),
+    captureReturn: objectOf({ depositEventId: stringSchema, captureEventId: stringSchema,
+      evidenceHash: { type: "string", pattern: "^[a-f0-9]{64}$" } }, ["depositEventId", "captureEventId", "evidenceHash"]),
     paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer"] },
     idempotencyKey: stringSchema, reason: stringSchema, operator: stringSchema, failureCode: stringSchema,
     at: { type: "string", format: "date-time" }, createdAt: { type: "string", format: "date-time" } },
@@ -671,20 +744,29 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   RentalFundingAmountRequest: {
     ...objectOf({
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
-      amount: { type: "number", minimum: 0.01, description: "原 DTO 接受不小于 0.01 的数字。模拟动作沿原金额工具及存储精度，原线下押金处置另要求金额精确到分。" },
+      amount: { type: "number", minimum: 0.01, description: "线下处置要求金额精确到分，模拟动作沿原金额工具及存储精度。" },
       idempotencyKey: { type: "string", minLength: 1, pattern: "\\S" },
       reason: { type: "string", minLength: 1, pattern: "\\S" },
       paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer", null], nullable: true, description: "追加或退款时省略或 null 采用 offline_cash，抵扣时原 Controller 采用 undefined。" },
       offlineDeposit: {
         ...objectOf({
+          refundCapture: { type: "boolean", enum: [true], description: "仅在退回已抵扣款时提供。sourceEventId 必须指向原抵扣流水。" },
           sourceEventId: { type: "string", minLength: 1, maxLength: 191 },
           evidenceFileAssetId: { type: "string", minLength: 1, maxLength: 191 }
         }, ["sourceEventId", "evidenceFileAssetId"]),
         nullable: true,
-        description: "仅原线下实收押金的退款或抵扣，绑定本订单原 offline 收款事件和同空间已完成的线下凭证。省略或 null 时沿原模拟入口，退款方式须匹配原实收方式。"
+        description: "抵扣与退余押引用原线下收押。退回已抵扣款须明确引用原抵扣，复核原收押方式和整单可退额。均只登记已核凭证，不发起划款。"
+      },
+      offlineRentalRefund: {
+        ...objectOf({
+          sourceEventId: { type: "string", minLength: 1, maxLength: 191 },
+          evidenceFileAssetId: { type: "string", minLength: 1, maxLength: 191 }
+        }, ["sourceEventId", "evidenceFileAssetId"]),
+        nullable: true,
+        description: "只适用于 rental 的 refund，与 offlineDeposit 互斥。结算人员按原方式确认已退租金，须有原线下实收事件和独立的本单退款凭证。只记账，不发起转账。"
       }
     } satisfies Record<keyof RentalFundingAmountRequest, SchemaObject>, ["instrument", "amount", "idempotencyKey", "reason"]),
-    description: "原 RentalFundingAmountDto。追加、抵扣和退款分别沿原款项动作矩阵、余额与待收待退门禁。线下实收押金处置保存原凭证与资金事件的同事务收据。",
+    description: "追加、抵扣和退款分别核对原款项、余额与待收待退。线下处置同事务保存原凭证与资金事件。无凭证参数时仅供允许模拟的订单演练。",
     example: { instrument: "deposit", amount: 10, idempotencyKey: "funding-amount-example", reason: "原订单押金动作演练" }
   },
   RentalFundingReleaseRequest: {
@@ -707,20 +789,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     description: "原 RentalFundingFailureDto。沿纯演练准入追加金额为 0 的失败事件并保留原失败码，原款项余额保持原服务计算值。",
     example: { instrument: "deposit", failureCode: "simulation_failed", idempotencyKey: "funding-failure-example", reason: "记录原演练失败" }
   },
-  RentalFundingBalance: objectOf({ orderId: stringSchema, balanceBasis: { type: "string", enum: ["real", "simulated"] },
-    simulationAllowed: booleanSchema,
-    rental: objectOf({ payable: numberSchema, collected: numberSchema, refunded: numberSchema, securityCaptured: numberSchema,
-      corporatePaid: { type: "number", description: "Original corporate repayment allocations reconciled to their aggregate payment; not extra cash. Legacy responses may omit it." },
-      balance: { type: "number", description: "Signed remaining receivable after original cash, security captures and corporate allocations; negative means unresolved overpayment." },
-      pendingExtensionAmount: numberSchema, due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
-      ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),
-    deposit: objectOf({ collected: numberSchema, captured: numberSchema, refunded: numberSchema, balance: numberSchema,
-      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema, due: numberSchema },
-      ["collected", "captured", "refunded", "balance", "requiredAmount", "pendingExtensionAmount", "due"]),
-    preauthorization: objectOf({ frozen: numberSchema, captured: numberSchema, released: numberSchema, balance: numberSchema,
-      requiredAmount: numberSchema, pendingExtensionAmount: numberSchema },
-      ["frozen", "captured", "released", "balance", "requiredAmount", "pendingExtensionAmount"]), events: arrayOf("RentalFundingEvent") },
-    ["orderId", "balanceBasis", "simulationAllowed", "rental", "deposit", "preauthorization", "events"]),
+  RentalFundingBalance: fundingBalanceSchema("RentalFundingEvent"),
   RegisterPersonalMembershipRequest: objectOf({
     name: { type: "string", minLength: 1, maxLength: 120 }, phone: { type: "string", minLength: 1, maxLength: 40 },
     email: { type: "string", maxLength: 160 }, identityNo: { type: "string", maxLength: 80 },
@@ -1122,7 +1191,8 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       occurredAt: { type: "string", format: "date-time" },
       carrierName: { type: "string", minLength: 1, maxLength: 120 },
       trackingNumber: { type: "string", minLength: 1, maxLength: 191 },
-      evidenceFileAssetIds: { type: "array", minItems: 1, uniqueItems: true, items: stringSchema }
+      evidenceFileAssetIds: { type: "array", minItems: 1, uniqueItems: true, items: stringSchema },
+      contents: ref("RentalCarrierParcelRequest")
     },
     ["type", "occurredAt", "carrierName", "trackingNumber", "evidenceFileAssetIds"],
     false
@@ -1133,7 +1203,8 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
       type: { type: "string", enum: ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"] },
       occurredAt: { type: "string", format: "date-time" }, carrierName: stringSchema, trackingNumber: stringSchema,
-      evidenceFileAssetIds: arrayOf(stringSchema), recordedBy: stringSchema, createdAt: { type: "string", format: "date-time" }
+      evidenceFileAssetIds: arrayOf(stringSchema), recordedBy: stringSchema, createdAt: { type: "string", format: "date-time" },
+      parcelContents: ref("RentalCarrierParcelSnapshot")
     },
     ["id", "tenantId", "workspaceId", "orderId", "type", "occurredAt", "carrierName", "trackingNumber", "evidenceFileAssetIds", "recordedBy", "createdAt"],
     false
@@ -1495,20 +1566,35 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     false
   ),
   ClientFeeItem: objectOf(
-    {
-      inspectionId: stringSchema, exceptionIndex: numberSchema, stage: { type: "string", enum: ["pickup", "return"] }, code: stringSchema, description: stringSchema,
-      amount: numberSchema, currency: stringSchema, reviewedAt: { type: "string", format: "date-time" },
-      responseStatus: { type: "string", enum: ["pending", "confirmed", "disputed"] }, responseReason: stringSchema, respondedAt: { type: "string", format: "date-time" },
-      adjustments: arrayOf(objectOf({ fromAmount: numberSchema, toAmount: numberSchema, reason: stringSchema, adjustedAt: { type: "string", format: "date-time" } }, ["fromAmount", "toAmount", "reason", "adjustedAt"], false)),
-      history: arrayOf(objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema, respondedAt: { type: "string", format: "date-time" } }, ["decision", "reason", "respondedAt"], false)),
-      evidenceCount: numberSchema
-    },
-    ["inspectionId", "exceptionIndex", "stage", "code", "description", "amount", "currency", "responseStatus", "adjustments", "history", "evidenceCount"],
+    { ...clientFeeItemProperties, responseStatus: { type: "string", enum: ["pending", "confirmed", "disputed"] } },
+    clientFeeItemRequired,
     false
   ),
-  ClientFeeItemsResponse: objectOf({ apiVersion: stringSchema, orderId: stringSchema, items: arrayOf(ref("ClientFeeItem")), pendingCount: numberSchema }, ["apiVersion", "orderId", "items", "pendingCount"], false),
-  ClientFeeResponseRequest: objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema }, ["decision", "reason"]),
+  ClientResolvedFeeItem: objectOf(
+    { ...clientFeeItemProperties, responseStatus: { type: "string", enum: ["not_required"] } }, clientFeeItemRequired, false
+  ),
+  ClientFeeItemsResponse: objectOf({ apiVersion: stringSchema, orderId: stringSchema, items: arrayOf(ref("ClientFeeItem")),
+    resolvedItems: arrayOf(ref("ClientResolvedFeeItem")), pendingCount: numberSchema }, ["apiVersion", "orderId", "items", "pendingCount"], false),
+  ClientFeeResponseRequest: objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema,
+    expectedVersion: { type: "string", pattern: "^[a-f0-9]{64}$" } }, ["decision", "reason"]),
   ClientFeeResponseResult: objectOf({ apiVersion: stringSchema, item: ref("ClientFeeItem"), replayed: booleanSchema }, ["apiVersion", "item", "replayed"], false),
+  ClientFeeResponseConflict: objectOf({ statusCode: { type: "integer", enum: [409] }, message: stringSchema,
+    code: { type: "string", enum: ["fee_version_changed", "fee_response_snapshot_unavailable"] } }, ["statusCode", "message"], false),
+  ClientFeeResponseReceipt: {
+    oneOf: [
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["unknown"] } },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status"], false),
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["committed"] },
+        decision: { type: "string", enum: ["confirmed", "disputed"] }, respondedAt: { type: "string", format: "date-time" } },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "decision", "respondedAt"], false),
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["rejected"] },
+        code: { type: "string", enum: ["fee_version_changed"] }, message: stringSchema },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "code", "message"], false)
+    ]
+  },
   ClientMembershipStatus: objectOf(
     {
       apiVersion: stringSchema,
@@ -1953,7 +2039,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ClientExtensionList: arrayOf("RentalOrderExtensionRecord"),
   ClientExtensionPreview: ref("RentalOrderExtensionPreview"),
   ClientCancelOrderRequest: objectOf({ reason: stringSchema }, ["reason"]),
-  ClientFunding: arrayOf(objectSchema),
+  ClientFundingEvent: objectOf({ orderId: stringSchema, ...fundingEventTerms,
+    amount: numberSchema, balanceAfter: numberSchema, at: { type: "string", format: "date-time" },
+    idempotencyKey: { type: "string", pattern: "^payment:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$",
+      description: "仅本人线上租金到账提供原支付单引用。线下操作号和内部处置凭证不对客户开放。" }
+  }, ["orderId", "instrument", "action", "amount", "balanceAfter", "provider", "at"], false),
+  ClientFunding: fundingBalanceSchema("ClientFundingEvent"),
   ClientPaymentSimulationRequest: objectOf(
     {
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
@@ -1968,7 +2059,9 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     {
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
       method: { type: "string", enum: ["alipay", "wechat_pay"] },
-      idempotencyKey: stringSchema
+      idempotencyKey: stringSchema,
+      expectedAmount: { type: "number", minimum: 0.01, multipleOf: 0.01, description: "与 expectedCurrency 同传，仅核对锁单待收" },
+      expectedCurrency: { type: "string", pattern: "^[A-Z]{3}$", description: "与 expectedAmount 同传，沿用原单币种" }
     },
     ["instrument", "method", "idempotencyKey"]
   ),
@@ -1980,7 +2073,20 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     { timeStamp: stringSchema, nonceStr: stringSchema, package: stringSchema, signType: { type: "string", enum: ["RSA"] }, paySign: stringSchema },
     ["timeStamp", "nonceStr", "package", "signType", "paySign"], false
   ),
+  RentalStockDispositionList: arrayOf("RentalStockDisposition"),
+  RentalStockDisposition: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
+    inspectionId: stringSchema, returnBatchKey: stringSchema, dedupeKey: stringSchema,
+    allocation: { ...objectOf({ orderLineId: stringSchema, allocationId: stringSchema }, ["orderLineId", "allocationId"], false),
+      description: "仅指定原订单、有订单读权且实收与原分配唯一对应时提供。实收时刻与客户交回分别记录。" },
+    itemGroupId: stringSchema, locationId: stringSchema, assetId: stringSchema, quantity: numberSchema,
+    receivedAt: { type: "string", format: "date-time" }, bufferUntil: { type: "string", format: "date-time" },
+    status: { type: "string", enum: ["buffered", "blocked", "restored", "written_off"] }, blockReason: stringSchema,
+    restoredQuantity: numberSchema, restoredAt: stringSchema, restoredBy: stringSchema, createdAt: stringSchema, updatedAt: stringSchema
+  }, ["id", "tenantId", "workspaceId", "orderId", "returnBatchKey", "dedupeKey", "itemGroupId", "locationId", "quantity",
+    "receivedAt", "bufferUntil", "status", "restoredQuantity", "createdAt", "updatedAt"]),
   RentalWorkOrder: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, workNo: stringSchema,
+    preventiveReview: booleanSchema,
+    cleaning: ref("RentalCleaningProgress"),
     type: { type: "string", enum: [...RENTAL_WORK_ORDER_TYPES] }, status: { type: "string", enum: [...RENTAL_WORK_ORDER_STATUSES] },
     dispositionId: stringSchema, orderId: stringSchema, inspectionId: stringSchema, itemGroupId: stringSchema, locationId: stringSchema,
     assetId: stringSchema, quantity: numberSchema, assigneeId: stringSchema, assigneeName: stringSchema,

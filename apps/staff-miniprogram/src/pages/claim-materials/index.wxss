@@ -1,0 +1,9 @@
+.claim-materials { padding-bottom: calc(48rpx + env(safe-area-inset-bottom)); }
+.claim-materials .card { margin-top: 24rpx; overflow-wrap: anywhere; }
+.claim-materials text { display: block; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.claim-materials .choice { box-sizing: border-box; width: 100%; min-height: 80rpx; border: 1rpx solid var(--line); border-radius: 12rpx; padding: 16rpx; margin-top: 16rpx; overflow-wrap: anywhere; }
+.claim-materials label { display: block; margin-top: 16rpx; }
+.claim-materials textarea.choice { height: 160rpx; }
+.claim-materials .time-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16rpx; }
+.claim-materials .material-image { display: block; width: 100%; margin-top: 16rpx; }
+.claim-materials .btn { white-space: normal; overflow-wrap: anywhere; }

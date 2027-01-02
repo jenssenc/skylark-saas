@@ -89,6 +89,20 @@ export function createRentalBrowserAdminHost(options: RentalBrowserAdminHostOpti
     runtime: session.runtime,
     getState,
     requestImage,
+    readClaimMaterial: async (path, options) => {
+      if (options.replayAfterRefresh !== false
+        || !/^\/rental\/v1\/inspection-claims\/[A-Za-z0-9](?:[A-Za-z0-9._-]|%3A){0,190}\/cases\/[A-Za-z0-9](?:[A-Za-z0-9._-]|%3A){0,190}\/materials\/[a-f0-9]{64}\/content$/u.test(path))
+        throw new Error("案件材料读取引用无效");
+      const epoch = session.currentSessionEpoch(), signal = session.currentSessionSignal();
+      const response = await session.http.get<ArrayBuffer>(path, {
+        responseType: "arraybuffer", signal, ...({ _authRetry: true } as object)
+      });
+      if (signal.aborted || session.currentSessionEpoch() !== epoch)
+        throw new DOMException("案件材料所属会话已变化", "AbortError");
+      if (!(response.data instanceof ArrayBuffer) || !["image/jpeg", "image/png"].includes(String(response.headers["content-type"]).split(";")[0].trim()))
+        throw new Error("原案件材料格式不可核对");
+      return response.data;
+    },
     requestText: async (path, params) => {
       const epoch = session.currentSessionEpoch(), signal = session.currentSessionSignal();
       const text = await session.requestText(path, params);

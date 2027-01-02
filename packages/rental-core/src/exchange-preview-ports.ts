@@ -14,7 +14,7 @@ export type RentalExchangePreviewTransaction = RentalCoreRuntimeTransaction & Re
 export type RentalExchangePreviewCore<TTransaction extends RentalExchangePreviewTransaction> = Pick<RentalCoreService<TTransaction>,
   "readBusinessContext" | "listItemGroups" | "listPricingGroups" | "lockOrderForUpdate" | "listOrderExtensions" | "listOrderChanges">;
 export type RentalExchangePreviewBusiness<TTransaction extends RentalExchangePreviewTransaction> = Pick<RentalBusinessService<TTransaction>,
-  "refreshWorkspaceContext" | "quotePostPickupExchange" | "captureExchangeExecutionBasis">;
+  "quotePostPickupExchange" | "captureExchangeExecutionBasis">;
 export type RentalExchangePreviewAllocation<TTransaction extends RentalExchangePreviewTransaction> = Pick<RentalAllocationService<TTransaction>, "exchangeAssetCandidates">;
 export type RentalExchangePreviewCapacity<TTransaction extends RentalExchangePreviewTransaction> = Pick<RentalServiceCapacityService<TTransaction>, "assertAvailableForExchange">;
 export interface RentalExchangePreviewStorage<TTransaction> {

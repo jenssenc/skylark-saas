@@ -144,6 +144,25 @@ const dictionary = {
 
 export type TranslationKey = keyof typeof dictionary.zh;
 
+export function orderStatusLabel(status: string, translate: ReturnType<typeof createTranslator>) {
+  const key = 'orderStatus_' + status;
+  return Object.hasOwn(dictionary.zh, key) ? translate(key as TranslationKey) : status;
+}
+
+const allocationLabels: Record<string, { zh: string; en: string }> = {
+  pre_assigned: { zh: "预分配", en: "Pre-assigned" },
+  locked: { zh: "已锁定", en: "Locked" },
+  allocated: { zh: "已分配", en: "Allocated" },
+  picked_up: { zh: "已领取", en: "Collected" },
+  consumed: { zh: "已领用", en: "Consumed" },
+  returned: { zh: "已归还", en: "Returned" },
+  released: { zh: "已释放", en: "Released" }
+};
+
+export function allocationStatusLabel(status: string, language: Language) {
+  return Object.hasOwn(allocationLabels, status) ? allocationLabels[status][language] : status;
+}
+
 export function createTranslator(language: Language) {
   return (key: TranslationKey, values?: Record<string, string | number>) => {
     let result: string = dictionary[language][key] || dictionary.zh[key];

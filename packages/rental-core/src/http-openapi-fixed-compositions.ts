@@ -1,6 +1,18 @@
 /** 固定组合正式HTTP投影；请求仍由领域schema核关系，成员权威不由客户端提供。 */
 import { COMPOSITION_ACTIONS, COMPOSITION_READ_CODES, type FixedComposition, type CompositionMemberSource } from "./fixed-compositions";
 import { objectOf, ref, type SchemaObject, type ContractOperation } from "./http-openapi-contract";
+import {
+  compositionAccountingExportOperation,
+  compositionAccountingExportSchema,
+  compositionAccountingOperation,
+  compositionAccountingSchema,
+  compositionAccountingTrendExportOperation,
+  compositionAccountingTrendExportSchema,
+  compositionAccountingTrendOperation,
+  compositionAccountingTrendSchema,
+  compositionUtilizationOperation,
+  compositionUtilizationSchema,
+} from "./http-openapi-composition-accounting";
 const id:SchemaObject={type:"string",minLength:1,maxLength:191},uuid:SchemaObject={type:"string",format:"uuid"},instant:SchemaObject={type:"string",format:"date-time"};
 const text=(maxLength:number):SchemaObject=>({type:"string",minLength:1,maxLength,pattern:"\\S"}),qty:SchemaObject={type:"integer",minimum:1,maximum:10000000};
 const revision:SchemaObject={type:"integer",minimum:1,maximum:200},kind:SchemaObject={type:"string",enum:["asset","lot"]};
@@ -12,6 +24,11 @@ const record:Record<keyof FixedComposition,SchemaObject>={id:uuid,tenantId:id,wo
 const operationId:SchemaObject={type:"string",pattern:"^[A-Za-z0-9_-]{1,128}$"},action:SchemaObject={type:"string",enum:[...COMPOSITION_ACTIONS]},expectedRevision={...revision,minimum:0};
 const command={operationId,expectedRevision,reason:text(500),confirmed:{type:"boolean",enum:[true]} as SchemaObject};
 export const RENTAL_COMPOSITION_SCHEMAS:Record<string,SchemaObject>={
+  CompositionAccountingView: compositionAccountingSchema,
+  CompositionAccountingExport: compositionAccountingExportSchema,
+  CompositionAccountingTrendView: compositionAccountingTrendSchema,
+  CompositionAccountingTrendExport: compositionAccountingTrendExportSchema,
+  CompositionUtilizationView: compositionUtilizationSchema,
   CompositionMemberSource:obj(source),FixedComposition:obj(record),
   CompositionCommand:{oneOf:[obj({...command,label:text(200),evidenceReference:text(1000),members,effectiveFrom:instant}),obj({...command,label:text(200),evidenceReference:text(1000),members}),obj(command)],
     description:"register显式成员/已发生生效点，revise在当前瞬间关闭旧成员区间并冻结新成员，close结束组合；同成员半开区间不能超量，原单件/批次读权同时成立。不改库存或原订单。"},
@@ -21,6 +38,11 @@ export const RENTAL_COMPOSITION_SCHEMAS:Record<string,SchemaObject>={
 };
 const base="/api/rental/v1/fixed-compositions";
 export const RENTAL_COMPOSITION_OPERATIONS:ContractOperation[]=[
+  compositionAccountingOperation,
+  compositionAccountingExportOperation,
+  compositionAccountingTrendOperation,
+  compositionAccountingTrendExportOperation,
+  compositionUtilizationOperation,
   {method:"get",path:base,operationId:"readFixedCompositions",summary:"读取受权固定组合，不表示当前可租套装",tag:"RentalCore",permissions:[...COMPOSITION_READ_CODES],responseSchema:"FixedCompositionList",parameters:[{name:"after",in:"query",schema:uuid}]},
   {method:"get",path:`${base}/{id}`,operationId:"readFixedComposition",summary:"核所有历史成员当前范围后读取原组合区间及履历",tag:"RentalCore",permissions:[...COMPOSITION_READ_CODES],responseSchema:"FixedCompositionView"},
   {method:"get",path:"/api/rental/v1/fixed-composition-members/{kind}/{id}",operationId:"readFixedCompositionMember",summary:"准备成员需组合及原成员读取权与ALC权益，不预占库存",tag:"RentalCore",permissions:[...COMPOSITION_READ_CODES],responseSchema:"CompositionMemberSource",parameters:[{name:"kind",in:"path",required:true,schema:kind}]},

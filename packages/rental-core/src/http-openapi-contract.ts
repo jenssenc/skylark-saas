@@ -52,6 +52,8 @@ export interface ContractOperation {
   operationId: string;
   summary: string;
   permissions: string[];
+  /** 需要同时具备多项操作权的处理器显式声明 all，其他入口沿原任一权限。 */
+  permissionMode?: "any" | "all";
   authRequired?: boolean;
   requestSchema?: string | SchemaObject;
   /** 缺省仍要求请求正文；false 用于兼容原无正文调用。 */
@@ -161,7 +163,7 @@ function operation(config: ContractOperation) {
     parameters,
     security: securityRequired ? [{ bearerAuth: [] }] : [],
     "x-requiredPermissions": config.permissions,
-    "x-permissionMode": config.permissions.length > 0 ? "any" : "none",
+    "x-permissionMode": config.permissions.length > 0 ? config.permissionMode ?? "any" : "none",
     responses: {
       [String(config.successStatus ?? 200)]: {
         description: "Success",

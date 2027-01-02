@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, ServiceUnav
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
+import { assetProfileId } from "./asset-operating-profile";
 import { acquisitionCostBasis, ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import type { AssetAcquisition } from "./asset-acquisitions";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
@@ -102,14 +103,62 @@ export class RentalReceiptCostRepository<Tx extends RentalCoreFactTransaction> {
     return { workspaceId, actor, record, document: source.record, claim: source.claim, current, assertRevisionVisible: source.assertRevisionVisible };
   }
 
-  async confirmedSource(tx: Tx, tenantId: string, claimId: string) {
-    const ctx = await this.context(tx, tenantId, claimId, false);
+  private async confirmedReceipt(tx: Tx, tenantId: string, claimId: string, original: boolean) {
+    const ctx = await this.context(tx, tenantId, claimId, original);
     if (!ctx.record || ctx.record.status !== "confirmed") return null;
     await this.acquisitions.verifyCostReceipt(tx, ctx.document, ctx.claim, false);
     const source = shareSource(ctx.document, claimId);
     if (!isDeepStrictEqual({ ...source, acquisitionRevision: ctx.record.source.acquisitionRevision }, ctx.record.source)) throw invalid();
     await ctx.current();
     return ctx.record;
+  }
+  confirmedSource(tx: Tx, tenantId: string, claimId: string) {
+    return this.confirmedReceipt(tx, tenantId, claimId, false);
+  }
+  /** 报表在原事务中批读确认成本，缺记录保留 null，旧凭证修订和原接收仍按整份对象核权。 */
+  async confirmedSources(tx: Tx, tenantId: string, value: readonly string[]) {
+    const ids = [...new Set(value)], result = new Map<string, ReceiptCostRecord | null>();
+    if (ids.some(id => !assetProfileId.safeParse(id).success)) throw new BadRequestException("接收关联标识无效");
+    if (!ids.length) return result;
+    const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
+    const workspaceId = this.contacts.getRequestWorkspaceId() ?? "";
+    const actor = assertReceiptCostAuthority(identity, tenantId, workspaceId);
+    const locations = structuredClone(this.contacts.getRequestLocationIds()), scope = this.contacts.getRequestDataScope();
+    const current = async () => {
+      assertReceiptCostAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId);
+      if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
+        || scope !== this.contacts.getRequestDataScope() || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId)
+        throw new ForbiddenException("实收成本身份或范围已变化");
+    };
+    await current();
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const rows = await tx.$queryRaw<Row[]>(sql`SELECT id,"acquisitionId","tenantId","workspaceId",revision,status,body FROM rental_receipt_costs
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))`);
+    const records = new Map(rows.map(row => [row.id, fromRow(row)]));
+    if (records.size !== rows.length) throw invalid();
+    const documents = await this.acquisitions.receiptCostDocuments(tx, tenantId, ids.map(claimId => ({ claimId,
+      revision: records.get(claimId)?.source.acquisitionRevision })));
+    const confirmed: AssetAcquisition["links"][number][] = [];
+    for (const id of ids) {
+      const { record: document, claim } = documents.get(id)!;
+      const record = records.get(id);
+      if (record && (record.tenantId !== tenantId || record.workspaceId !== workspaceId || record.source.acquisitionId !== document.id)) throw invalid();
+      if (record && scope === "own" && record.createdBy !== actor) throw new ForbiddenException("成本记录不在本人范围");
+      if (record?.status === "confirmed") {
+        const source = shareSource(document, id);
+        if (!isDeepStrictEqual({ ...source, acquisitionRevision: record.source.acquisitionRevision }, record.source)) throw invalid();
+        confirmed.push(claim);
+        result.set(id, record);
+      } else result.set(id, null);
+    }
+    await this.acquisitions.verifyCostReceipts(tx, tenantId, confirmed);
+    await current();
+    return result;
+  }
+  /** 关闭行业权益后仅为本人原退款收据重验当前成本对象权限，不向调用方返回成本正文。 */
+  async assertRefundReceiptScope(tx: Tx, tenantId: string, claimId: string) {
+    if (!await this.confirmedReceipt(tx, tenantId, claimId, true)) throw invalid();
   }
   async read(tenantId: string, id: string): Promise<ReceiptCostView> {
     return this.store.$transaction(async tx => {

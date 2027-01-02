@@ -41,6 +41,23 @@ import { createRentalCatalogApi, type RentalCatalogImageRequest } from "../catal
 type ReadOptions = Pick<AdminRequestOptions, "signal">;
 const readOptions = (options?: ReadOptions) => (options?.signal ? { signal: options.signal } : undefined);
 
+/** 原营销读写由营销页与获权建议准备共用，草稿保存和发布保持独立。 */
+export function createRentalMarketingPlanApi(request: AdminRuntime["request"]) {
+  return {
+    marketingPlans: (options?: ReadOptions) => request<RentalMarketingPlan[]>("/rental/v1/marketing-plans", readOptions(options)),
+    marketingPlanHistory: (id: string, options?: ReadOptions) =>
+      request<RentalMarketingPlanHistory>("/rental/v1/marketing-plans/" + encodeURIComponent(id) + "/history", readOptions(options)),
+    marketingPlanOperation: (operationId: string, action: RentalMarketingPlanEvent["action"], options?: ReadOptions) =>
+      request<RentalMarketingPlanOperationReceipt>("/rental/v1/marketing-plans/operations/" + encodeURIComponent(operationId),
+        { params: { action }, ...readOptions(options) }),
+    marketingPricingPolicyOperation: (operationId: string, options?: ReadOptions) =>
+      request<RentalMarketingPricingPolicyReceipt>("/rental/v1/marketing-pricing-policy/operations/" + encodeURIComponent(operationId), readOptions(options)),
+    saveMarketingPlanDraft: (data: SaveRentalMarketingPlanDraftRequest) => request<RentalMarketingPlan>(
+      data.id ? "/rental/v1/marketing-plans/" + encodeURIComponent(data.id) + "/draft" : "/rental/v1/marketing-plans",
+      { method: data.id ? "put" : "post", data, retryAuthentication: false }),
+  };
+}
+
 export function createRentalCommercialApi(
   request: AdminRuntime["request"],
   requestImage: RentalCatalogImageRequest,
@@ -48,6 +65,7 @@ export function createRentalCommercialApi(
   const orders = createRentalOrderApi(request);
   const catalog = createRentalCatalogApi(request, requestImage);
   return {
+    ...createRentalMarketingPlanApi(request),
     profile: orders.profile,
     bookingMembers: orders.bookingMembers,
     bookingOptions: orders.bookingOptions,
@@ -116,25 +134,14 @@ export function createRentalCommercialApi(
         data.id ? `/rental/v1/discount-plans/${data.id}` : "/rental/v1/discount-plans",
         { method: data.id ? "put" : "post", data },
       ),
-    marketingPlans: (options?: ReadOptions) => request<RentalMarketingPlan[]>("/rental/v1/marketing-plans", readOptions(options)),
     marketingSchedule: (params: RentalMarketingScheduleQuery, options?: ReadOptions) =>
       request<RentalMarketingSchedule>("/rental/v1/marketing-plans/schedule", { params, ...readOptions(options) }),
     previewMarketingQuote: (data: RentalQuoteRequest, options?: ReadOptions) =>
       request<RentalMarketingQuotePreview>("/rental/v1/marketing-plans/preview", { method: "post", data, ...readOptions(options), retryAuthentication: false }),
     marketingPricingPolicy: (options?: ReadOptions) => request<RentalMarketingPricingPolicy>("/rental/v1/marketing-pricing-policy", readOptions(options)),
-    marketingPricingPolicyOperation: (operationId: string, options?: ReadOptions) =>
-      request<RentalMarketingPricingPolicyReceipt>(`/rental/v1/marketing-pricing-policy/operations/${encodeURIComponent(operationId)}`, readOptions(options)),
     changeMarketingPricingPolicy: (input: ChangeRentalMarketingPricingPolicyRequest) =>
       request<RentalMarketingPricingPolicy>("/rental/v1/marketing-pricing-policy", { method: "put", data: input, retryAuthentication: false }),
-    marketingPlanHistory: (id: string, options?: ReadOptions) =>
-      request<RentalMarketingPlanHistory>(`/rental/v1/marketing-plans/${encodeURIComponent(id)}/history`, readOptions(options)),
-    marketingPlanOperation: (operationId: string, action: RentalMarketingPlanEvent["action"], options?: ReadOptions) =>
-      request<RentalMarketingPlanOperationReceipt>(`/rental/v1/marketing-plans/operations/${encodeURIComponent(operationId)}`,
-        { params: { action }, ...readOptions(options) }),
     importLegacyMarketingPlan: (data: ImportRentalMarketingPlanRequest) => request<RentalMarketingPlan>("/rental/v1/marketing-plans/import-legacy", { method: "post", data, retryAuthentication: false }),
-    saveMarketingPlanDraft: (data: SaveRentalMarketingPlanDraftRequest) => request<RentalMarketingPlan>(
-      data.id ? `/rental/v1/marketing-plans/${encodeURIComponent(data.id)}/draft` : "/rental/v1/marketing-plans",
-      { method: data.id ? "put" : "post", data, retryAuthentication: false }),
     publishMarketingPlan: (id: string, data: ChangeRentalMarketingPlanStatusRequest) =>
       request<RentalMarketingPlan>(`/rental/v1/marketing-plans/${encodeURIComponent(id)}/publish`, { method: "post", data, retryAuthentication: false }),
     pauseMarketingPlan: (id: string, data: ChangeRentalMarketingPlanStatusRequest) =>

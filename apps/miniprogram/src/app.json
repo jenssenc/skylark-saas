@@ -7,6 +7,8 @@
     "pages/me/index",
     "pages/item/index",
     "pages/checkout/index",
+    "pages/waitlist/index",
+    "pages/cycles/index",
     "pages/pay/index",
     "pages/order/index",
     "pages/extend/index",

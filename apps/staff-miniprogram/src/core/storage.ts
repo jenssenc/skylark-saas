@@ -5,6 +5,7 @@
 const PREFIX = "rental-os-staff:";
 
 export const STORAGE_KEYS = {
+  waitlist: PREFIX + "waitlist-operation",
   session: `${PREFIX}session`,
   /** 上次登录的租户编码：只是输入便利，不含任何凭据。 */
   lastTenantCode: `${PREFIX}last-tenant-code`,
@@ -16,6 +17,12 @@ export const STORAGE_KEYS = {
   drafts: `${PREFIX}drafts`,
   /** 关键动作（取消/交接/收款）的幂等键：结果未知时同键重放，绝不新键重试。 */
   actionKeys: `${PREFIX}action-keys`,
+  /** 仓库实收附件只保留本人原上传定位。 */
+  carrierReturnProofs: PREFIX + "carrier-return-proof-uploads",
+  /** 材料只保存本人、空间和原号定位，退出时随私有数据清理。 */
+  claimMaterials: PREFIX + "claim-material-operations",
+  claimMaterialUploads: PREFIX + "claim-material-uploads",
+  claimFundLinks: PREFIX + "claim-fund-operations",
   /** Subscription reminder dismissals; keys inside the map include account and tenant. */
   subscriptionDismissals: `${PREFIX}subscription-dismissals`,
   themeMode: `${PREFIX}theme-mode`
@@ -39,6 +46,16 @@ export function writeStorage(key: string, value: unknown): void {
   } catch {
     // 存储满或被禁用时不能让业务流程崩溃；内存态仍然有效。
   }
+}
+
+export function readRequiredStorage(key: string): unknown {
+  const value: unknown = wx.getStorageSync(key);
+  return value === "" || value == null ? undefined : value;
+}
+
+export function writeRequiredStorage(key: string, value: unknown): void {
+  wx.setStorageSync(key, value);
+  if (JSON.stringify(readRequiredStorage(key)) !== JSON.stringify(value)) throw new Error("无法保留原操作引用");
 }
 
 export function removeStorage(key: string): void {

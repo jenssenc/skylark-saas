@@ -10,7 +10,7 @@ import type { ResolvedRentalCategory } from "./category-runtime";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { readRentalCategoryCode } from "./category-identity";
 import { normalizedRentalAttributeValue, reconcileRentalCategoryAttributes, validateRentalCategoryAttributes } from "./category-attributes";
-import { optionalUsageReading, usageDelta } from "./usage-reading";
+import { optionalUsageReading, verifiedUsageDelta } from "./usage-reading";
 
 const JSON_LIMIT = 65_536;
 const READING_LIMIT = 100;
@@ -103,9 +103,8 @@ export function projectAllocationPickupBasis(input: RentalAllocationPickupInput,
       if (!object(entry) || !text(entry.fieldCode) || !codes.has(entry.fieldCode) || readings.has(entry.fieldCode)) throw invalid();
       const currentReading = reading(entry.current), baseline = reading(entry.baseline), delta = reading(entry.delta);
       if (currentReading !== undefined) {
-        let expectedDelta: number | undefined;
-        try { expectedDelta = usageDelta(currentReading, baseline); } catch { throw invalid(); }
-        if (delta !== undefined && delta !== expectedDelta) throw invalid();
+        if (baseline !== undefined && currentReading < baseline
+          || delta !== undefined && verifiedUsageDelta(currentReading, baseline, delta) === undefined) throw invalid();
       } else if (baseline !== undefined || delta !== undefined) throw invalid();
       readings.set(entry.fieldCode, entry);
     }

@@ -13,7 +13,7 @@ import type {
  * 动作（把已释放的预授权又转扣一次）都直接影响客户资金。这类判定必须能脱离数据库逐条回放。
  *
  * 两条独立账：
- * - 押金余额 = 收取(initiate/append) − 抵扣(capture) − 退款(refund)。是当前实际持有的钱。
+ * - 押金余额 = 收取 − 净抵扣 − 全部实退。原抵扣已转入费用结算，退回时不再减一次余押。
  * - 预授权余额 = 冻结(initiate/append) − 转扣(capture) − 释放(release)。是当前仍冻结的额度。
  * 失败(fail)只记事实、不动余额（需求 4.6.3：失败必须独立记录）。
  */
@@ -50,6 +50,7 @@ export interface DepositLedger {
   collected: number;
   captured: number;
   refunded: number;
+  captureRefunded?: number;
   balance: number;
 }
 export interface PreauthLedger {
@@ -75,6 +76,13 @@ export interface PendingExtensionFunding {
   preauthorizationAmount: number;
 }
 
+/** 续租尚未生效时，已收到的申请款仍对应这笔待生效费用。原账余额保留，
+ * 只把覆盖申请后剩余的部分列为多收。尚未生效的减免不能扩大可退款项。 */
+export function rentalFundingPosition(balance: number, pendingExtensionAmount: number) {
+  const outstanding = sumMoney([balance, Math.max(0, pendingExtensionAmount)]);
+  return { due: Math.max(0, outstanding), excess: Math.max(0, -outstanding) };
+}
+
 /**
  * 汇总尚未生效的续租资金要求。
  *
@@ -95,7 +103,7 @@ export function aggregatePendingExtensionFunding(
 /** 哪些动作对哪个 instrument 合法。押金不能 release（实收的钱只能退款），预授权不能 refund。 */
 const ALLOWED: Record<RentalFundingInstrument, ReadonlySet<RentalFundingAction>> = {
   rental: new Set<RentalFundingAction>(["initiate", "append", "refund", "fail"]),
-  deposit: new Set<RentalFundingAction>(["initiate", "append", "capture", "refund", "fail"]),
+  deposit: new Set<RentalFundingAction>(["initiate", "append", "capture", "refund", "capture_refund", "fail"]),
   preauthorization: new Set<RentalFundingAction>(["initiate", "append", "capture", "release", "fail"])
 };
 
@@ -121,6 +129,11 @@ export function deriveFundingLedgers(events: readonly Pick<RentalFundingEvent, '
       if (event.action === "initiate" || event.action === "append") deposit.collected += event.amount;
       else if (event.action === "capture") deposit.captured += event.amount;
       else if (event.action === "refund") deposit.refunded += event.amount;
+      else if (event.action === "capture_refund") {
+        deposit.captureRefunded = sumMoney([deposit.captureRefunded ?? 0, event.amount]);
+        deposit.captured -= event.amount;
+        deposit.refunded += event.amount;
+      }
     } else {
       if (event.action === "initiate" || event.action === "append") preauth.frozen += event.amount;
       else if (event.action === "capture") preauth.captured += event.amount;
@@ -131,6 +144,7 @@ export function deriveFundingLedgers(events: readonly Pick<RentalFundingEvent, '
   deposit.captured = money(deposit.captured);
   deposit.refunded = money(deposit.refunded);
   deposit.balance = money(deposit.collected - deposit.captured - deposit.refunded);
+  if (deposit.captured < 0) throw new ConflictException("原押金抵扣与已退抵扣款不一致，请核对原流水");
   preauth.frozen = money(preauth.frozen);
   preauth.captured = money(preauth.captured);
   preauth.released = money(preauth.released);
@@ -175,6 +189,9 @@ export function nextBalanceAfter(
         throw new ConflictException(isDeposit ? "押金尚未发起，不能追加" : "预授权尚未冻结，不能追加");
       }
       return money(ledger.balance + amount);
+    case "capture_refund":
+      if (amount > ledgers.deposit.captured) throw new ConflictException("抵扣实退不能超过本单净抵扣");
+      return ledgers.deposit.balance;
     case "capture":
     case "refund":
     case "release":
@@ -195,6 +212,7 @@ export function nextBalanceAfter(
 export function rentalPaymentBalance(payable: number, events: readonly Pick<RentalFundingEvent, 'instrument' | 'action' | 'amount'>[]) {
   const collected = sumMoney(events.filter(e => e.instrument === "rental" && ["initiate", "append"].includes(e.action)).map(e => e.amount));
   const refunded = sumMoney(events.filter(e => e.instrument === "rental" && e.action === "refund").map(e => e.amount));
-  const securityCaptured = sumMoney(events.filter(e => e.instrument !== "rental" && e.action === "capture").map(e => e.amount));
+  const securityCaptured = sumMoney(events.flatMap(e => e.instrument === "deposit" && e.action === "capture_refund"
+    ? [-e.amount] : e.instrument !== "rental" && e.action === "capture" ? [e.amount] : []));
   return { payable, collected, refunded, securityCaptured, balance: sumMoney([payable, -collected, refunded, -securityCaptured]) };
 }

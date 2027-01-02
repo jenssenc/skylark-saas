@@ -39,3 +39,7 @@ export function createRentalServer(authority: RentalServerAuthority): CoreServer
 }
 
 export { RENTAL_CORE_ID, RENTAL_CORE_VERSION, RENTAL_WORKSPACE_CONTAINER_TYPE, RENTAL_CORE_SCOPE } from "./core-identity";
+export { createRentalInsuranceCallbackAccess, type RentalInsuranceCallbackAccess,
+  type RentalInsuranceCallbackDependencies } from "./rental-insurance-callback-access";
+export { createRentalDispatchCarrierCallbackAccess, type RentalDispatchCarrierCallbackAccess,
+  type RentalDispatchCarrierCallbackDependencies } from "./dispatch-carrier-callback-access";

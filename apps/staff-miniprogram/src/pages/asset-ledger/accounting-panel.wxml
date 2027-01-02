@@ -1,0 +1,106 @@
+<view class="accounting">
+  <view class="actions">
+    <button wx:if="{{canPeriod}}" class="btn" disabled="{{busy}}" data-mode="period" bindtap="onMode">经营月账{{mode === 'period' ? ' · 当前' : ''}}</button>
+    <button wx:if="{{canHistory}}" class="btn" disabled="{{busy}}" data-mode="history" bindtap="onMode">历史利用率{{mode === 'history' ? ' · 当前' : ''}}</button>
+  </view>
+  <picker class="field" mode="selector" range="{{kinds}}" value="{{kindIndex}}" disabled="{{busy || assetId}}" bindchange="onKind">对象粒度 · {{kinds[kindIndex]}}</picker>
+  <block wx:if="{{mode === 'period'}}">
+    <label class="field">经营对象原编号<input value="{{target}}" placeholder="单件或经营批次的原编号" maxlength="191" disabled="{{busy || assetId}}" data-field="target" bindinput="onFilter" /></label>
+    <picker class="field" mode="date" fields="month" value="{{month}}" disabled="{{busy}}" data-field="month" bindchange="onFilter">经营月份 · {{month || '请选择'}}</picker>
+    <picker class="field" mode="selector" range="{{bases}}" value="{{basisIndex}}" disabled="{{busy}}" bindchange="onBasis">核对口径 · {{bases[basisIndex]}}</picker>
+  </block>
+  <block wx:else>
+    <picker class="field" mode="selector" range="{{models}}" range-key="name" value="{{modelIndex}}" disabled="{{busy}}" data-field="modelIndex" bindchange="onFilter">型号 · {{models[modelIndex].name}}</picker>
+    <picker class="field" mode="selector" range="{{places}}" range-key="name" value="{{placeIndex}}" disabled="{{busy}}" data-field="placeIndex" bindchange="onFilter">{{kind === 'asset' ? '历史地点' : '地点'}} · {{places[placeIndex].name}}</picker>
+    <view class="pair">
+      <picker class="field" mode="date" fields="month" value="{{fromMonth}}" disabled="{{busy}}" data-field="fromMonth" bindchange="onFilter">起月 · {{fromMonth || '请选择'}}</picker>
+      <picker class="field" mode="date" fields="month" value="{{throughMonth}}" disabled="{{busy}}" data-field="throughMonth" bindchange="onFilter">止月 · {{throughMonth || '请选择'}}</picker>
+    </view>
+  </block>
+  <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy}}" bindtap="onRun">按当前范围重新查询</button>
+  <view wx:if="{{error}}" class="card"><text>{{error}}</text></view>
+  <view wx:if="{{period}}" class="card">
+    <view class="subtitle">{{period.title}}</view><text selectable="true">{{period.facts}}</text>
+    <view wx:for="{{period.amounts}}" wx:key="label" class="fact"><view>{{item.label}}</view><view>{{item.value}}</view></view>
+    <view wx:for="{{period.gaps}}" wx:key="id" class="note">待核原因 · {{item.label}}</view>
+    <block wx:if="{{period.gapChanges}}"><view class="subtitle section-title">关期差异核对</view><text selectable="true">{{period.gapChanges}}</text></block>
+    <view class="subtitle section-title">回本核对</view><text>{{period.payback}}</text>
+    <button wx:if="{{period.firstCoverageMonth && period.firstCoverageMonth !== month}}" class="btn" disabled="{{busy}}" bindtap="onCoverageMonth">另读首次回本月份</button>
+    <view class="subtitle section-title">原归属与资金分录</view>
+    <view wx:if="{{!period.entries.length}}" class="note">所选口径暂无可读取分录。</view>
+    <view wx:for="{{period.entries}}" wx:key="key" class="entry">
+      <view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text>
+      <button wx:if="{{item.canOrder}}" class="btn" data-index="{{item.index}}" bindtap="onOrder">核对原订单</button>
+      <button wx:if="{{item.canExit}}" class="btn" disabled="{{busy}}" data-index="{{item.index}}" bindtap="onEntryExit">核对原处置款</button>
+    </view>
+    <view wx:if="{{period.entryPages}}" class="actions"><button class="btn" disabled="{{period.entryPage <= 1}}" data-section="entries" data-page="{{period.entryPage - 1}}" bindtap="onPeriodPage">上一页</button><view>{{period.entryPage}} / {{period.entryPages}}</view><button class="btn" disabled="{{period.entryPage >= period.entryPages}}" data-section="entries" data-page="{{period.entryPage + 1}}" bindtap="onPeriodPage">下一页</button></view>
+    <view class="subtitle section-title">成本及当前待核验余额</view>
+    <view class="note">余额读取时点 · {{period.balanceAt}}。当前余额包含后续月份的实付与退回，按原记录分别核对。</view>
+    <view wx:if="{{!period.costs.length}}" class="note">暂无可读取成本记录。</view>
+    <view wx:for="{{period.costs}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+    <view wx:if="{{period.costPages}}" class="actions"><button class="btn" disabled="{{period.costPage <= 1}}" data-section="costs" data-page="{{period.costPage - 1}}" bindtap="onPeriodPage">上一页</button><view>{{period.costPage}} / {{period.costPages}}</view><button class="btn" disabled="{{period.costPage >= period.costPages}}" data-section="costs" data-page="{{period.costPage + 1}}" bindtap="onPeriodPage">下一页</button></view>
+    <view class="subtitle section-title">支出核验履历</view>
+    <view class="note">以下沿原支出与承接份额逐笔列示，与上方所选月账口径分别核对。</view>
+    <view wx:if="{{!period.payments.length}}" class="note">暂无可读取支出记录。</view>
+    <view wx:for="{{period.payments}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+    <view wx:if="{{period.paymentPages}}" class="actions"><button class="btn" disabled="{{period.paymentPage <= 1}}" data-section="payments" data-page="{{period.paymentPage - 1}}" bindtap="onPeriodPage">上一页</button><view>{{period.paymentPage}} / {{period.paymentPages}}</view><button class="btn" disabled="{{period.paymentPage >= period.paymentPages}}" data-section="payments" data-page="{{period.paymentPage + 1}}" bindtap="onPeriodPage">下一页</button></view>
+    <view class="subtitle section-title">实际交接</view>
+    <view wx:if="{{!period.handovers.length}}" class="note">本次核对未提供实际交接。</view>
+    <view wx:for="{{period.handovers}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text>
+      <button wx:if="{{canExit}}" class="btn" data-index="{{item.index}}" bindtap="onExit">核对原退出单</button>
+    </view>
+    <view wx:if="{{period.handoverPages}}" class="actions"><button class="btn" disabled="{{period.handoverPage <= 1}}" data-section="handovers" data-page="{{period.handoverPage - 1}}" bindtap="onPeriodPage">上一页</button><view>{{period.handoverPage}} / {{period.handoverPages}}</view><button class="btn" disabled="{{period.handoverPage >= period.handoverPages}}" data-section="handovers" data-page="{{period.handoverPage + 1}}" bindtap="onPeriodPage">下一页</button></view>
+    <block wx:if="{{period.readDepreciation}}">
+      <view class="subtitle section-title">管理折旧与净值</view>
+      <view class="note">以下按本次月账读取时点列示，原已结版与最后调整版金额沿上方所选口径核对。</view>
+      <view wx:if="{{!period.depreciation}}" class="note">管理折旧依据暂不可读，请按原政策和待核原因核对。</view>
+      <block wx:else>
+        <text selectable="true">{{period.depreciation.facts}}</text>
+        <view class="note">{{period.depreciation.note}}</view>
+        <view class="subtitle section-title">原折旧政策</view>
+        <view wx:for="{{period.depreciation.policies}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+        <view wx:if="{{period.depreciation.policyPages}}" class="actions">
+          <button class="btn" disabled="{{period.depreciation.policyPage <= 1}}" data-section="policies" data-page="{{period.depreciation.policyPage - 1}}" bindtap="onPeriodPage">上一页</button>
+          <view>{{period.depreciation.policyPage}} / {{period.depreciation.policyPages}}</view>
+          <button class="btn" disabled="{{period.depreciation.policyPage >= period.depreciation.policyPages}}" data-section="policies" data-page="{{period.depreciation.policyPage + 1}}" bindtap="onPeriodPage">下一页</button>
+        </view>
+        <view class="subtitle section-title">逐月计提</view>
+        <view class="note">数量日按每天计提折旧的在册数量累计，已交接份额从交接日停止计提。</view>
+        <view wx:for="{{period.depreciation.schedule}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+        <view wx:if="{{period.depreciation.schedulePages}}" class="actions">
+          <button class="btn" disabled="{{period.depreciation.schedulePage <= 1}}" data-section="schedule" data-page="{{period.depreciation.schedulePage - 1}}" bindtap="onPeriodPage">上一页</button>
+          <view>{{period.depreciation.schedulePage}} / {{period.depreciation.schedulePages}}</view>
+          <button class="btn" disabled="{{period.depreciation.schedulePage >= period.depreciation.schedulePages}}" data-section="schedule" data-page="{{period.depreciation.schedulePage + 1}}" bindtap="onPeriodPage">下一页</button>
+        </view>
+      </block>
+    </block>
+  </view>
+  <view wx:if="{{reportText}}" class="card"><text>{{reportText}}</text><view class="note">月份包含首尾，整段和逐月按原单位分别核对。不完整或有冲突时保留待核，未覆盖时长不能作为闲置。</view></view>
+  <view wx:if="{{groups.length}}" class="subtitle section-title">同单位汇总</view>
+  <view wx:for="{{groups}}" wx:key="id" class="card">
+    <view class="strong">{{item.label}} · {{item.status}}</view><view class="note">{{item.text}}</view>
+    <view class="fact"><view>在册利用率</view><view>{{item.rate}}</view></view>
+    <view class="fact"><view>实际出租数量时长</view><view>{{item.rented}}</view></view>
+    <view class="fact"><view>在册数量时长</view><view>{{item.registered}}</view></view>
+    <view class="fact"><view>可证闲置时长</view><view>{{item.idle}}</view></view><text class="note" selectable="true">{{item.exact}}</text>
+  </view>
+  <view wx:if="{{reportText}}" class="subtitle section-title">对象月明细</view>
+  <view wx:if="{{reportText && !rows.length && !busy}}" class="note">当前筛选暂无明细。</view>
+  <view wx:for="{{rows}}" wx:key="id" class="card">
+    <view class="strong">{{item.label}} · {{item.status}}</view><view class="note">{{item.text}}</view>
+    <view class="fact"><view>在册利用率</view><view>{{item.rate}}</view></view>
+    <view class="fact"><view>实际出租数量时长</view><view>{{item.rented}}</view></view>
+    <view class="fact"><view>历史覆盖范围</view><view>{{item.covered}}</view></view>
+    <view class="fact"><view>可证闲置时长</view><view>{{item.idle}}</view></view><text class="note" selectable="true">{{item.exact}}</text>
+    <button class="btn" disabled="{{busy}}" data-row="{{item.index}}" bindtap="onDetail">核对同一快照区间</button>
+    <button wx:if="{{item.canPeriod}}" class="btn" disabled="{{busy}}" data-row="{{item.index}}" bindtap="onRowPeriod">另读该月经营原件</button>
+  </view>
+  <view wx:if="{{pages}}" class="actions"><button class="btn" disabled="{{busy || page <= 1}}" data-page="{{page - 1}}" bindtap="onPage">上一页</button><view>{{page}} / {{pages}}</view><button class="btn" disabled="{{busy || page >= pages}}" data-page="{{page + 1}}" bindtap="onPage">下一页</button></view>
+  <view wx:if="{{detailText}}" class="card">
+    <text selectable="true">{{detailText}}</text>
+    <picker class="field" mode="selector" range="{{detailModes}}" value="{{detailModeIndex}}" disabled="{{busy}}" bindchange="onDetailMode">{{detailModes[detailModeIndex]}}</picker>
+    <view wx:if="{{!detailRows.length}}" class="note">该快照没有所选明细。</view>
+    <view wx:for="{{detailRows}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+    <view wx:if="{{detailPages}}" class="actions"><button class="btn" disabled="{{busy || detailPage <= 1}}" data-page="{{detailPage - 1}}" bindtap="onDetailPage">上一页</button><view>{{detailPage}} / {{detailPages}}</view><button class="btn" disabled="{{busy || detailPage >= detailPages}}" data-page="{{detailPage + 1}}" bindtap="onDetailPage">下一页</button></view>
+  </view>
+</view>

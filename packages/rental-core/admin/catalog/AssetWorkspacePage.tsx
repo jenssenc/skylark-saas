@@ -46,6 +46,7 @@ import { QueryState } from "@rental-os/platform-admin/core";
 import { ItemGroupPhoto } from "./ItemGroupPhoto";
 import { assetCards, stockCards } from "./assetCards";
 import { StockOperationsPanel } from "./StockOperationsPanel";
+import { canReadUtilization, StockUtilizationDrawer } from "./UtilizationPanel";
 import { AnimatedNumber } from "@rental-os/platform-admin/ui";
 import type { ReactNode } from "react";
 import { SettingsWorkspace } from "@rental-os/platform-admin/forms";
@@ -132,7 +133,8 @@ export function AssetWorkspacePage(context: RentalCatalogPageContext) {
 }
 
 function AssetWorkspace() {
-  const { api: rentalCoreApi, scopeKey: scope, currentScopeKey } = useRentalCatalogPageContext();
+  const context = useRentalCatalogPageContext();
+  const { api: rentalCoreApi, scopeKey: scope, currentScopeKey } = context;
   const host = useCorePageHost();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -172,6 +174,7 @@ function AssetWorkspace() {
   const editing = editorState?.record;
   const assetDrawerOpen = Boolean(editorState);
   const [statusHistoryAsset, setStatusHistoryAsset] = useState<RentalAsset>();
+  const [historyStock, setHistoryStock] = useState<RentalStockBalance>();
   const [assetForm] = Form.useForm<SaveRentalAssetRequest>();
   const assetDismissal = useModalDismissal(assetDrawerOpen, () => {
     setEditorState(undefined);
@@ -333,6 +336,25 @@ function AssetWorkspace() {
       ),
     [stocks.data, keyword],
   );
+  const quantityGroups = useMemo(() => new Set(visibleGroups?.filter(group => group.inventoryMode === RentalInventoryMode.Quantity)
+    .map(group => group.id)), [visibleGroups]);
+  const showHistory = activeTab === "stock" && canView && canReadUtilization(host) && stocks.isSuccess && !stocks.isPlaceholderData
+    && stockRows.some(row => quantityGroups.has(row.itemGroupId));
+  const selectedStock = showHistory && historyStock && stockRows.find(row => row.id === historyStock.id
+    && row.tenantId === historyStock.tenantId && row.itemGroupId === historyStock.itemGroupId && row.locationId === historyStock.locationId
+    && quantityGroups.has(row.itemGroupId));
+  useLayoutEffect(() => {
+    if (historyStock && !selectedStock) setHistoryStock(undefined);
+  }, [historyStock, selectedStock]);
+  const stockAction = (row: RentalStockBalance, afterClose?: (open: () => void) => void) => {
+    if (!showHistory || !quantityGroups.has(row.itemGroupId)) return null;
+    const open = () => {
+      if (isCurrentScope() && canReadUtilization(host)) setHistoryStock(row);
+    };
+    return <Button type={afterClose ? "default" : "link"} onClick={() => afterClose ? afterClose(open) : open()}>
+      {t("历史利用率")}
+    </Button>;
+  };
   const countLabel = (label: string, count?: number): ReactNode =>
     count == null ? (
       label
@@ -403,6 +425,7 @@ function AssetWorkspace() {
 
   function openAssetEditor(record?: RentalAsset) {
     if (
+      record?.exit ||
       editorUnavailable ||
       saveAsset.isPending ||
       !allowed() ||
@@ -523,7 +546,7 @@ function AssetWorkspace() {
                   { label: t("资产编号"), value: (row) => row.assetNo },
                   { label: t("商品"), value: (row) => row.itemGroupName },
                   { label: t("地点"), value: (row) => row.locationName },
-                  { label: t("状态"), value: (row) => row.status },
+                  { label: t("状态"), value: (row) => row.exit ? t("已退出") : row.status },
                 ],
               }}
               rowKey="id"
@@ -561,7 +584,8 @@ function AssetWorkspace() {
                       {
                         title: t(serialNoField.label),
                         dataIndex: "serialNo",
-                        render: (value: string | undefined) => value || "-",
+                        render: (value: string | undefined, row: RentalAsset) => row.exit?.serialArchived
+                          ? <DataTableText primary={value || "-"} secondary={t("签退时序列号")} /> : value || "-",
                       },
                     ]
                   : []),
@@ -590,9 +614,9 @@ function AssetWorkspace() {
                 {
                   title: t("状态"),
                   dataIndex: "status",
-                  render: (value) => (
+                  render: (value, row) => (
                     <DataTableStatus variant="soft" tone={statusMap[value]?.tone ?? "neutral"}>
-                      {t(statusMap[value]?.label ?? value)}
+                      {t(row.exit ? "已退出" : statusMap[value]?.label ?? value)}
                     </DataTableStatus>
                   ),
                 },
@@ -603,7 +627,7 @@ function AssetWorkspace() {
                     canView ? (
                       <DataTableRowActions
                         primary={
-                          canManage
+                          canManage && !row.exit
                             ? {
                                 id: "edit",
                                 label: t("编辑"),
@@ -644,6 +668,7 @@ function AssetWorkspace() {
               cardView={stockCards({
                 t,
                 locale,
+                actions: showHistory ? stockAction : undefined,
                 groups: visibleGroups,
                 groupsUnavailableText,
                 locationsUnavailableText,
@@ -717,11 +742,15 @@ function AssetWorkspace() {
                     ));
                   },
                 },
+                ...(showHistory ? [{ title: t("操作"), key: "stockHistory", fixed: "right" as const,
+                  render: (_: unknown, row: RentalStockBalance) => stockAction(row) }] : []),
               ]}
             />
           )}
         </QueryState>
       </ListSection>
+      {selectedStock && <StockUtilizationDrawer key={selectedStock.id} context={context} stock={selectedStock}
+        close={() => setHistoryStock(undefined)} />}
       {activeTab === "stock" && (
         <StockOperationsPanel
           groups={visibleGroups ?? []}

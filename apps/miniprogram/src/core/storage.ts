@@ -7,6 +7,7 @@ import { clientRecoveryKey, minimizeClientRecoveryRecord } from '../vendor/share
 const PREFIX = "rental-os:";
 
 export const STORAGE_KEYS = {
+  waitlist: PREFIX + "waitlist-operation",
   session: `${PREFIX}session`,
   cart: `${PREFIX}cart`,
   bootstrap: `${PREFIX}bootstrap`,
@@ -40,6 +41,11 @@ export function writeStorage(key: string, value: unknown): void {
 }
 
 /** Original operation references must survive a restart before any business write. */
+export function readRequiredStorage(key: string): unknown {
+  const value: unknown = wx.getStorageSync(key);
+  return value === "" || value == null ? undefined : value;
+}
+
 export function writeRequiredStorage(key: string, value: unknown): void {
   wx.setStorageSync(key, value);
   if (JSON.stringify(wx.getStorageSync(key)) !== JSON.stringify(value)) throw new Error("无法保留原操作引用，未派发请求");

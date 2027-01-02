@@ -25,7 +25,7 @@ function principalLockQuery(query: TemplateStringsArray, shared: boolean): Templ
   return Object.assign(replace(query), { raw: replace(query.raw) });
 }
 
-const permissionReadBatchSize = 128;
+const permissionLockBatchSize = 128;
 
 function taggedInQuery(prefix: string, count: number, suffix: string): TemplateStringsArray {
   const parts = [prefix, ...Array.from({ length: count - 1 }, () => ", "), suffix];
@@ -39,8 +39,8 @@ async function lockPlatformPermissionRows(
 ): Promise<void> {
   const ids = [...permissionIds].sort();
   const lockMode = shared ? "FOR SHARE" : "FOR UPDATE";
-  for (let start = 0; start < ids.length; start += permissionReadBatchSize) {
-    const batch = ids.slice(start, start + permissionReadBatchSize);
+  for (let start = 0; start < ids.length; start += permissionLockBatchSize) {
+    const batch = ids.slice(start, start + permissionLockBatchSize);
     // Reuse the caller's original transaction query port. Only SQL separator
     // count varies; permission IDs are always driver parameters.
     await queryIn(taggedInQuery('SELECT "id" FROM "Permission" WHERE "id" IN (', batch.length, `) ORDER BY "id" ${lockMode}`), ...batch);
@@ -54,6 +54,14 @@ export async function lockPlatformPermissionRowsForRead(
   queryIn: (query: TemplateStringsArray, ...values: string[]) => PromiseLike<unknown>
 ): Promise<void> {
   return lockPlatformPermissionRows(permissionIds, queryIn, true);
+}
+
+/** 原业务事务在锁定角色授权行后，按与读取相同的顺序分批取得权限行独占锁。 */
+export async function lockPlatformPermissionRowsForUpdate(
+  permissionIds: ReadonlySet<string>,
+  queryIn: (query: TemplateStringsArray, ...values: string[]) => PromiseLike<unknown>
+): Promise<void> {
+  return lockPlatformPermissionRows(permissionIds, queryIn, false);
 }
 
 class TenantSessionPrincipalAuthority<Tx extends PlatformAuthTransaction, Audience extends "operator" | "client"> {

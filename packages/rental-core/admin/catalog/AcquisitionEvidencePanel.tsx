@@ -32,6 +32,7 @@ export function AcquisitionEvidencePanel({ context, acquisitionId, record, canWr
   useEffect(() => { const changed = (event: StorageEvent) => { if (event.key === recovery.key || event.key === null) redraw(value => value + 1); };
     window.addEventListener("storage", changed); return () => window.removeEventListener("storage", changed); }, [recovery]);
   const query = useQuery({ queryKey: ["rental-core", "acquisition-evidence", context.scopeKey, acquisitionId], retry: false, enabled: Boolean(record),
+    refetchInterval: false, gcTime: 0,
     queryFn: async ({ signal }) => { current(); const result = await context.api.acquisitionEvidence(acquisitionId, { signal }); current(); if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return result; } });
   const rows = record && !query.isError ? query.data : undefined;
   const rowSnapshot = useRef(rows); rowSnapshot.current = query.isFetching || refreshing ? undefined : rows;

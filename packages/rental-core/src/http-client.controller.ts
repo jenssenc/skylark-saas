@@ -15,6 +15,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   Inject,
   Optional,
@@ -546,13 +547,36 @@ export class ClientApiController {
 
   /** MP-11：需要本人响应的已批准费用，以及确认/异议。 */
   @Get("orders/:id/fee-items")
-  feeItems(@Req() req: ClientRequest, @Param("id") id: string) {
-    return this.api.feeItems(currentClient(req), id);
+  @Header("Cache-Control", "private, no-store")
+  async feeItems(@Req() req: ClientRequest, @Param("id") id: string) {
+    const original = structuredClone(currentClient(req));
+    const result = await this.api.feeItems(original, id);
+    await this.revalidateContributionRead(req, original, `/api/client/v1/orders/${encodeURIComponent(id)}/fee-items`);
+    return result;
+  }
+
+  @Get("orders/:id/fee-items/:inspectionId/:exceptionIndex/response-receipt")
+  @Header("Cache-Control", "private, no-store")
+  async feeResponseReceipt(@Req() req: ClientRequest, @Param("id") id: string, @Param("inspectionId") inspectionId: string, @Param("exceptionIndex") index: string) {
+    const key = rentalHttpIdempotencyKey(req);
+    if (!key) throw new BadRequestException("核对原费用回应必须携带 Idempotency-Key");
+    if (!/^(0|[1-9][0-9]*)$/.test(index) || !Number.isSafeInteger(Number(index))) throw new BadRequestException("异常序号无效");
+    const original = structuredClone(currentClient(req));
+    const receipt = await this.api.feeResponseReceipt(original, id, inspectionId, Number(index), key);
+    await this.revalidateContributionRead(req, original,
+      `/api/client/v1/orders/${encodeURIComponent(id)}/fee-items/${encodeURIComponent(inspectionId)}/${index}/response-receipt`);
+    return receipt;
   }
 
   @Post("orders/:id/fee-items/:inspectionId/:exceptionIndex/response")
-  respondToFee(@Req() req: ClientRequest, @Param("id") id: string, @Param("inspectionId") inspectionId: string, @Param("exceptionIndex") exceptionIndex: string, @Body() body: ClientFeeResponseRequestDto) {
-    return this.api.respondToFee(currentClient(req), id, inspectionId, Number(exceptionIndex), body, req);
+  @Header("Cache-Control", "private, no-store")
+  async respondToFee(@Req() req: ClientRequest, @Param("id") id: string, @Param("inspectionId") inspectionId: string, @Param("exceptionIndex") exceptionIndex: string, @Body() body: ClientFeeResponseRequestDto) {
+    if (!/^(0|[1-9][0-9]*)$/.test(exceptionIndex) || !Number.isSafeInteger(Number(exceptionIndex))) throw new BadRequestException("异常序号无效");
+    const original = structuredClone(currentClient(req));
+    const result = await this.api.respondToFee(original, id, inspectionId, Number(exceptionIndex), body, req);
+    await this.revalidateContributionRead(req, original,
+      `/api/client/v1/orders/${encodeURIComponent(id)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}/response-receipt`);
+    return result;
   }
 
   @Post("orders/:id/cancel/preview")
@@ -588,11 +612,13 @@ export class ClientApiController {
   }
 
   @Get("orders/:id/funding")
+  @Header("Cache-Control", "private, no-store")
   funding(@Req() req: ClientRequest, @Param("id") id: string) {
     return this.api.funding(currentClient(req), id);
   }
 
   @Post("orders/:id/funding/simulate")
+  @Header("Cache-Control", "private, no-store")
   @HttpCode(201)
   simulateFunding(@Req() req: ClientRequest, @Param("id") id: string, @Body() body: ClientPaymentSimulationRequestDto) {
     return this.api.simulateFunding(currentClient(req), id, body, req);
@@ -608,6 +634,17 @@ export class ClientApiController {
   @HttpCode(201)
   createMiniProgramPaymentIntent(@Req() req: ClientRequest, @Param("id") id: string, @Body() body: ClientMiniProgramPaymentIntentRequestDto) {
     return this.api.createMiniProgramPaymentIntent(currentClient(req), id, body);
+  }
+
+  @Get("orders/:id/payment-intent-receipt")
+  @Header("Cache-Control", "private, no-store")
+  async paymentIntentReceipt(@Req() req: ClientRequest, @Param("id") id: string) {
+    const key = rentalHttpIdempotencyKey(req);
+    if (!key) throw new BadRequestException("读取原支付单必须携带 Idempotency-Key");
+    const original = structuredClone(currentClient(req));
+    const result = await this.api.readRentalPaymentIntent(original, id, key);
+    await this.revalidateContributionRead(req, original, `/api/client/v1/orders/${encodeURIComponent(id)}/payment-intent-receipt`);
+    return result;
   }
 
   @Get("orders/:id/payment-intents/:intentId")

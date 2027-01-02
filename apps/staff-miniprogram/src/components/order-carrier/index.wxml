@@ -1,0 +1,35 @@
+<view class="card">
+  <view class="subtitle">承运进度与原包裹</view>
+  <button class="btn btn--secondary mt-12" disabled="{{busy}}" bindtap="onReload">重新读取原订单</button>
+  <view wx:if="{{busy}}" class="muted small mt-8">正在核对原件…</view>
+  <view wx:if="{{error}}" class="notice notice--danger mt-8" role="alert">{{error}}</view>
+  <block wx:if="{{loaded}}">
+    <view class="muted small mt-8">{{status}}</view>
+    <view class="notice mt-8" wx:for="{{gaps}}" wx:key="*this">{{item}}</view>
+    <view class="carrier-event" wx:for="{{rows}}" wx:key="id">
+      <view class="subtitle">{{item.title}}</view>
+      <text selectable="true">{{item.time}}</text>
+      <view class="muted small">{{item.verification}}</view>
+    </view>
+    <view wx:if="{{!rows.length}}" class="muted mt-12">本次来源尚无可核对的承运原事件。</view>
+    <view wx:if="{{missingParcels}}" class="notice mt-12">包裹原件待核。</view>
+    <view class="carrier-event" wx:for="{{parcels}}" wx:key="id">
+      <view class="subtitle">{{item.direction}}</view>
+      <text selectable="true">{{item.carrier}} · {{item.tracking}}</text>
+      <view wx:if="{{item.missing}}" class="notice mt-8">包裹原清单待核。</view>
+      <view wx:if="{{item.total}}" class="muted small mt-8">第 {{item.first}}–{{item.last}} 项，共 {{item.total}} 项</view>
+      <view class="carrier-item" wx:for="{{item.contents}}" wx:for-item="parcel" wx:key="id">
+        <text selectable="true">原分配 {{parcel.id}}</text>
+        <text selectable="true">型号 {{parcel.model}} · {{parcel.asset}} × {{parcel.quantity}}</text>
+      </view>
+      <view wx:if="{{item.pages > 1}}" class="actions mt-8">
+        <button class="btn" disabled="{{busy || item.page <= 1}}" data-parcel="{{item.id}}"
+          data-page="{{item.page - 1}}" data-epoch="{{viewEpoch}}" bindtap="onParcelPage">上一页</button>
+        <text>第 {{item.page}} / {{item.pages}} 页</text>
+        <button class="btn" disabled="{{busy || item.page >= item.pages}}" data-parcel="{{item.id}}"
+          data-page="{{item.page + 1}}" data-epoch="{{viewEpoch}}" bindtap="onParcelPage">下一页</button>
+      </view>
+    </view>
+    <view class="muted small mt-12">客户签收沿原领取检查办理，仓库实收沿原归还检查核对。</view>
+  </block>
+</view>

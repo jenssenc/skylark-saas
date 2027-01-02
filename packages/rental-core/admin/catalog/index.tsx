@@ -8,6 +8,8 @@ import { AssetDetailPage } from "./AssetDetailPage";
 import { AssetAcquisitionsPage } from "./AssetAcquisitionsPage";
 import { FixedCompositionsPage } from "./FixedCompositionsPage";
 import { OperatingLotsPage } from "./OperatingLotsPage";
+import { AssetAccountingPage } from "./AssetAccountingPage";
+import { AssetExitsPage } from "./AssetExitsPage";
 import { AssetTransfersPage } from "./AssetTransfersPage";
 import { AssetControlsPage } from "./AssetControlsPage";
 import type { RentalCatalogPageContext } from "./page-context";
@@ -36,6 +38,8 @@ export function createRentalCatalogAdminContribution(
   const Acquisitions: CoreRouteComponent = () => <AssetAcquisitionsPage {...usePageContext()} />;
   const Compositions: CoreRouteComponent = () => <FixedCompositionsPage {...usePageContext()} />;
   const Lots: CoreRouteComponent = () => <OperatingLotsPage {...usePageContext()} />;
+  const Accounting: CoreRouteComponent = () => <AssetAccountingPage {...usePageContext()} />;
+  const Exits: CoreRouteComponent = () => <AssetExitsPage {...usePageContext()} />;
   const Transfers: CoreRouteComponent = () => <AssetTransfersPage {...usePageContext()} />;
   const Controls: CoreRouteComponent = () => <AssetControlsPage {...usePageContext()} />;
   return {
@@ -50,6 +54,10 @@ export function createRentalCatalogAdminContribution(
       { ...RENTAL_CATALOG_PAGES.acquisitionDetail, component: Acquisitions },
       { ...RENTAL_CATALOG_PAGES.operatingLots, component: Lots },
       { ...RENTAL_CATALOG_PAGES.operatingLotDetail, component: Lots },
+      { ...RENTAL_CATALOG_PAGES.accounting, component: Accounting },
+      { ...RENTAL_CATALOG_PAGES.period, component: Accounting },
+      { ...RENTAL_CATALOG_PAGES.exits, component: Exits },
+      { ...RENTAL_CATALOG_PAGES.exitDetail, component: Exits },
       { ...RENTAL_CATALOG_PAGES.fixedCompositions, component: Compositions },
       { ...RENTAL_CATALOG_PAGES.fixedCompositionDetail, component: Compositions },
       { ...RENTAL_CATALOG_PAGES.transfers, component: Transfers },

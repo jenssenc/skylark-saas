@@ -4,7 +4,7 @@ import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { ASSET_RENT_PENDING } from "./order-asset-rent";
-import { confirmedRentSchema, rentOperationId } from "./order-rent-confirmation";
+import { serialRentShare, rentOperationId } from "./order-rent-confirmation";
 import { roundMoney, sumMoney } from "./money";
 
 export const EXTENSION_RENT_METHOD = "effective-extension-possession-ms-v1";
@@ -14,7 +14,7 @@ const instant = z.string().datetime({ offset: true });
 const token = z.string().regex(/^[0-9a-f]{64}$/u);
 const money = z.number().min(-9_999_999_999.99).max(9_999_999_999.99).refine(value => roundMoney(value) === value);
 const count = z.number().int().min(1).max(200);
-const frozenShare = confirmedRentSchema.innerType().shape.assets.element.extend({ amount: money });
+const frozenShare = serialRentShare.extend({ amount: money });
 const sourceLine = z.object({ quoteLine: count, orderLineId: assetProfileId, amount: money.nullable(), timeBased: z.boolean() }).strict();
 export const extensionRentSourceSchema = z.object({
   extensionId: assetProfileId, sequence: z.number().int().positive(), mode: z.enum(["incremental", "original_total"]),

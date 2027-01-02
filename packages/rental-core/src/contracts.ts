@@ -13,6 +13,7 @@ export type {
   RegisterOfficialCalendarSourceVersionRequest
 } from "@rental-os/platform-contracts/official-calendar";
 import { RentalCategoryCode } from "./rental-category-code";
+import type { DispatchAppointmentConfirmation } from "./transport-dispatch-appointment";
 export { RentalCategoryCode, RENTAL_CATEGORY_CODE_PATTERN, isRentalCategoryCode, type BuiltinRentalCategoryCode } from "./rental-category-code";
 
 /** ACCESS-01C：账号、租户角色和经营空间授权沿原事务一次提交。 */
@@ -772,6 +773,8 @@ export interface RentalCarrierShipmentEvent {
   evidenceFileAssetIds: string[];
   recordedBy: string;
   createdAt: string;
+  /** 原发运/交寄成功收据中的明确清单。旧件省略，签收与仓库实收沿各自原检查。 */
+  parcelContents?: import("./carrier-parcel-contents").RentalCarrierParcelSnapshot;
 }
 
 export interface CreateRentalCarrierShipmentEventRequest {
@@ -780,6 +783,8 @@ export interface CreateRentalCarrierShipmentEventRequest {
   carrierName: string;
   trackingNumber: string;
   evidenceFileAssetIds: string[];
+  /** 逐分配明确确认并核原订单版本，不能以当前分配补写旧里程碑。 */
+  contents?: import("./carrier-parcel-contents").RentalCarrierParcelRequest;
 }
 /**
  * Rental Core 履约地点类型的唯一取值来源。
@@ -2536,6 +2541,8 @@ export interface RentalDeliveryAddressDraft {
 }
 
 export interface TenantRentalBusinessSettings {
+  /** 经营空间的候补上限；独立于通知审批的事件、渠道，不启用提醒或替客户同意。 */
+  waitlist?: RentalWaitlistPolicy;
   tenantId: string;
   /** 经营空间资源排期；缺省不启用自动任务。 */
   allocation?: { autoPreassign: boolean; preassignDays: number; autoLock: boolean; lockMinutes: number; protectManual: boolean };
@@ -2619,6 +2626,15 @@ export interface TenantRentalBusinessSettings {
 }
 
 export interface SaveTenantRentalBusinessSettingsRequest extends Omit<TenantRentalBusinessSettings, "tenantId" | "categoryCode" | "configVersion" | "updatedAt" | "updatedBy"> {}
+
+export interface RentalWaitlistPolicy {
+  limit: number;
+  displayMinutes: number;
+  intervalMinutes: number;
+  intervalHours: number;
+  /** 只在保存新需求时计算，修改联系偏好或暂停恢复不延长原保留期。 */
+  retentionDays?: number;
+}
 
 export interface RentalCouponTemplate {
   id: string;
@@ -4070,6 +4086,8 @@ export interface RentalOrderServiceOccurrence extends RentalQuoteServiceSnapshot
   origin?: "order" | "extension" | "exchange";
   /** 原不可变换货变更，origin 为 exchange 时给出。 */
   exchangeId?: string;
+  /** 普通配送预约更正的原订单变更；发生项本身仍沿原订单稳定编号。 */
+  appointmentChangeId?: string;
   /** 后台代录客户确认的人员与渠道；不是客户本人在线签署的证明。 */
   customerConfirmationRecordedBy?: string;
   customerConfirmationChannel?: "admin_recorded";
@@ -4231,10 +4249,10 @@ export interface RentalSecurityReduction {
 export type RentalFundingInstrument = "deposit" | "preauthorization" | "rental";
 
 /**
- * 资金动作。押金：initiate（收取）、capture（抵扣）、refund（退款）、fail（失败）；
+ * 资金动作。押金：initiate（收取）、capture（抵扣）、refund（退余押）、capture_refund（按原抵扣实退）、fail（失败）；
  * 预授权：initiate（冻结）、append（追加）、capture（转扣）、release（释放）、fail（失败）。
  */
-export type RentalFundingAction = "initiate" | "append" | "capture" | "refund" | "release" | "fail";
+export type RentalFundingAction = "initiate" | "append" | "capture" | "refund" | "capture_refund" | "release" | "fail";
 
 export interface RentalFundingEvent {
   id: string;
@@ -4246,6 +4264,10 @@ export interface RentalFundingEvent {
   amount: number;
   /** 该 instrument 在本事件后的余额（押金实收余额 / 预授权冻结余额）。由服务端结算。 */
   balanceAfter: number;
+  /** 仅后台结算人员可核。remaining 为本次抵扣尚未退回的份额，整单应退和在途退款另核。 */
+  captureSource?: { depositEventId: string; paymentMethod: RentalOfflinePaymentMethod; remaining: number };
+  /** 仅原抵扣实退，核对收押、抵扣和本次实退凭证。不得返回原凭证内容。 */
+  captureReturn?: { depositEventId: string; captureEventId: string; evidenceHash: string };
   /** 服务端核对的资金来源；旧 mock 只有关联原线下确认记录才可投影为 offline。 */
   provider: "mock" | "offline" | "alipay" | "wechat_pay" | "stripe";
   /** 线下人工收退款的实际方式；预授权转扣/释放等内部资金动作不填。 */
@@ -4274,8 +4296,10 @@ export interface RentalFundingAmountRequest {
   idempotencyKey: string;
   reason: string;
   paymentMethod?: RentalOfflinePaymentMethod;
-  /** 仅线下实收押金退还/抵扣：原实收事件和已完成、绑定本订单的凭证。 */
-  offlineDeposit?: { sourceEventId: string; evidenceFileAssetId: string };
+  /** 线下处置押金。退余押和抵扣引用原收押。仅退还已抵扣款时传 refundCapture，sourceEventId 必须为原抵扣。 */
+  offlineDeposit?: { sourceEventId: string; evidenceFileAssetId: string; refundCapture?: true };
+  /** 结算人员核实已完成的线下租金退款。沿原收款方式与本单退款凭证入账，不发起划款。 */
+  offlineRentalRefund?: { sourceEventId: string; evidenceFileAssetId: string };
 }
 
 /** MKT-02D：将已批准的增值服务退款写入模拟资金流水并闭合该服务发生项。 */
@@ -4305,13 +4329,18 @@ export interface RentalFundingBalance {
   balanceBasis: "real" | "simulated";
   /** 仅服务端确认的纯演练订单可用；不是客户端写入授权。 */
   simulationAllowed: boolean;
-  /** 保证金只有实际抵扣后才计入已付；企业原核销独立抵应收、不并入现金collected。balance扣原净实收/抵扣/核销，负值为未处理多收；due为当前待收（含待补款续租，下限0），消费者不自行推导。 */
+  /** 保证金只计实际抵扣，企业核销不并入现金。balance 为已生效费用扣净实收、抵扣、核销后的余额。
+   * pendingExtensionAmount 为待生效申请增量，已计入 due。excess 为覆盖增量后的多收，不能直接作为可退现金。旧响应可能缺此字段。 */
   rental: { payable: number; collected: number; refunded: number; securityCaptured: number;
     /** Original corporate payment allocations, not extra cash events. Old responses may omit it. */
     corporatePaid?: number;
-    balance: number; pendingExtensionAmount: number; due: number };
+    /** 本单原确认或原账证明的企业账期。仅区分应收与当场收取，不能当作已付或免除保证金。 */
+    creditSettlement?: boolean;
+    balance: number; pendingExtensionAmount: number; due: number; excess?: number };
   /** pendingExtensionAmount 是尚未生效续租申请带来的新增资金要求；due 为当前待收押金（requiredAmount - collected，已下限 0），服务端计算。 */
-  deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number };
+  deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number;
+    /** 已抵扣款中实际退回的部分。已从 captured 中扣除并计入 refunded，旧版可缺。 */
+    captureRefunded?: number };
   preauthorization: { frozen: number; captured: number; released: number; balance: number; requiredAmount: number; pendingExtensionAmount: number };
   events: RentalFundingEvent[];
 }
@@ -4924,6 +4953,8 @@ export interface RentalQuoteChargeLine {
   detail?: string;
   /** 下单时在订单的原租金行上保存；报价本身没有订单行标识。 */
   originalOrderLineId?: string;
+  /** 归还事务直接核减租金时记录的入账时点。旧行缺失不能以订单更新时间代替。 */
+  recordedAt?: string;
 }
 
 /** 服务端报价来源，不是客户端输入或永久授权；存量缺失不得推断创建者。 */
@@ -5659,6 +5690,8 @@ export interface SaveRentalItemGroupRequest {
 }
 
 export interface RentalAsset {
+  /** 已完成的实物处置。审批、普通停用均不生成该投影。 */
+  exit?: { handedOverAt: string; serialArchived?: true };
   /** 当前在途限制的最小投影；地点/原对象详情另走调拨双地点权限。 */
   transfer?: { status: "in_transit"; dispatchedAt: string; plannedArrivalAt?: string };
   id: string;
@@ -5803,6 +5836,8 @@ export interface RentalStockDisposition {
   inspectionId?: string;
   returnBatchKey: string;
   dedupeKey: string;
+  /** 指定原单并有订单查看权时提供。只关联该份实收，不代表客户交回时间或可租。 */
+  allocation?: { orderLineId: string; allocationId: string };
   itemGroupId: string;
   locationId: string;
   assetId?: string;
@@ -5822,6 +5857,30 @@ export interface WriteOffRentalStockDispositionRequest {
   reason: string;
 }
 
+/** 数量清洁只累计原工单的验收和恢复。两种操作共用修订，库存以每次恢复的原流水为准。 */
+export type RentalCleaningAction = "accept" | "restore";
+export interface RentalCleaningCommand {
+  operationId: string;
+  expectedRevision: number;
+  quantity: number;
+  reason: string;
+  /** 当前提交的处理结果时点，防止旧验收窗口误签重新提交的结果。 */
+  expectedSubmittedAt?: string;
+}
+export interface RentalCleaningProgress {
+  revision: number;
+  acceptedQuantity: number;
+  unacceptedQuantity: number;
+  awaitingRestoreQuantity: number;
+  restoredQuantity: number;
+  bufferUntil: string;
+}
+export type RentalCleaningReceipt =
+  | { status: "unknown" }
+  | { status: "rejected"; workOrderId: string; action: RentalCleaningAction; operationId: string; expectedRevision: number; message: string }
+  | (RentalCleaningProgress & { status: "committed"; workOrderId: string; dispositionId: string; action: RentalCleaningAction;
+      operationId: string; quantity: number; recordedAt: string; stockLedgerEntryId: string | null });
+
 export interface RentalWorkOrder {
   id: string;
   tenantId: string;
@@ -5840,6 +5899,10 @@ export interface RentalWorkOrder {
   assigneeName?: string;
   /** 仅投影本工单的原管控来源；工单完成不代表这条管控已解除。 */
   assetControl?: { id: string; status: "active" | "cancelled" | "released"; startAt: string; releaseRequiresAcceptance: boolean };
+  /** 列表按原安排标明是否必须逐项验收。读取计划、批次及办理仍须另行核权。 */
+  preventiveReview?: boolean;
+  /** 只针对支持分批的数量清洁工单。已启用分批后，旧整批按钮须停用。 */
+  cleaning?: RentalCleaningProgress;
   reason: string;
   result?: string;
   attachments: string[];
@@ -5872,6 +5935,7 @@ export interface RentalWorkOrderHistoryEntry {
   action: string;
   operator: string;
   detail: string;
+  cleaning?: Pick<RentalCleaningProgress, "revision" | "acceptedQuantity" | "restoredQuantity"> & { quantity: number };
   createdAt: string;
 }
 
@@ -6053,6 +6117,21 @@ export interface RentalReservation {
   createdAt: string;
 }
 
+/** 待审退款的已核计价原件；收据身份只由创建该待办的服务端原动作冻结。 */
+export interface RentalOrderFeeReviewPricingBasis {
+  version: 1;
+  orderId: string;
+  originalQuoteId: string;
+  quoteId: string;
+  quoteHash: string;
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
+  creationReceipt: {
+    action: "order.inspection" | "order.handover" | "order.change.post-pickup-exchange";
+    idempotencyKey: string;
+    requestHash: string;
+  };
+}
+
 /**
  * 费用审核单（需求 4.6.10 的人工催收、4.6.8 的人工审核退款）。
  *
@@ -6078,6 +6157,8 @@ export interface RentalOrderFeeReview {
   suggestedAmount: number | null;
   /** 金额待核定时服务端冻结的上限：退款为最大核减额，套装逾期为原规则费用上限；缺失不可批准。 */
   maximumAmount?: number;
+  /** 提前归还/换货退款创建时冻结；旧缺件仍可驳回，不得批准或按今天的价格补算。 */
+  pricingBasis?: RentalOrderFeeReviewPricingBasis;
   /** 逐条依据：应归还/实际归还时间、规则模式与金额构成。客服据此向客户解释。 */
   basis: string[];
   status: "pending" | "approved" | "rejected";
@@ -6280,6 +6361,7 @@ export interface RentalOrder {
   returnLocationSnapshot: RentalFulfillmentLocationSnapshot;
   /** 配送/上门类（customer_address 品类）订单的收货地址快照（含明文电话，运营视图）；自取、车辆据点类订单无此字段。 */
   deliveryAddressSnapshot?: RentalDeliveryAddressSnapshot;
+  /** 当前预约起点；只有正式原单改期可以变更，初始约定保留在原报价及变更前像。 */
   startAt: string;
   /** 承运寄送：经凭证核验的客户实际签收时点；其他履约方式为空。 */
   actualRentalStartAt?: string;
@@ -6806,6 +6888,8 @@ export interface RentalOrderExtensionRequest {
  * 用 `Partial` 表达会让调用方分不清"这个字段现在没有"和"这个字段永远没有"。
  */
 export interface RentalOrderExtensionPreview {
+  /** 服务端原件解析所得；不能由请求体授予改期后计价权限。 */
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   executionBasis?: RentalOrderActionExecutionBasis;
   pricingSnapshot?: RentalExtensionPricingSnapshot;
   orderId: string;
@@ -6853,7 +6937,19 @@ export interface RentalIncrementalPricingSnapshot {
     billedHours: number; selectedUnitAmount: number }>;
 }
 
+export interface RentalOrderReschedulePricingBasis {
+  version: 1;
+  agreementId: string;
+  originalQuoteId: string;
+  quoteId: string;
+  appliedRevision: number;
+  planHash: string;
+  sourceHash: string;
+  changeIds: string[];
+}
+
 export interface RentalOrderActionExecutionBasis {
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   incrementalPricing?: RentalIncrementalPricingSnapshot;
   pricingMode: "incremental" | "original_total";
   policySource: "current_workspace" | "original_quote";
@@ -6921,6 +7017,7 @@ export interface RentalOrderExchangePricingSegment {
 
 /** Server-created replacement-goods evidence; never supplied by an exchange request. */
 export interface RentalOrderExchangeExecutionBasis {
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   categoryCode: RentalCategoryCode;
   categoryVersionId?: string;
   adoptionRevision?: number;
@@ -7050,15 +7147,25 @@ export interface ResumePickupRentalOrderChangeRequest {
   expectedUpdatedAt: string;
 }
 
+/** 改期只能引用已确认的原报价及来源修订，不接受客户端金额或支付状态。 */
+export interface RescheduleRentalOrderChangeRequest extends Omit<ApplyRentalOrderChangeRequest, "type"> {
+  type: "reschedule";
+  quoteId: string;
+  agreementId: string;
+  proposalId: string;
+  sourceHash: string;
+}
+
 export interface RentalOrderChange {
   id: string;
   tenantId: string;
   workspaceId: string;
   orderId: string;
   sequence: number;
-  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup";
+  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup" | "reschedule" | "delivery_appointment";
   status: "applied" | "rejected";
-  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest;
+  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest | RescheduleRentalOrderChangeRequest
+    | (DispatchAppointmentConfirmation & { type: "delivery_appointment" });
   beforeSnapshot: Record<string, unknown>;
   afterSnapshot: Record<string, unknown>;
   diff: Record<string, unknown>;
@@ -7308,13 +7415,14 @@ export interface RentalInspectionRecord {
       operator: string;
       respondedAt: string;
     }>;
-    /** 客户申诉后的正式金额复核，只追加前后金额，不覆盖原裁定事实。 */
+    /** 申诉复核和实赔核减均在原裁定后追加。实赔核减按当时的回应条数区分各轮，私有核款依据留在原收据。 */
     adjustmentHistory?: Array<{
       fromAmount: number;
       toAmount: number;
       reason: string;
       operator: string;
       adjustedAt: string;
+      paymentReview?: { responseCount: number; receiptKey: string };
     }>;
   }>;
   attachments: string[];

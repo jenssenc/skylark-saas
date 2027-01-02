@@ -3,8 +3,42 @@ import { rentalLegacyPermission, rentalPagePermissions } from "@rental-os/rental
 import type { CorePageDescriptor, CorePageLocation } from "@rental-os/core-contracts";
 
 export const RENTAL_ORDER_CORE_ID = "rental";
+const waitlistRead = [{ resource: "waitlist", action: "view" }, { resource: "member", action: "view" }];
+const cycleRead = [{ resource: "cycle", action: "view" }, { resource: "order", action: "view" }, { resource: "member", action: "view" }];
 
 export const RENTAL_ORDER_PAGES = {
+  forecast: {
+    id: "forecast-sources", path: "/forecast",
+    title: { default: "经营预测与建议", translations: { "en-US": "Operating forecasts and advice" } },
+    permissions: [{ resource: "forecast", action: "view" }, { resource: "report", action: "view" }, { resource: "order", action: "view" }],
+    menu: { group: { default: "概览", translations: { "en-US": "Overview" } }, order: 30 }
+  },
+  dispatch: {
+    id: "transport-dispatch", path: "/transport-dispatch",
+    title: { default: "配送与回收调度", translations: { "en-US": "Delivery and collection" } },
+    permissions: [{ resource: "dispatch", action: "view" }],
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 40 }
+  },
+  cycles: {
+    id: "cycles", path: "/cycles",
+    title: { default: "周期协议", translations: { "en-US": "Recurring agreements" } },
+    permissions: cycleRead,
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 30 }
+  },
+  cycleDetail: {
+    id: "cycle-detail", path: "/cycles/:agreementId", parent: "cycles",
+    title: { default: "周期协议详情", translations: { "en-US": "Recurring agreement" } }, permissions: cycleRead
+  },
+  waitlist: {
+    id: "waitlist", path: "/waitlist",
+    title: { default: "缺货候补", translations: { "en-US": "Waitlist" } },
+    permissions: waitlistRead,
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 20 }
+  },
+  waitlistDetail: {
+    id: "waitlist-detail", path: "/waitlist/:intentId", parent: "waitlist",
+    title: { default: "候补详情", translations: { "en-US": "Waitlist details" } }, permissions: waitlistRead
+  },
   orders: {
     id: "orders",
     path: "/orders",

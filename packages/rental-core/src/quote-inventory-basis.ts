@@ -138,4 +138,5 @@ export async function assertRentalInventoryBasis<TTransaction>(store: RentalQuot
   const original = inventoryBasisGroups(value, tenantId, workspaceId, lines);
   const current = await readRentalInventoryBasis(store, tenantId, workspaceId, lines, tx);
   if (!isDeepStrictEqual(original, current.groups)) throw new ConflictException('报价库存对象或套装组成已变化，请重新准备并确认');
+  return original;
 }

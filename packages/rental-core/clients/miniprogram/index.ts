@@ -1,5 +1,17 @@
 /** 客户小程序业务客户端入口，宿主供给与调用链见同目录 README.md。 */
 export { createRentalMiniProgramAddressesApi } from "./addresses";
+export { createRentalMiniProgramWaitlistApi, waitlistOrderHandovers } from "../waitlist";
+export type * from "../../src/waitlist";
+export { createRentalMiniProgramCycleApi, matchesCycleRefusal } from "../recurring-rental";
+export { createRentalMiniProgramDispatchApi, presentPersonalCarrier } from "../dispatch";
+export type { DispatchPersonalProgress } from "../../src/transport-dispatch";
+export { createRentalMiniProgramClaimMaterialsApi, type ClaimMaterialReader } from "../inspection-claim-materials";
+export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-materials";
+export { cycleQuoteText } from "../cycle-pricing";
+export { cycleBalanceText, cycleCashLabel } from "../cycle-balance";
+export { cycleFulfillment, cycleRenewalEnd } from "../cycle-fulfillment";
+export { currentCycleReschedule, cycleRescheduleProposalId } from "../cycle-reschedule";
+export type * from "../../src/recurring-rental";
 export { createRentalMiniProgramCatalogApi } from "./catalog";
 export { createRentalMiniProgramEnterpriseApi } from "./enterprise";
 export { createRentalMiniProgramMerchantApi, type PublicServicesResponse } from "./merchant";

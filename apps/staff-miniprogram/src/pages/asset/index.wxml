@@ -46,7 +46,10 @@
       <view class="quick-grid">
         <view wx:if="{{canManage}}" class="quick" hover-class="btn-hover" bindtap="onEdit"><view class="quick__icon"><ui-icon name="edit" size="44" color="primary" stroke="1.7"></ui-icon></view><view class="quick__label">编辑{{assetLabel}}</view></view>
         <view wx:if="{{canLedger}}" class="quick" hover-class="btn-hover" bindtap="onLedger"><view class="quick__icon quick__icon--green"><ui-icon name="transfer" size="44" color="success" stroke="1.7"></ui-icon></view><view class="quick__label">库存流水</view></view>
+        <view wx:if="{{canExit}}" class="quick" hover-class="btn-hover" bindtap="onExit"><view class="quick__icon quick__icon--orange"><ui-icon name="box" size="44" color="warning" stroke="1.7"></ui-icon></view><view class="quick__label">资产退出</view></view>
+        <view wx:if="{{canAccounting}}" class="quick" hover-class="btn-hover" bindtap="onAccounting"><view class="quick__icon quick__icon--green"><ui-icon name="box" size="44" color="success" stroke="1.7"></ui-icon></view><view class="quick__label">资产经营</view></view>
         <view wx:if="{{canWorkOrders}}" class="quick" hover-class="btn-hover" bindtap="onWorkOrders"><view class="quick__icon quick__icon--orange"><ui-icon name="tool" size="44" color="warning" stroke="1.7"></ui-icon></view><view class="quick__label">工单处理</view></view>
+        <view wx:if="{{canPreventive}}" class="quick" hover-class="btn-hover" bindtap="onPreventive"><view class="quick__icon quick__icon--green"><ui-icon name="tool" size="44" color="success" stroke="1.7"></ui-icon></view><view class="quick__label">预防养护</view></view>
         <view class="quick" hover-class="btn-hover" bindtap="onCopy"><view class="quick__icon quick__icon--purple"><ui-icon name="link" size="44" color="purple" stroke="1.7"></ui-icon></view><view class="quick__label">复制{{identifierLabel}}</view></view>
       </view>
     </view>

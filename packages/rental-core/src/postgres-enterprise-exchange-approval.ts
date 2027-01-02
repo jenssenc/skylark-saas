@@ -1,5 +1,6 @@
 /** Enterprise exchange expense requests and approvals use original order locks.
  * Core owns execution with this service participating in its bound transaction. */
+import { postgresUtc } from "./postgres-utc";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -338,11 +339,11 @@ export class EnterpriseExchangeApprovalService {
     input = { ...input, exchange: this.canonical(input.exchange) };
     return this.commands.execute(context.tenantId, `customer:${context.customerId}`, "exchange.request", input.orderId, input, async tx => {
       const prepared = await this.prepared(context, input.orderId, input.expectedOrderUpdatedAt, input.exchange, tx), snapshot = prepared.order.membershipSnapshot!;
-      const active = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM enterprise_exchange_approvals WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND "orderId"=${input.orderId} AND state IN ('pending','approved') AND "expiresAt">LOCALTIMESTAMP(3) FOR UPDATE`;
+      const active = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM enterprise_exchange_approvals WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND "orderId"=${input.orderId} AND state IN ('pending','approved') AND "expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') FOR UPDATE`;
       if (active.length) throw new ConflictException("原订单已有待处理换货申请，请核对原申请");
       const minutes = await this.policies.approvalLifetime(context.tenantId, snapshot.corporateCustomerId!, snapshot.corporateMembershipId!, tx);
       const id = randomUUID(), expiresAt = new Date(Date.now() + minutes * 60000);
-      await tx.$executeRaw`INSERT INTO enterprise_exchange_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","orderId","expectedOrderUpdatedAt","requestFingerprint","previewFingerprint",request,preview,basis,reason,"expiresAt") VALUES (${context.tenantId}, ${id}, ${snapshot.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${input.orderId}, ${input.expectedOrderUpdatedAt}, ${requestFingerprint({ orderId: input.orderId, expected: input.expectedOrderUpdatedAt, exchange: input.exchange })}, ${requestFingerprint(prepared.preview)}, CAST(${JSON.stringify(input.exchange)} AS JSONB), CAST(${JSON.stringify(prepared.preview)} AS JSONB), CAST(${JSON.stringify(prepared.basis)} AS JSONB), ${input.reason.trim()}, ${expiresAt})`;
+      await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_exchange_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","orderId","expectedOrderUpdatedAt","requestFingerprint","previewFingerprint",request,preview,basis,reason,"expiresAt") VALUES (${context.tenantId}, ${id}, ${snapshot.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${input.orderId}, ${input.expectedOrderUpdatedAt}, ${requestFingerprint({ orderId: input.orderId, expected: input.expectedOrderUpdatedAt, exchange: input.exchange })}, ${requestFingerprint(prepared.preview)}, CAST(${JSON.stringify(input.exchange)} AS JSONB), CAST(${JSON.stringify(prepared.preview)} AS JSONB), CAST(${JSON.stringify(prepared.basis)} AS JSONB), ${input.reason.trim()}, ${postgresUtc(expiresAt)})`);
       return { id, state: "pending", revision: 1, expiresAt: expiresAt.toISOString() };
     }, tx => this.commands.customer(context, tx), "shared", async tx => {
       await this.core.lockOrderForUpdate(context.tenantId, input.orderId, tx);
@@ -459,7 +460,7 @@ export class EnterpriseExchangeApprovalService {
       await this.current(row, context, tx);
       await this.policies.assertReviewer(context.tenantId, row.corporateCustomerId, row.applicantCustomerId, row.approvedBy ?? null, row.reviewerMembershipId ?? null, row.reviewerMembershipUpdatedAt ?? null, tx);
       const confirmedAt = new Date();
-      const changed = await tx.$executeRaw`UPDATE enterprise_exchange_approvals SET "employeeConfirmationOperationKey"=${input.operationKey},"employeeConfirmedAt"=${confirmedAt},"employeeConfirmationFingerprint"=${this.confirmationFingerprint(row)},revision=revision+1 WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND id=${id} AND state='approved' AND "employeeConfirmationOperationKey" IS NULL`;
+      const changed = await tx.$executeRaw(prismaRuntime.sql`UPDATE enterprise_exchange_approvals SET "employeeConfirmationOperationKey"=${input.operationKey},"employeeConfirmedAt"=${postgresUtc(confirmedAt)},"employeeConfirmationFingerprint"=${this.confirmationFingerprint(row)},revision=revision+1 WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND id=${id} AND state='approved' AND "employeeConfirmationOperationKey" IS NULL`);
       if (changed !== 1) throw this.commands.conflict();
       return { id, orderId: row.orderId, workspaceId: row.workspaceId, applicantCustomerId: row.applicantCustomerId, operationKey: input.operationKey,
         confirmedAt: confirmedAt.toISOString(), revision: row.revision + 1, scope: "expense_only_not_inspection_or_execution" as const };
@@ -501,7 +502,7 @@ export class EnterpriseExchangeApprovalService {
           await this.current(row, context, tx);
           const membership = await tx.customerCorporateMembership.findFirst({ where: { tenantId: context.tenantId, id: reviewer.membershipId }, select: { updatedAt: true } });
           if (!membership) throw new ForbiddenException("当前审批人关系不可用");
-          await tx.$executeRaw`UPDATE enterprise_exchange_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${membership.updatedAt} WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND id=${id}`;
+          await tx.$executeRaw(prismaRuntime.sql`UPDATE enterprise_exchange_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${postgresUtc(membership.updatedAt)} WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND id=${id}`);
         }
       }
       const state = input.decision === "approve" ? "approved" : input.decision === "reject" ? "rejected" : "withdrawn";

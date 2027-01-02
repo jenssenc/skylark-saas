@@ -7,6 +7,7 @@ export interface RentalCatalogPageContext {
   api: RentalCatalogApi;
   scopeKey: string;
   currentScopeKey: () => string | undefined;
+  actorId?: string;
   /** 受信会话的租户/空间/账号稳定引用；会话代次仍由scopeKey复验。 */
   operationScopeKey?: string;
 }
@@ -15,12 +16,14 @@ export function createRentalCatalogPageContext({
   requestImage,
   scopeKey,
   currentScopeKey,
+  actorId,
   operationScopeKey,
 }: {
   runtime: AdminRuntime;
   requestImage: RentalCatalogImageRequest;
   scopeKey: string;
   currentScopeKey: RentalCatalogPageContext["currentScopeKey"];
+  actorId?: string;
   operationScopeKey?: string;
 }): RentalCatalogPageContext {
   const assertCurrent = () => {
@@ -42,7 +45,7 @@ export function createRentalCatalogPageContext({
     assertCurrent();
     return image;
   };
-  return { api: createRentalCatalogApi(request, imageRequest), scopeKey, currentScopeKey, operationScopeKey };
+  return { api: createRentalCatalogApi(request, imageRequest), scopeKey, currentScopeKey, actorId, operationScopeKey };
 }
 const CatalogContext = createContext<RentalCatalogPageContext | null>(null);
 export function RentalCatalogPageProvider({

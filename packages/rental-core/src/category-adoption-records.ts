@@ -1,11 +1,12 @@
 import { BadRequestException, ConflictException } from "@nestjs/common";
 import { CATEGORY_PREPARATION_LIMITS, type CategoryEntityPreparationPatch } from "./category-governance";
 import { type RentalCategoryDefinition } from "./contracts";
-import { prepareRentalCategoryUniqueClaims } from "./category-attributes";
+import { prepareRentalCategoryUniqueClaims, validateRentalCategoryAttributes } from "./category-attributes";
 
 export interface CategoryPreparationRecord {
   id: string; updatedAt: Date; attributes: Record<string, unknown>;
   serialNo?: string | null; inventoryMode?: string;
+  archivedSerialNo?: string | null; reentryExitId?: string | null;
 }
 const owns = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -45,6 +46,8 @@ export function prepareCategoryAdoptionRecords(
       let serialNo = row.serialNo;
       for (const [key, value] of Object.entries(patch?.values ?? {})) {
         if (supportsSerialNo && key === "serialNo") {
+          if (row.archivedSerialNo || row.reentryExitId && value !== row.serialNo)
+            throw new ConflictException("原件再次入库的序列号不可通过品类换版改写");
           if (typeof value !== "string") throw new BadRequestException("序列号必须是文本");
           serialNo = value;
         }
@@ -60,6 +63,12 @@ export function prepareCategoryAdoptionRecords(
   const assetRows = project("asset", assets);
   if (byIdentity.size) throw new BadRequestException("预备资料引用了不属于当前空间的实体");
   const claims = (scope: "item_group" | "asset", records: typeof itemGroups) => prepareRentalCategoryUniqueClaims(definition.businessModel.assetFields, scope,
-    records.map((row) => ({ id: row.id, attributes: row.projected, aliases: row.aliases, validateRequired: row.validateRequired })));
+    records.map(row => {
+      // 旧档按签退时的原号验证必填和格式。唯一序列号只由后继档案申报，其他唯一字段仍逐件核对。
+      const archived = scope === "asset" && row.archivedSerialNo && owns(row.aliases, "serialNo");
+      if (archived) validateRentalCategoryAttributes(definition.businessModel.assetFields, scope, row.projected,
+        { ...row.aliases, serialNo: row.archivedSerialNo }, row.validateRequired);
+      return { id: row.id, attributes: row.projected, aliases: row.aliases, validateRequired: !archived && row.validateRequired };
+    }));
   return { itemGroups, assets: assetRows, itemGroupClaims: claims("item_group", itemGroups), assetClaims: claims("asset", assetRows) };
 }

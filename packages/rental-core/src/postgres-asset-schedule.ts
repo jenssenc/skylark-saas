@@ -4,9 +4,15 @@ import { ConflictException, ForbiddenException, ServiceUnavailableException } fr
 import type { Prisma } from "@prisma/client";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
-import { RentalAssetStatus, RentalCoreOrderStatus, RENTAL_FULFILLMENT_MODES, RENTAL_WORK_ORDER_TYPES, type RentalRuleConfig } from "./contracts";
+import { RentalAssetStatus, RentalCoreOrderStatus, RENTAL_FULFILLMENT_MODES, RENTAL_WORK_ORDER_TYPES } from "./contracts";
 import type { RentalAssetSchedule, RentalAssetScheduleEntry, RentalAssetScheduleQuery } from "./asset-schedule";
-import { peakReservedQuantity, reservedQuantityPeriods, reservedRentalPeriod } from "./occupancy";
+import { peakReservedQuantity, reservedQuantityPeriods } from "./occupancy";
+import { serializedReservationLoad } from "./inventory-capacity";
+import { rentalOrderDueAt } from "./carrier-shipment";
+import { readReservationLoads, reservationPeriods } from "./postgres-dispatch-occupancy";
+import { activeReservationFilter, readReservationAssetIds } from "./postgres-inventory-reservations";
+import { isRentalCapacityStatus } from "./allocation-policy";
+import { readWaitlistAssetHolds } from "./postgres-waitlist-matching";
 import { readAssetTransfers, assetTransferPeriods } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { assetControlOccupancies } from "./asset-control-policy";
@@ -21,6 +27,17 @@ type Scope = {
   readOrders: boolean;
   readWorkOrders: boolean;
 };
+
+function grouped<T, K>(rows: readonly T[], keyOf: (row: T) => K) {
+  const index = new Map<K, T[]>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const entries = index.get(key);
+    if (entries) entries.push(row);
+    else index.set(key, [row]);
+  }
+  return index;
+}
 
 export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransaction>(
   client: Tx, contacts: RentalCoreFactContacts<Tx>, tenantId: string, workspaceId: string,
@@ -56,19 +73,18 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
   if (assets.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId
     || locationIds !== undefined && !locationIds.includes(row.locationId))) throw new ConflictException("排班资产来源变化");
   const itemGroupIds = groups.map(row => row.id);
-  const selectedLocations = locations.filter(row => !query.locationId || row.id === query.locationId).map(row => row.id);
+  const selectedLocations = new Map(locations.filter(row => !query.locationId || row.id === query.locationId).map(row => [row.id, row]));
   // Buffers live in each order's frozen rule. A raw date filter could drop an
   // overlapping preparation period, so read the bounded active set before clipping.
   const reservations = itemGroupIds.length ? await client.rentalReservation.findMany({
     where: { tenantId, workspaceId, itemGroupId: { in: itemGroupIds },
-      status: { in: ["SOFT", "CONFIRMED", "FULFILLED"] }, AND: [
-        { OR: [{ expiresAt: null }, { expiresAt: { gte: now } }] },
-        { OR: [{ locationId: { in: selectedLocations } }, { order: { allocations: { some: { assetId: { in: assets.map(row => row.id) },
+      AND: [activeReservationFilter(now),
+        { OR: [{ locationId: { in: [...selectedLocations.keys()] } }, { order: { allocations: { some: { assetId: { in: assets.map(row => row.id) },
           status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] } } } } }] }
       ] },
-    select: { id: true, tenantId: true, workspaceId: true, orderId: true, orderLineId: true, itemGroupId: true, locationId: true,
+    select: { id: true, tenantId: true, workspaceId: true, orderId: true, itemGroupId: true, locationId: true,
       quantity: true, releasedQuantity: true, startAt: true, endAt: true, status: true,
-      order: { select: { tenantId: true, workspaceId: true, orderNo: true, ruleSnapshot: true } } },
+      order: { select: { id: true, tenantId: true, workspaceId: true, orderNo: true, fulfillmentMode: true, ruleSnapshot: true } } },
     orderBy: { id: "asc" }, take: FACT_LIMIT + 1
   }) : [];
   if (reservations.length > FACT_LIMIT)
@@ -86,9 +102,11 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
     && Date.parse(control.startAt) < to && (!control.endedAt || Date.parse(control.endedAt) > from));
   const controlWorkOrderIds = [...new Set(visibleControls.flatMap(control => control.workOrderId ? [control.workOrderId] : []))];
   const orderIds = [...new Set(reservations.map(row => row.orderId))];
-  const [orders, workOrders, allocations] = await Promise.all([
+  const operable = assets.filter(row => isRentalCapacityStatus(row.status.toLowerCase() as RentalAssetStatus));
+  const [orders, workOrders, assignments, loads, holds] = await Promise.all([
     scope.readOrders && orderIds.length ? client.rentalOrder.findMany({ where: { AND: [{ tenantId, workspaceId, id: { in: orderIds } }, scope.orders] },
-      select: { id: true, status: true, fulfillmentMode: true, endAt: true, effectiveEndAt: true }, take: FACT_LIMIT + 1 }) : [],
+      select: { id: true, status: true, fulfillmentMode: true, startAt: true, endAt: true, effectiveEndAt: true,
+        actualRentalStartAt: true, carrierRentalDueAt: true }, take: FACT_LIMIT + 1 }) : [],
     scope.readWorkOrders && visibleIds.length ? client.rentalWorkOrder.findMany({ where: { AND: [{ tenantId, workspaceId, assetId: { in: visibleIds },
       status: { not: "cancelled" }, OR: [
         { createdAt: { lt: new Date(to) }, OR: [{ status: { not: "completed" } }, { reviewedAt: null }, { reviewedAt: { gt: new Date(from) } }] },
@@ -97,37 +115,47 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
       ] }, scope.workOrders] },
       select: { id: true, assetId: true, workNo: true, type: true, status: true, assigneeName: true, createdAt: true, reviewedAt: true },
       orderBy: { id: "asc" }, take: FACT_LIMIT + 1 }) : [],
-    orderIds.length ? client.rentalAllocation.findMany({ where: { order: { tenantId, workspaceId, id: { in: orderIds } },
-      status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] }, assetId: { not: null } },
-      select: { orderId: true, orderLineId: true, itemGroupId: true, assetId: true }, orderBy: { id: "asc" }, take: FACT_LIMIT + 1 }) : []
+    readReservationAssetIds(client, tenantId, workspaceId, reservations, FACT_LIMIT),
+    readReservationLoads(client, tenantId, workspaceId, now, reservations),
+    readWaitlistAssetHolds(client, tenantId, workspaceId, operable.map(row => row.id), now)
   ]);
-  if ([orders, workOrders, allocations].some(rows => rows.length > FACT_LIMIT)) throw new ServiceUnavailableException("排班来源超出读取上限");
+  const held = new Map(holds.map(row => [row.id, row]));
+  if ([orders, workOrders].some(rows => rows.length > FACT_LIMIT)) throw new ServiceUnavailableException("排班来源超出读取上限");
   const readableOrders = new Map(orders.map(row => {
     const status = Object.values(RentalCoreOrderStatus).find(status => status === row.status.toLowerCase());
     const fulfillmentMode = RENTAL_FULFILLMENT_MODES.find(mode => mode === row.fulfillmentMode);
     if (!status || !fulfillmentMode) throw new ConflictException("排班订单状态或履约方式无法识别");
-    return [row.id, { status, fulfillmentMode, effectiveEndAt: (row.effectiveEndAt ?? row.endAt).toISOString() }] as const;
+    // 承运签收会平移租期，排班中的原单截止与保存预占时取同一依据。
+    return [row.id, { status, fulfillmentMode, effectiveEndAt: rentalOrderDueAt(row) }] as const;
   }));
-  const facts = reservations.map((row, index) => {
-    const quantity = Math.max(0, row.quantity - row.releasedQuantity);
-    const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig | undefined;
-    const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, rule, now);
-    const assetIds = [...new Set(allocations.filter(allocation => allocation.orderId === row.orderId && allocation.orderLineId === row.orderLineId
-      && (!allocation.itemGroupId || allocation.itemGroupId === row.itemGroupId)).map(row => row.assetId!))];
+  const facts = reservations.flatMap((row, index) => {
+    const assigned = assignments.get(row.id) ?? [];
     const order = readableOrders.get(row.orderId);
-    const overdue = row.status === "FULFILLED" && row.endAt <= now;
-    const entry: RentalAssetScheduleEntry = { id: `reservation-${index}`, kind: row.status === "FULFILLED" ? "rental" : "reservation",
-      startAt: row.startAt.toISOString(), endAt: overdue ? null : row.endAt.toISOString(), plannedEndAt: row.endAt.toISOString(), overdue,
-      source: order ? "order" : "restricted", ...(order ? { sourceId: row.orderId, sourceNo: row.order.orderNo, order } : {}),
-      bufferBasis: rule ? "historical_rule" : "legacy_missing" };
-    return { row, quantity, assetIds, period, entry, unassigned: Math.max(0, quantity - assetIds.length) };
+    return reservationPeriods(row, now, loads, assigned).map(({ quantity, assetIds, period, loading }, part) => {
+      // 未签收或已交给司机、承运人的物品继续占用库存，物流延迟不能显示为客户逾期。
+      const overdue = !loading?.awaitingIntake && (row.status === "FULFILLED" || !!loading?.departed) && row.endAt <= now;
+      const entry: RentalAssetScheduleEntry = {
+        id: part ? `reservation-${index}-${part}` : `reservation-${index}`, kind: row.status === "FULFILLED" ? "rental" : "reservation",
+        startAt: row.startAt.toISOString(), endAt: overdue || loading?.awaitingIntake ? null : row.endAt.toISOString(),
+        plannedEndAt: row.endAt.toISOString(), overdue,
+        source: order ? "order" : "restricted", ...(order ? { sourceId: row.orderId, sourceNo: row.order.orderNo, order } : {}),
+        bufferBasis: row.order.ruleSnapshot ? "historical_rule" : "legacy_missing"
+      };
+      return { row, quantity, assetIds, period, entry, unassigned: Math.max(0, quantity - assetIds.length) };
+    });
   }).filter(fact => fact.quantity > 0 && Date.parse(fact.period.startAt) < to && Date.parse(fact.period.endAt) > from);
   const overlap = (entry: RentalAssetScheduleEntry) => (entry.startAt === null || Date.parse(entry.startAt) < to)
     && (entry.endAt === null || Date.parse(entry.endAt) > from);
+  const assignedByAsset = new Map(visibleIds.map(id => [id, [] as typeof facts]));
+  for (const fact of facts) for (const id of fact.assetIds) assignedByAsset.get(id)?.push(fact);
+  const transfersByAsset = grouped(transfers, row => row.assetId);
+  const controlsByAsset = grouped(visibleControls, row => row.assetId);
+  const linkedWork = new Set(controls.map(control => control.workOrderId));
+  const workByAsset = grouped(workOrders, work => work.assetId);
   let overlapCount = 0;
   const rows = visible.map(asset => {
     const entries: RentalAssetScheduleEntry[] = [];
-    const assigned = facts.filter(fact => fact.assetIds.includes(asset.id));
+    const assigned = assignedByAsset.get(asset.id)!;
     const overlaps = reservedQuantityPeriods(assigned.map(fact => ({ ...fact.period, quantity: 1 })), query.startAt, query.endAt)
       .filter(period => period.quantity > 1).map(({ startAt, endAt, quantity }) => ({ startAt, endAt, reservationCount: quantity }));
     overlapCount += overlaps.length;
@@ -139,21 +167,23 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
       if (fact.entry.endAt && Date.parse(fact.period.endAt) > Date.parse(fact.entry.endAt)) entries.push({ ...fact.entry,
         id: `${fact.entry.id}-turnaround`, kind: "turnaround", startAt: fact.entry.endAt, endAt: fact.period.endAt, overdue: false });
     }
-    for (const transfer of transfers.filter(row => row.assetId === asset.id)) {
+    for (const transfer of transfersByAsset.get(asset.id) ?? []) {
       const readable = locationIds === undefined || [transfer.fromLocationId, transfer.toLocationId].every(id => locationIds.includes(id));
       entries.push({ id: `transfer-${entries.length}`, kind: "transfer", source: readable ? "asset_transfer" : "restricted",
         ...(readable ? { sourceId: transfer.id, sourceNo: `${transfer.fromLocationName} → ${transfer.toLocationName}` } : {}),
         startAt: transfer.dispatchedAt, endAt: transfer.endedAt ?? null, plannedEndAt: transfer.plannedArrivalAt, status: transfer.status,
         overdue: transfer.status === "in_transit" && Boolean(transfer.plannedArrivalAt && Date.parse(transfer.plannedArrivalAt) < now.getTime()) });
     }
-    for (const control of visibleControls.filter(control => control.assetId === asset.id)) {
-      const workOrder = workOrders.find(work => work.id === control.workOrderId && work.assetId === asset.id);
+    const assetWork = workByAsset.get(asset.id) ?? [];
+    for (const control of controlsByAsset.get(asset.id) ?? []) {
+      const workOrder = assetWork.find(work => work.id === control.workOrderId);
       entries.push({ id: `control-${control.id}`, kind: "manual_control", source: "asset_control", sourceId: control.id,
         sourceNo: control.policy.name, startAt: control.startAt, endAt: control.endedAt ?? null, plannedEndAt: control.plannedEndAt,
         status: control.status, assigneeName: control.workOrderId ? workOrder?.assigneeName ?? undefined : control.assigneeName,
         overdue: control.status === "active" && Boolean(control.plannedEndAt && Date.parse(control.plannedEndAt) < now.getTime()) });
     }
-    for (const work of workOrders.filter(work => work.assetId === asset.id && !controls.some(control => control.workOrderId === work.id))) {
+    for (const work of assetWork) {
+      if (linkedWork.has(work.id)) continue;
       const workOrderType = RENTAL_WORK_ORDER_TYPES.find(type => type === work.type);
       if (!workOrderType) throw new ConflictException("排班养护工单类型无法识别");
       entries.push({ id: `work-${work.id}`, kind: "work_order", workOrderType,
@@ -163,37 +193,48 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
     const status = asset.status.toLowerCase() as RentalAssetStatus;
     // Current status has no reliable start/finish interval. Keep it explicit;
     // neither work-order creation nor updatedAt proves when this hold began.
-    if ([RentalAssetStatus.Maintenance, RentalAssetStatus.Disabled, RentalAssetStatus.Inspection].includes(status)
-      || [RentalAssetStatus.Reserved, RentalAssetStatus.Rented].includes(status) && !entries.some(entry => entry.kind === "rental" || entry.kind === "reservation")) entries.push({ id: `hold-${asset.id}`,
-      kind: "asset_hold", startAt: null, endAt: null, source: "asset_status", status, overdue: false });
+    if (!isRentalCapacityStatus(status) || held.get(asset.id)?.missingAssignment) {
+      entries.push({ id: `hold-${asset.id}`, kind: "asset_hold", startAt: null, endAt: null, source: "asset_status", status, overdue: false });
+    } else if (held.has(asset.id)) {
+      // 整池必须排除未解除的原处置，工单号和经办人仍仅从上方获权明细投影。
+      entries.push({ id: `hold-${asset.id}`, kind: "asset_hold", startAt: null, endAt: null, source: "restricted", overdue: false });
+    }
     return { id: asset.id, assetNo: asset.assetNo, itemGroupId: asset.itemGroupId, itemGroupName: asset.itemGroup.name,
       locationId: asset.locationId, locationName: asset.location.name, status, entries: entries.filter(overlap), overlaps };
   });
-  const scopedFacts = facts.filter(fact => selectedLocations.includes(fact.row.locationId));
-  const pairs = new Map([...assets, ...scopedFacts.map(fact => fact.row)].map(row => [`${row.locationId}\0${row.itemGroupId}`, row]));
-  const capacity = [...pairs.values()].map(asset => {
-    const matching = scopedFacts.filter(fact => fact.row.itemGroupId === asset.itemGroupId && fact.row.locationId === asset.locationId);
-    const operableQuantity = assets.filter(row => row.itemGroupId === asset.itemGroupId && row.locationId === asset.locationId
-      && row.status !== "MAINTENANCE" && row.status !== "DISABLED").length;
-    const reservedPeak = peakReservedQuantity(matching.map(fact => ({ ...fact.period, quantity: fact.quantity })), query.startAt, query.endAt);
-    const eligible = new Set(assets.filter(row => row.itemGroupId === asset.itemGroupId && row.locationId === asset.locationId
-      && row.status !== "MAINTENANCE" && row.status !== "DISABLED").map(row => row.id));
-    const holds = assetControlOccupancies(controls, assetTransferPeriods(transfers.filter(row => row.status === "in_transit"))).filter(row => eligible.has(row.assetId));
-    const controlPeak = peakReservedQuantity(holds, query.startAt, query.endAt);
-    const occupiedPeak = peakReservedQuantity([...matching.map(fact => ({ ...fact.period, quantity: fact.quantity })), ...holds], query.startAt, query.endAt);
+  // 容量按整个可见范围核，不能随实物列表翻页。调拨和管控先按实物合并一次，再分给各自地点、型号池。
+  const scopedFacts = facts.filter(fact => selectedLocations.has(fact.row.locationId));
+  const poolKey = (row: { locationId: string; itemGroupId: string }) => `${row.locationId}\0${row.itemGroupId}`;
+  const pairs = new Map([...assets, ...scopedFacts.map(fact => fact.row)].map(row => [poolKey(row), row]));
+  const groupById = new Map(groups.map(group => [group.id, group]));
+  const factsByPool = grouped(scopedFacts, fact => poolKey(fact.row));
+  const eligibleByPool = grouped(operable.filter(row => !held.has(row.id)), poolKey);
+  const transit = assetTransferPeriods(transfers.filter(row => row.status === "in_transit"));
+  const holdsByAsset = grouped(assetControlOccupancies(controls, transit), row => row.assetId);
+  const capacity = [...pairs].map(([key, asset]) => {
+    const matching = factsByPool.get(key) ?? [];
+    const eligible = eligibleByPool.get(key) ?? [];
+    const operableQuantity = eligible.length;
+    // 分开的空档不能拼成一台可连续交付的实物。峰值列仍按实际并发量展示。
+    const reserved = matching.map(fact => ({ ...fact.period, quantity: fact.quantity, assetIds: fact.assetIds }));
+    const holds = eligible.flatMap(row => holdsByAsset.get(row.id) ?? []).map(hold => ({ ...hold, assetIds: [hold.assetId] }));
+    const { peak: occupiedPeak, required } = serializedReservationLoad([...reserved, ...holds],
+      new Set(eligible.map(row => row.id)), query.startAt, query.endAt);
+    const reservedPeak = holds.length ? peakReservedQuantity(reserved, query.startAt, query.endAt) : occupiedPeak;
+    const controlPeak = reserved.length ? peakReservedQuantity(holds, query.startAt, query.endAt) : occupiedPeak;
     const unassignedPeak = peakReservedQuantity(matching.map(fact => ({ ...fact.period, quantity: fact.unassigned })), query.startAt, query.endAt);
-    const group = groups.find(row => row.id === asset.itemGroupId), location = locations.find(row => row.id === asset.locationId);
+    const group = groupById.get(asset.itemGroupId), location = selectedLocations.get(asset.locationId);
     if (!group || !location) throw new ConflictException("排班型号或地点来源缺失");
     const enabled = group.status === "enabled";
     return { itemGroupId: asset.itemGroupId, itemGroupName: group.name, locationId: asset.locationId, locationName: location.name,
-      operableQuantity, reservedPeak, controlPeak, occupiedPeak, unassignedPeak, availableQuantity: enabled ? Math.max(0, operableQuantity - occupiedPeak) : 0,
-      shortage: Math.max(0, occupiedPeak - (enabled ? operableQuantity : 0)), enabled };
+      operableQuantity, reservedPeak, controlPeak, occupiedPeak, unassignedPeak, availableQuantity: enabled ? Math.max(0, operableQuantity - required) : 0,
+      shortage: enabled ? Math.max(0, required - operableQuantity) : occupiedPeak, enabled };
   });
   await current();
   return { source: "persisted_inventory_facts", observedAt: now.toISOString(), startAt: query.startAt, endAt: query.endAt,
     page, pageSize: PAGE_SIZE, total: filtered.length, rows, locations,
     itemGroups: groups.map(row => ({ id: row.id, name: row.name })), capacity,
     unassigned: scopedFacts.filter(fact => fact.unassigned > 0).map(fact => ({ ...fact.entry,
-      startAt: fact.period.startAt, endAt: fact.entry.overdue ? null : fact.period.endAt,
+      startAt: fact.period.startAt, endAt: fact.entry.endAt === null ? null : fact.period.endAt,
       itemGroupId: fact.row.itemGroupId, locationId: fact.row.locationId, quantity: fact.unassigned })) };
 }

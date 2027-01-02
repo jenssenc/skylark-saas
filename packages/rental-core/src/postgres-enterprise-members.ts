@@ -1,5 +1,6 @@
 /** 企业邀请、成员生命周期与已接受管理员交接，使用原Tenant锁、同事务关系写入和原收据。
  * 保留原关系及撤权事实，不改变个人账号、订单或资金；仅显式审阅的管理动作可重绑新修订。 */
+import { postgresUtc } from "./postgres-utc";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -551,7 +552,7 @@ export class EnterpriseMembersService {
     await this.access.requireAction(context, corporateId, "members:manage");
     const row = await this.prisma.customerCorporateMembership.findFirst({ where: { tenantId: context.tenantId, corporateCustomerId: corporateId, id: membershipId }, select: { id: true, role: true, updatedAt: true } });
     if (!row) throw new NotFoundException("企业成员不存在");
-    const grants = await this.prisma.$queryRaw<Array<{ action: string }>>`SELECT action FROM enterprise_portal_grants WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId} AND "membershipId"=${membershipId} AND "membershipUpdatedAt"=${row.updatedAt}`;
+    const grants = await this.prisma.$queryRaw<Array<{ action: string }>>(prismaRuntime.sql`SELECT action FROM enterprise_portal_grants WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId} AND "membershipId"=${membershipId} AND "membershipUpdatedAt"=${postgresUtc(row.updatedAt)}`);
     const portal = await this.prisma.$queryRaw<Array<{ revision: number }>>`SELECT revision FROM enterprise_corporate_portals WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId}`;
     const after = await this.access.requireAction(context, corporateId, "administrators:manage");
     await this.access.requireAction(context, corporateId, "members:manage");
@@ -582,8 +583,8 @@ export class EnterpriseMembersService {
         { role: input.role, status: row.status, department: row.department, employeeNo: row.employeeNo, effectiveFrom: row.effectiveFrom,
           effectiveTo: row.effectiveTo, reason: input.reason, createdBy: context.customerId }, tx);
       await tx.$executeRaw`DELETE FROM enterprise_portal_grants WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId} AND "membershipId"=${membershipId}`;
-      for (const action of input.actions) await tx.$executeRaw`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${context.tenantId},${corporateId},${membershipId},${action},${updated.updatedAt})`;
-      await tx.$executeRaw`UPDATE enterprise_corporate_portals SET revision=revision+1,"updatedAt"=LOCALTIMESTAMP(3) WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId}`;
+      for (const action of input.actions) await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${context.tenantId},${corporateId},${membershipId},${action},${postgresUtc(updated.updatedAt)})`);
+      await tx.$executeRaw`UPDATE enterprise_corporate_portals SET revision=revision+1,"updatedAt"=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${corporateId}`;
       return { membershipId, role: updated.role, actions: input.actions, updatedAt: updated.updatedAt.toISOString(), revision: input.expectedRevision + 1 };
     }, async tx => { await this.commands.customer(context, tx); await this.access.requireAction(context, corporateId, "members:manage", tx); await this.access.requireAction(context, corporateId, "administrators:manage", tx); });
   }
@@ -796,18 +797,18 @@ export class EnterpriseMembersService {
         if (!tenant[0]?.enabled || !company) throw new ForbiddenException("企业入口或企业会员已停用");
         const portals = await tx.$queryRaw<Array<{ revision: number }>>`SELECT revision FROM enterprise_corporate_portals WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${row.corporateCustomerId}`;
         if (!portals[0] || `${tenant[0].revision}:${portals[0].revision}` !== basis.permissionRevision) throw this.transferBasisRefusal("原交接门户授权修订已变化");
-        const grants = await tx.$queryRaw<Array<{ action: string }>>`SELECT g.action FROM enterprise_portal_grants g JOIN enterprise_corporate_portals p ON p."tenantId"=g."tenantId" AND p."corporateCustomerId"=g."corporateCustomerId" AND p.enabled=true WHERE g."tenantId"=${context.tenantId} AND g."corporateCustomerId"=${row.corporateCustomerId} AND g."membershipId"=${from.id} AND g."membershipUpdatedAt"=${from.updatedAt}`;
+        const grants = await tx.$queryRaw<Array<{ action: string }>>(prismaRuntime.sql`SELECT g.action FROM enterprise_portal_grants g JOIN enterprise_corporate_portals p ON p."tenantId"=g."tenantId" AND p."corporateCustomerId"=g."corporateCustomerId" AND p.enabled=true WHERE g."tenantId"=${context.tenantId} AND g."corporateCustomerId"=${row.corporateCustomerId} AND g."membershipId"=${from.id} AND g."membershipUpdatedAt"=${postgresUtc(from.updatedAt)}`);
         if (!grants.some(g => g.action === "portal:enter") || !grants.some(g => g.action === "administrators:manage")) throw new ForbiddenException("交出方管理员授权已撤销");
         const currentActions = ENTERPRISE_PORTAL_ACTIONS.filter(action => grants.some(grant => grant.action === action));
         if (currentActions.length !== grants.length || enterpriseHash(currentActions) !== enterpriseHash(basis.actions)) throw this.transferBasisRefusal("原交接动作授权已变化，不能按新授权接受旧请求");
         const promoted = await this.customers.saveEnterpriseRelation(context.tenantId, row.corporateCustomerId, context.customerId, { role: "admin", status: "active", department: target.department, employeeNo: target.employeeNo, effectiveFrom: target.effectiveFrom, effectiveTo: target.effectiveTo, reason: input.reason, createdBy: context.customerId }, tx);
         await tx.$executeRaw`DELETE FROM enterprise_portal_grants WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${row.corporateCustomerId} AND "membershipId"=${promoted.id}`;
-        for (const action of basis.actions) await tx.$executeRaw`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${context.tenantId},${row.corporateCustomerId},${promoted.id},${action},${promoted.updatedAt}) ON CONFLICT ("tenantId","corporateCustomerId","membershipId",action) DO UPDATE SET "membershipUpdatedAt"=EXCLUDED."membershipUpdatedAt"`;
+        for (const action of basis.actions) await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${context.tenantId},${row.corporateCustomerId},${promoted.id},${action},${postgresUtc(promoted.updatedAt)}) ON CONFLICT ("tenantId","corporateCustomerId","membershipId",action) DO UPDATE SET "membershipUpdatedAt"=EXCLUDED."membershipUpdatedAt"`);
         // Prove the target can currently manage (including expiry/account/member/grant
         // revision) before removing the outgoing admin. A failed check rolls all changes back.
         await this.access.requireAction(context, row.corporateCustomerId, "administrators:manage", tx);
         await this.customers.saveEnterpriseRelation(context.tenantId, row.corporateCustomerId, from.personalCustomerId, { role: "employee", status: "active", department: from.department, employeeNo: from.employeeNo, effectiveFrom: from.effectiveFrom, effectiveTo: from.effectiveTo, reason: input.reason, createdBy: context.customerId }, tx);
-        await tx.$executeRaw`UPDATE enterprise_corporate_portals SET revision=revision+1,"updatedAt"=LOCALTIMESTAMP(3) WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${row.corporateCustomerId}`;
+        await tx.$executeRaw`UPDATE enterprise_corporate_portals SET revision=revision+1,"updatedAt"=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') WHERE "tenantId"=${context.tenantId} AND "corporateCustomerId"=${row.corporateCustomerId}`;
       }
       const state = input.accept ? "approved" : "rejected";
       await tx.$executeRaw`UPDATE enterprise_workflow_requests SET state=${state},revision=revision+1,"decisionReason"=${input.reason},"updatedAt"=LOCALTIMESTAMP(3) WHERE "tenantId"=${context.tenantId} AND id=${id}`;

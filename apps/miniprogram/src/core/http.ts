@@ -62,6 +62,7 @@ export function isApiError(error: unknown, code?: ApiErrorCode): error is ApiErr
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
 export interface RequestOptions {
+  responseType?: "arraybuffer";
   method?: HttpMethod;
   data?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
@@ -163,7 +164,7 @@ function toApiError(raw: RawResponse): ApiError {
 function send(path: string, options: RequestOptions, token: string): Promise<RawResponse> {
   const header: Record<string, string> = {
     "Content-Type": "application/json",
-    Accept: "application/json",
+    Accept: options.responseType === "arraybuffer" ? "image/png,image/jpeg" : "application/json",
     "X-Request-Id": randomId()
   };
   if (token) header.Authorization = `Bearer ${token}`;
@@ -181,8 +182,8 @@ function send(path: string, options: RequestOptions, token: string): Promise<Raw
       data: options.data as string | WechatMiniprogram.IAnyObject | ArrayBuffer | undefined,
       header,
       timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      dataType: "json",
-      responseType: "text",
+      dataType: options.responseType === "arraybuffer" ? "other" : "json",
+      responseType: options.responseType ?? "text",
       success: (res) => {
         noteServerDate(headerValue(res.header as Record<string, unknown>, "date"));
         resolve({ statusCode: res.statusCode, data: res.data, header: (res.header ?? {}) as Record<string, unknown> });
@@ -310,6 +311,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   assertContext();
   if (raw.statusCode >= 200 && raw.statusCode < 300) {
+    if (options.responseType === "arraybuffer" && (!(raw.data instanceof ArrayBuffer)
+      || !/^image\/(?:png|jpeg)(?:;|$)/i.test(headerValue(raw.header, "content-type") ?? "")))
+      throw new ApiError("INVALID_RESPONSE", "检查材料的格式无法核对");
     // 2xx 但拿到非空字符串（JSON 解析失败 / 网关返回 HTML 等）：不是有效信封，按 INVALID_RESPONSE 抛出，避免脏数据流入页面。空串视为无内容（如 204/登出）放行。
     if (typeof raw.data === "string" && raw.data.trim() !== "") {
       throw new ApiError("INVALID_RESPONSE", "服务返回了无法识别的内容，请稍后重试", { status: raw.statusCode, requestId: headerValue(raw.header, "x-request-id"), body: raw.data });

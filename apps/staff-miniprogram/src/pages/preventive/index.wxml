@@ -1,0 +1,152 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen {{themeClass}}">
+  <nav-bar title="预防性养护"></nav-bar>
+  <view class="section maintenance">
+    <view class="muted" wx:if="{{location}}">{{location}}</view>
+    <button class="btn btn--outline" disabled="{{loading || busy}}" bindtap="onReload">按当前范围重读</button>
+    <view class="card" wx:if="{{receipt}}"><text selectable="true">{{receipt}}</text></view>
+    <view class="notice notice--danger" wx:if="{{error}}">{{error}}</view>
+    <view wx:if="{{blocked}}" class="notice">{{blocked}}</view>
+    <view wx:if="{{pending}}" class="card">
+      <view class="subtitle">{{pendingLabel}} · 结果待核</view>
+      <text selectable="true">{{pending}}</text>
+      <button class="btn btn--primary" disabled="{{loading || busy}}" bindtap="onRecover">核对原操作</button>
+    </view>
+    <view wx:if="{{loading}}" class="muted">正在核对原件…</view>
+    <button wx:if="{{!schedule && location && loaded}}" class="btn btn--outline" disabled="{{busy || loading}}" bindtap="onSchedule">{{asset ? '单件养护档案' : '门店养护日程'}}</button>
+    <block wx:if="{{schedule}}">
+      <view class="card">
+        <view class="subtitle">{{asset ? '单件养护档案' : '门店养护日程'}}</view>
+        <text wx:if="{{asset}}" selectable="true">{{asset}}</text>
+        <block wx:else>
+          <picker wx:for="{{controls}}" wx:key="field" range="{{item.choices}}" value="{{filter[item.field]}}" data-field="{{item.field}}" bindchange="onFilter" disabled="{{busy || loading}}">
+            <view class="choice">{{item.choices[filter[item.field]]}} ›</view>
+          </picker>
+          <input class="choice" placeholder="品类编码（可选）" maxlength="191" value="{{filter.categoryCode}}" bindinput="onFilter" data-field="categoryCode" disabled="{{busy || loading}}" />
+          <picker mode="date" value="{{filter.from}}" data-field="from" bindchange="onFilter" disabled="{{busy || loading}}"><view class="choice">到期日从 {{filter.from || '不限'}} ›</view></picker>
+          <picker mode="date" value="{{filter.to}}" data-field="to" bindchange="onFilter" disabled="{{busy || loading}}"><view class="choice">到期日至 {{filter.to || '不限'}} ›</view></picker>
+          <view class="actions">
+            <button class="btn btn--outline" data-action="reset" bindtap="onReadSchedule" disabled="{{busy || loading}}">重置</button>
+            <button class="btn btn--primary" bindtap="onReadSchedule" disabled="{{busy || loading}}">查询</button>
+          </view>
+        </block>
+        <view class="note">到期提醒和工单进度不代表已阻租。每批按匹配的最早营业日排列。</view>
+        <view wx:if="{{incomplete}}" class="notice">本批有原件待核，未显示的项目仍可能到期。</view>
+        <view wx:if="{{!filtered && loaded && !items.length}}" class="muted">{{more ? '本批没有匹配项，可继续读取下一批。' : '本批没有匹配项。'}}</view>
+      </view>
+      <view class="card" wx:for="{{items}}" wx:key="id">
+        <view class="subtitle">{{item.title}}</view><text selectable="true">{{item.text}}</text>
+        <button class="btn" data-cycle="{{item.id}}" data-action="origin" bindtap="onScheduleLink">核对原计划修订 {{item.revision}}</button>
+        <button class="btn" data-cycle="{{item.id}}" data-action="plan" bindtap="onScheduleLink">查看当前计划与待办</button>
+        <button class="btn" wx:if="{{item.assetId && !asset}}" data-cycle="{{item.id}}" data-action="asset" bindtap="onScheduleLink">查看原资产</button>
+        <button class="btn" wx:for="{{item.origins}}" wx:for-item="origin" wx:key="*this" data-cycle="{{item.id}}" data-work="{{origin}}" bindtap="onScheduleLink">上次验收 · {{origin}}</button>
+        <button class="btn" wx:if="{{item.workId}}" data-cycle="{{item.id}}" data-work="{{item.workId}}" bindtap="onScheduleLink">查看本期工单与验收</button>
+      </view>
+      <view class="actions" wx:if="{{pages > 1}}">
+        <button class="btn" disabled="{{page <= 1 || busy}}" data-delta="-1" bindtap="onPage">上一页</button>
+        <text>{{page}} / {{pages}}</text>
+        <button class="btn" disabled="{{page >= pages || busy}}" data-delta="1" bindtap="onPage">下一页</button>
+      </view>
+      <view class="actions" wx:if="{{more || back}}">
+        <button wx:if="{{back}}" class="btn" disabled="{{loading || busy}}" bindtap="onReadSchedule">回到首批</button>
+        <button wx:if="{{more}}" class="btn" disabled="{{loading || busy}}" data-action="next" bindtap="onReadSchedule">下一批</button>
+      </view>
+    </block>
+    <view wx:if="{{directory}}" class="card">
+      <view class="subtitle">计划目录</view>
+      <picker wx:if="{{places.length > 1}}" range="{{places}}" value="{{locationIndex}}" bindchange="onLocation" disabled="{{busy || loading}}">
+        <view class="choice">{{places[locationIndex]}} ›</view>
+      </picker>
+      <block wx:else>
+        <input class="choice" placeholder="履约地点编号" maxlength="191" value="{{manualLocation}}" bindinput="onManual" disabled="{{loading || busy}}" />
+        <button class="btn" disabled="{{!manualLocation || busy || loading}}" bindtap="onSearch">按地点查询</button>
+      </block>
+      <view wx:if="{{asset}}" class="note">进入本地点计划后，仅列出资产 {{asset}} 的到期记录。</view>
+      <view class="muted" wx:if="{{loaded && location && !plans.length}}">本批没有当前可见的计划。</view>
+      <view wx:for="{{plans}}" wx:key="id" class="entry">
+        <view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text>
+        <button class="btn" data-id="{{item.id}}" bindtap="onOpenPlan" disabled="{{busy}}">核对计划与到期依据</button>
+      </view>
+      <view class="actions">
+        <button wx:if="{{after}}" class="btn" bindtap="onDirectoryPage" disabled="{{loading || busy}}">回到首批</button>
+        <button wx:if="{{next}}" class="btn" bindtap="onDirectoryPage" data-next="{{true}}" disabled="{{loading || busy}}">下一批</button>
+      </view>
+    </view>
+    <block wx:if="{{plan}}">
+      <view class="card"><view class="subtitle">养护计划</view><text selectable="true">{{plan}}</text>
+        <view wx:if="{{active}}" class="entry"><text selectable="true">{{active}}</text></view>
+      </view>
+      <view class="card"><view class="subtitle">{{hasPreview ? '生效版养护项目' : '版本项目'}}</view>
+        <view wx:for="{{projects}}" wx:key="id" class="entry"><text selectable="true">{{item.text}}</text></view>
+      </view>
+      <view wx:if="{{hasPreview}}" class="card">
+        <view class="subtitle">到期依据与工单</view><text>{{observation}}</text>
+        <view wx:if="{{asset}}" class="note">以下仅列资产 {{asset}}。计划统计及生成待办覆盖整份生效计划。</view>
+        <picker value="{{phaseIndex}}" range="{{phaseChoices}}" bindchange="onPhase" disabled="{{busy}}"><view class="choice">{{phaseChoices[phaseIndex]}} ›</view></picker>
+        <block wx:if="{{canScan && !pending && !blocked}}">
+          <textarea class="choice" auto-height="{{true}}" maxlength="500" placeholder="生成待办或安排工单的原因" value="{{reason}}" bindinput="onReason" disabled="{{busy}}" />
+          <button class="btn btn--outline" data-action="scan" bindtap="onPerform" disabled="{{busy}}">为本计划生成到期待办</button>
+        </block>
+        <view class="muted" wx:if="{{!rows.length}}">当前筛选没有到期观察。</view>
+        <view wx:for="{{rows}}" wx:key="id" class="entry">
+          <view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text>
+          <button wx:if="{{item.workId}}" data-id="{{item.workId}}" class="btn" bindtap="onWork" disabled="{{busy}}">查看原工单项目</button>
+          <button wx:if="{{item.automatic}}" data-id="{{item.id}}" class="btn" bindtap="onAutomatic" disabled="{{busy}}">核对自动建单</button>
+          <text wx:if="{{item.automaticText}}" selectable="true">{{item.automaticText}}</text>
+          <button wx:if="{{item.automaticWorkId && item.automaticWorkId !== item.workId}}" data-id="{{item.automaticWorkId}}" class="btn" bindtap="onWork" disabled="{{busy}}">查看自动创建的原工单</button>
+          <button wx:if="{{item.arrange && !pending && !blocked}}" data-id="{{item.id}}" data-action="arrange" class="btn btn--primary" bindtap="onPerform" disabled="{{busy}}">安排养护工单</button>
+        </view>
+        <view class="actions" wx:if="{{pages > 1}}">
+          <button class="btn" disabled="{{page <= 1 || busy}}" data-delta="-1" bindtap="onPage">上一页</button>
+          <text>{{page}} / {{pages}}</text>
+          <button class="btn" disabled="{{page >= pages || busy}}" data-delta="1" bindtap="onPage">下一页</button>
+        </view>
+      </view>
+    </block>
+    <block wx:if="{{work}}">
+      <view class="card"><view class="subtitle">原工单及提交</view><text selectable="true">{{work}}</text>
+        <button class="btn" bindtap="onWork" data-id="{{workId}}" disabled="{{busy}}">打开原工单</button>
+      </view>
+      <view wx:for="{{entries}}" wx:key="id" class="card">
+        <view class="subtitle">{{item.title}} · {{item.passed ? '已通过' : '项目依据'}}</view>
+        <text selectable="true">{{item.text}}</text>
+        <button class="btn" data-id="{{item.planId}}" data-revision="{{item.revision}}" bindtap="onOpenPlan" disabled="{{busy}}">核对原计划修订</button>
+        <block wx:if="{{canReview && !item.passed && !pending && !blocked}}">
+          <picker range="{{decisionChoices}}" value="{{item.decision}}" data-id="{{item.id}}" data-field="decision" bindchange="onField" disabled="{{busy}}">
+            <view class="choice">{{decisionChoices[item.decision]}} ›</view>
+          </picker>
+          <block wx:if="{{item.remaining && item.decision === 1}}">
+            <view>本次通过数量（最多 {{item.remaining}} {{item.unit}}）</view>
+            <input class="choice" type="number" maxlength="10" placeholder="填写本次实际通过数量" data-id="{{item.id}}" data-field="quantity" value="{{item.quantity}}" bindinput="onField" disabled="{{busy}}" />
+            <view>余量继续隔离并留在原工单。</view>
+          </block>
+          <view class="note">项目实际时点 · {{item.zone}}</view>
+          <picker mode="date" value="{{item.day}}" data-id="{{item.id}}" data-field="day" bindchange="onField" disabled="{{busy}}"><view class="choice">{{item.day || '选择日期'}} ›</view></picker>
+          <view class="actions">
+            <picker mode="time" value="{{item.clock}}" data-id="{{item.id}}" data-field="clock" bindchange="onField" disabled="{{busy}}"><view class="choice">{{item.clock || '选择时分'}} ›</view></picker>
+            <input class="choice" type="number" maxlength="2" placeholder="秒（0 至 59）" value="{{item.seconds}}" data-id="{{item.id}}" data-field="seconds" bindinput="onField" disabled="{{busy}}" />
+          </view>
+          <textarea class="choice" auto-height="{{true}}" maxlength="1000" placeholder="逐项填写实际处理说明" value="{{item.description}}" data-id="{{item.id}}" data-field="description" bindinput="onField" disabled="{{busy}}" />
+          <block wx:if="{{item.meter && item.decision === 1}}">
+            <block wx:if="{{inspectionAllowed}}">
+              <input class="choice" maxlength="191" placeholder="已核实的原检查编号" value="{{item.inspectionId}}" data-id="{{item.id}}" data-field="inspectionId" bindinput="onField" disabled="{{busy}}" />
+              <input class="choice" type="number" maxlength="10" placeholder="原检查修订" value="{{item.inspectionRevision}}" data-id="{{item.id}}" data-field="inspectionRevision" bindinput="onField" disabled="{{busy}}" />
+            </block>
+            <view class="notice" wx:else>读数项目通过前须有原订单权限。</view>
+          </block>
+          <view wx:for="{{item.files}}" wx:for-item="file" wx:for-index="fileIndex" wx:key="label">
+            <view class="note">{{file.label}}</view>
+            <picker range="{{files}}" value="{{file.selection}}" data-id="{{item.id}}" data-field="file" data-file="{{fileIndex}}" bindchange="onField" disabled="{{busy}}">
+              <view class="choice">{{files[file.selection]}} ›</view>
+            </picker>
+          </view>
+        </block>
+      </view>
+      <view wx:if="{{canReview && !pending && !blocked}}" class="card">
+        <view>仅合格项目推进基线。未通过项目留在原工单返工，另行核对管控和可租状态。</view>
+        <textarea class="choice" auto-height="{{true}}" maxlength="500" placeholder="本次工单验收说明" value="{{reason}}" bindinput="onReason" disabled="{{busy}}" />
+        <button class="btn btn--primary" data-action="review" bindtap="onPerform" disabled="{{busy}}">核对并逐项验收</button>
+      </view>
+    </block>
+  </view>
+</view>

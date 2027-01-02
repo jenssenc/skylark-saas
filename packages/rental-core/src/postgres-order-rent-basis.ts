@@ -9,6 +9,7 @@ import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./in
 import { originalRentBasis, RENTAL_REVENUE_VIEW, type OrderRentBasis } from "./order-rent-basis";
 import { readOrderAssetRent } from "./postgres-order-asset-rent";
 import { requestFingerprint } from "./postgres-idempotency";
+import { postgresUtc } from "./postgres-utc";
 
 export function orderRentScope<Tx extends RentalCoreFactTransaction>(contacts: RentalCoreFactContacts<Tx>, tenantId: string, orderId: string) {
   if (!assetProfileId.safeParse(orderId).success) throw new BadRequestException("订单标识无效");
@@ -74,7 +75,7 @@ export async function readOriginalOrderRentBasis<Tx extends RentalCoreFactTransa
       FROM rental_orders AS o
       JOIN rental_quotes AS q ON q.id = o."quoteId" AND q."tenantId" = o."tenantId" AND q."workspaceId" = o."workspaceId"
       WHERE o.id = ${orderId} AND o."tenantId" = ${tenantId} AND o."workspaceId" = ${workspaceId}
-        AND o."updatedAt" = ${parent.updatedAt}
+        AND o."updatedAt" = ${postgresUtc(parent.updatedAt)}
       LIMIT 1`);
     assertCurrent();
 

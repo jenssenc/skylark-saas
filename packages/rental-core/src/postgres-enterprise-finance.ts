@@ -125,7 +125,8 @@ export class RentalEnterpriseReadPort {
   }
 
   private amount(value: unknown, negative = false): number {
-    if (typeof value !== "number" && !(value instanceof prismaRuntime.Decimal)) throw new ConflictException("原企业金额缺失");
+    // 原授信流水与核销汇总可能来自不同的 Prisma Client，构造器身份不能证明金额缺失。
+    if (typeof value !== "number" && !prismaRuntime.Decimal.isDecimal(value)) throw new ConflictException("原企业金额缺失");
     const amount = Number(value);
     if (!Number.isFinite(amount) || Math.abs(amount) > 9999999999.99 || !negative && amount < 0 || roundMoney(amount) !== amount) {
       throw new ConflictException("原企业金额精度或范围不可核对");

@@ -113,6 +113,7 @@ export interface RentalClientPayments {
   createMiniProgramPaymentIntent(tenantId: string, workspaceId: string, orderId: string,
     input: ClientMiniProgramPaymentIntentRequest, identity?: { openId: string; appId: string }): Promise<ClientPaymentIntentResponse>;
   getPaymentIntent(tenantId: string, workspaceId: string, orderId: string, intentId: string): Promise<ClientPaymentIntentResponse>;
+  readRentalPaymentIntent(tenantId: string, workspaceId: string, orderId: string, originalKey: string): Promise<ClientPaymentIntentResponse>;
   refreshPaymentIntent(tenantId: string, workspaceId: string, orderId: string, intentId: string): Promise<ClientPaymentIntentResponse>;
   closePaymentIntent(tenantId: string, workspaceId: string, orderId: string, intentId: string): Promise<ClientPaymentIntentResponse>;
 }

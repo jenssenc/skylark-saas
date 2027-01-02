@@ -1,15 +1,16 @@
 /** 原客户支付单获取、JSAPI 校验、原结果与资金核对。宿主持有微信与持久 I/O，
  * SDK 成功回调只结束客户端流程，unknown 沿原单读取，轮询保持原上限。 */
-import type { ClientPaymentCapabilitiesResponse, ClientPaymentIntentResponse, ClientWechatJsapiParameters, RentalFundingBalance } from "@rental-os/shared";
+import type { ClientPaymentCapabilitiesResponse, ClientPaymentIntentResponse, ClientWechatJsapiParameters, ClientFundingBalance } from "@rental-os/shared";
 import type { createRentalMiniProgramOrdersApi } from "./orders";
 import type { createRentalMiniProgramPaymentsApi } from "./payments";
+import { rentalDisplayBalance } from "./status";
 
 export type PaymentOutcome = "finished" | "cancelled" | "failed";
 
 export interface PaymentVerification {
   confirmed: boolean;
   status: ClientPaymentIntentResponse["status"] | "unknown";
-  funding?: RentalFundingBalance;
+  funding?: ClientFundingBalance;
   intent?: ClientPaymentIntentResponse;
 }
 
@@ -34,7 +35,7 @@ export interface RentalMiniProgramPaymentFlowPorts {
 }
 
 export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPaymentFlowPorts) {
-  const { remainingMs, ApiError, isApiError, actionKey, releaseActionKey,
+  const { remainingMs, ApiError, actionKey, releaseActionKey,
     paymentIntentsKey, readStorage, writeStorage, requestPayment } = ports;
   const { fetchFunding } = ports.orders;
   const { closePaymentIntent, createMiniProgramPaymentIntent, fetchPaymentIntent, refreshPaymentIntent } = ports.payments;
@@ -58,7 +59,8 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
 
   /** 校验 JSAPI 参数完整、未过期、不是 Native 参数冒充。 */
   function validJsapi(intent: ClientPaymentIntentResponse | undefined): ClientWechatJsapiParameters | undefined {
-    if (!intent || intent.status !== "pending" || intent.provider !== "wechat_pay" || intent.method !== "wechat_pay") return undefined;
+    if (!intent || intent.status !== "pending" || intent.paidAt || intent.instrument !== "rental"
+      || intent.provider !== "wechat_pay" || intent.method !== "wechat_pay") return undefined;
     const params = intent.jsapi;
     if (!params) return undefined;
     const { timeStamp, nonceStr, package: pkg, signType, paySign } = params;
@@ -80,11 +82,14 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
     return readStorage<StoredIntents>(paymentIntentsKey)?.[orderId]?.intentId;
   }
 
-  function forgetIntent(orderId: string): void {
+  function forgetIntent(orderId: string, intentId?: string): void {
     const stored = readStorage<StoredIntents>(paymentIntentsKey) ?? {};
+    // 旧收款回执不能释放另一笔续租补款的创建键。
+    if (intentId && stored[orderId]?.intentId !== intentId) return;
     if (stored[orderId]) {
       delete stored[orderId];
       writeStorage(paymentIntentsKey, stored);
+      releaseActionKey("payment.create", orderId);
     }
   }
 
@@ -95,29 +100,29 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
   async function obtainIntent(orderId: string): Promise<ClientPaymentIntentResponse> {
     const remembered = rememberedIntent(orderId);
     if (remembered) {
-      let existing: ClientPaymentIntentResponse | undefined;
-      try {
-        existing = await fetchPaymentIntent(orderId, remembered);
-      } catch (error) {
-        // 只有明确 404（旧单确实不存在）才可继续新建；网络/超时/5xx 只是暂时查不到，
-        // 保留旧单并抛出让调用方重试，绝不盲目新建（否则会撞服务端“一单一待付”的 409 死循环）。
-        if (!isApiError(error, "NOT_FOUND")) throw error;
-        existing = undefined;
-      }
-      if (existing?.status === "paid") return existing;
-      if (existing?.status === "pending") {
+      // 查无原单或读取失败都不能证明未付款。关单也可能返回刚刚查到的入账结果。
+      const existing = await fetchPaymentIntent(orderId, remembered);
+      if (existing.intentId !== remembered) throw new ApiError("CONFLICT", "原支付单标识不一致，请核对", { status: 409 });
+      if (existing.status === "paid" || existing.status === "funding_failed" || existing.paidAt) return existing;
+      if (existing.status === "pending") {
         if (validJsapi(existing)) return existing;
         try {
-          await closePaymentIntent(orderId, existing.intentId);
+          const closed = await closePaymentIntent(orderId, existing.intentId);
+          if (closed.intentId !== remembered) throw new Error("支付单不一致");
+          if (closed.paidAt || closed.status === "paid" || closed.status === "funding_failed") return closed;
+          if (closed.status !== "closed") throw new Error("尚未确认关闭");
         } catch {
           // 关闭失败（可能刚被支付）：交给调用方按最新状态处理，不盲目新建。
           throw new ApiError("CONFLICT", "上一笔支付单仍在处理中，请先刷新结果或稍后再试", { status: 409 });
         }
+      } else if (existing.status !== "closed" && existing.status !== "failed") {
+        throw new ApiError("CONFLICT", "原支付单状态待核对", { status: 409 });
       }
-      forgetIntent(orderId);
-      releaseActionKey("payment.create", orderId);
+      if (rememberedIntent(orderId) !== remembered) throw new ApiError("CONFLICT", "原支付单已变化，请刷新", { status: 409 });
+      forgetIntent(orderId, remembered);
     }
-    const key = actionKey("payment.create", orderId, remembered ? `after:${remembered}` : "");
+    // 新建结果失联时，下次已无上一笔的标识，仍须原样取得本次创建键。
+    const key = actionKey("payment.create", orderId, "");
     const intent = await createMiniProgramPaymentIntent(orderId, key);
     rememberIntent(orderId, intent.intentId);
     return intent;
@@ -143,10 +148,11 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
     });
   }
 
-  /** 当前待付的租赁款：未付余额加上尚未生效的续租补款（服务端支付单按同一口径收款）。 */
-  function rentalDue(funding: RentalFundingBalance | undefined): number {
+  /** 仅用于支付入口。保留旧调用无订单时禁用按钮的约定，不能据此断言已结清。 */
+  function rentalDue(funding: ClientFundingBalance | undefined): number | undefined {
     if (!funding) return 0;
-    return Math.max(0, funding.rental.balance + (funding.rental.pendingExtensionAmount ?? 0));
+    const balance = rentalDisplayBalance(funding);
+    return balance === undefined ? undefined : Math.max(0, balance);
   }
 
   /**
@@ -164,14 +170,25 @@ export function createRentalMiniProgramPaymentFlow(ports: RentalMiniProgramPayme
         return { confirmed: false, status: "unknown" };
       }
     }
-    let funding: RentalFundingBalance | undefined;
+    if (intent.intentId !== intentId) return { confirmed: false, status: "unknown" };
+    let funding: ClientFundingBalance | undefined;
     try {
       funding = await fetchFunding(orderId);
     } catch {
       return { confirmed: false, status: intent.status, intent };
     }
-    const collectedEnough = intent.status === "paid" && funding.rental.collected >= intent.amount;
-    return { confirmed: collectedEnough, status: intent.status, funding, intent };
+    // 续租前已经收过首期款，累计实收不能单独证明本次补款已记入原订单。
+    if (funding.orderId !== undefined && funding.orderId !== orderId) return { confirmed: false, status: "unknown" };
+    const matched = funding.events?.filter(row => row.orderId === orderId && row.instrument === "rental"
+      && row.provider === intent.provider && row.action === "initiate" && row.amount === intent.amount
+      && row.idempotencyKey === "payment:" + intentId);
+    // 旧版仅提供整单摘要时，只保留一次付清原价、无续租及退款的兼容读法。
+    const legacyFullPayment = funding.balanceBasis === undefined && funding.rental.pendingExtensionAmount === undefined
+      && funding.rental.refunded === 0 && funding.rental.balance === 0 && funding.rental.payable === intent.amount
+      && funding.rental.collected === intent.amount && !funding.events?.length;
+    const confirmed = intent.status === "paid" && intent.amount > 0 && funding.rental.collected >= intent.amount
+      && (legacyFullPayment || funding.balanceBasis === "real" && funding.orderId === orderId && matched?.length === 1);
+    return { confirmed, status: intent.status, funding, intent };
   }
 
   /** 有上限的结果轮询：2s、5s、10s、10s；仍未知则交给用户。 */

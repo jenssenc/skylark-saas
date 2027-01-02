@@ -1,0 +1,159 @@
+<template name="facts">
+  <view class="kv" wx:for="{{rows}}" wx:key="label">
+    <text class="kv__label">{{item.label}}</text><text class="kv__value" selectable="true">{{item.value}}</text>
+  </view>
+</template>
+<view class="section section--tight exit-panel">
+  <view class="exit-note">{{location}} · {{assetId ? '本件资产' : '资产退出'}}</view>
+  <view wx:if="{{pending}}" class="notice notice--warning">
+    <view>结果待核 · {{pending}}</view>
+    <button class="btn mt-16" wx:if="{{canRecover}}" disabled="{{busy}}" bindtap="recover">核对原操作</button>
+  </view>
+  <view wx:if="{{receipt}}" class="notice notice--neutral">
+    <text selectable="true">{{receipt}}</text>
+    <button wx:if="{{receiptId && !detail && !busy}}" class="btn mt-16" data-id="{{receiptId}}" bindtap="openRow">查看原退出单</button>
+  </view>
+  <view wx:if="{{error}}" class="notice notice--warning">{{error}}</view>
+  <view wx:if="{{sourceError}}" class="notice notice--warning">{{sourceError}}</view>
+  <view wx:if="{{busy && !editor}}" class="exit-note">正在核对…</view>
+  <block wx:if="{{!detail}}">
+    <view class="card">
+      <view wx:if="{{!assetId && kinds.length > 1}}" class="chips">
+        <view wx:for="{{kinds}}" wx:key="code" class="chip {{kind === item.code ? 'chip--active' : ''}}" data-kind="{{item.code}}" bindtap="chooseKind">{{item.name}}</view>
+      </view>
+      <view wx:if="{{!assetId}}" class="input-box mt-16">
+        <input placeholder="{{kind === 'lot' ? '经营批次编号（非入库批号）' : '单件资产 ID'}}" value="{{targetInput}}" disabled="{{busy}}" maxlength="191" bindinput="inputTarget" confirm-type="search" bindconfirm="search" />
+      </view>
+      <view class="exit-actions">
+        <picker range="{{statuses}}" value="{{statusIndex}}" disabled="{{busy}}" bindchange="pickStatus"><view class="btn">{{statuses[statusIndex]}} ▾</view></picker>
+        <button class="btn btn--primary" bindtap="search" disabled="{{busy}}">查询退出单</button>
+      </view>
+      <view class="exit-note" wx:if="{{asOf}}">{{target ? target + ' · ' : ''}}截至 {{asOf}}</view>
+    </view>
+    <view class="card" wx:if="{{source.length}}">
+      <view class="subtitle">当前经营对象</view>
+      <template is="facts" data="{{rows: source}}" />
+      <button wx:if="{{canPropose}}" class="btn btn--primary mt-16" data-action="propose" disabled="{{busy || blocked || target !== targetInput}}" bindtap="startEdit">申请退出</button>
+    </view>
+    <view wx:if="{{!busy && asOf && !rows.length}}" class="exit-note">当前筛选下暂无退出单</view>
+    <view class="card" wx:for="{{rows}}" wx:key="id" data-id="{{item.id}}" bindtap="openRow" hover-class="btn-hover">
+      <view class="exit-heading"><view class="subtitle">{{item.title}}</view><status-tag label="{{item.status}}" tone="{{item.tone}}" small="{{true}}" /></view>
+      <view>{{item.type}} · {{item.quantity}} · {{item.location}}</view>
+      <view wx:if="{{item.payment}}">处置款 · {{item.payment}}</view>
+      <view class="exit-note">{{item.time}} · {{item.id}}</view>
+    </view>
+    <block wx:if="{{!busy && asOf}}">
+      <view wx:if="{{page > 1 || more}}" class="exit-actions">
+        <button class="btn" disabled="{{page === 1}}" data-prev="{{true}}" bindtap="page">上一页</button>
+        <text>第 {{page}} 页</text><button class="btn" disabled="{{!more}}" bindtap="page">下一页</button>
+      </view>
+    </block>
+  </block>
+  <block wx:else>
+    <view class="exit-actions">
+      <button class="btn" disabled="{{busy}}" bindtap="backToList">返回清单</button>
+      <button class="btn" disabled="{{busy}}" bindtap="atEvent">{{detail.historical ? '回到实时' : '刷新原单'}}</button>
+    </view>
+    <view class="card">
+      <view class="exit-heading"><view class="subtitle">{{detail.title}}</view><status-tag label="{{detail.status}}" tone="{{detail.tone}}" small="{{true}}" /></view>
+      <view>{{detail.type}} · {{detail.quantity}} · {{detail.location}}</view>
+      <view class="exit-note">{{detail.historical ? '历史版本 · 仅供核对' : '实时核对'}} · {{detail.asOf}} · {{detail.zone}}</view>
+      <view class="notice notice--warning" wx:for="{{detail.conflicts}}" wx:key="key" data-index="{{index}}" bindtap="onConflict">
+        {{item.name}} {{item.id}}<text wx:if="{{item.open}}" class="link"> 查看原件</text>
+      </view>
+      <view wx:if="{{detail.actions.length}}" class="exit-actions">
+        <button wx:for="{{detail.actions}}" wx:key="action" class="btn" data-action="{{item.action}}" disabled="{{busy || blocked}}" bindtap="startEdit">{{item.label}}</button>
+      </view>
+      <template is="facts" data="{{rows: detail.fields}}" />
+    </view>
+    <view class="card">
+      <view class="subtitle">审批与实物交接</view>
+      <template is="facts" data="{{rows: detail.handover}}" />
+    </view>
+    <view wx:if="{{detail.cashEntry}}" class="notice">
+      <view>{{detail.cashLocated ? '已定位原处置款' : '当前无法核对这笔处置款，请核对原记录和资金读取权限。'}}</view>
+      <text selectable="true">{{detail.cashEntry}}</text>
+      <view class="note">原单资金汇总涵盖该截至时点的整笔退出单，逐笔明细仅定位原资金记录。</view>
+      <button class="btn mt-8" disabled="{{busy}}" bindtap="clearCashFocus">清除回款定位</button>
+    </view>
+    <view class="card" wx:if="{{detail.funds.length}}">
+      <view class="exit-heading"><view class="subtitle">处置回款</view><text>{{detail.payment}}</text></view>
+      <template is="facts" data="{{rows: detail.funds}}" />
+      <view class="exit-line" wx:for="{{detail.cash}}" wx:key="id" wx:for-item="row">
+        <view class="subtitle">{{row.label}} · {{row.amount}}</view>
+        <template is="facts" data="{{rows: row.facts}}" />
+        <view wx:if="{{row.actions.length}}" class="exit-actions">
+          <button wx:for="{{row.actions}}" wx:key="action" class="btn" data-payment="{{row.id}}" data-action="{{item.action}}" disabled="{{busy || blocked}}" bindtap="startEdit">{{item.label}}</button>
+        </view>
+      </view>
+    </view>
+    <view class="card"><view class="subtitle">申请时经营档案</view><template is="facts" data="{{rows: detail.source}}" /></view>
+    <view class="card" wx:for="{{detail.origins}}" wx:key="id" wx:for-item="origin">
+      <view class="subtitle">原接收 · {{origin.title}}</view>
+      <template is="facts" data="{{rows: origin.facts}}" />
+      <view class="exit-line" wx:for="{{origin.returns}}" wx:key="id">
+        <view class="strong">{{item.focused ? '已定位 · ' : ''}}实物退回 · {{item.text}}</view>
+        <text selectable="true">关联编号 {{item.id}}</text>
+        <view wx:if="{{item.exitId === detail.id}}" class="exit-note">本次交接</view>
+        <button wx:else class="btn mt-16" disabled="{{busy}}" data-claim="{{origin.id}}" data-entry="{{item.id}}" bindtap="openReturn">查看对应退出单</button>
+      </view>
+      <button wx:if="{{origin.canReadRefunds}}" class="btn mt-16" data-claim="{{origin.id}}" bindtap="readRefunds" disabled="{{busy}}">核对本份额采购退款</button>
+      <block wx:if="{{refundClaim === origin.id}}">
+        <view wx:if="{{refundNote}}" class="exit-note">{{refundNote}}</view>
+        <view class="exit-line" wx:for="{{refunds}}" wx:key="id">
+          <template is="facts" data="{{rows: item.facts}}" />
+          <button class="btn mt-16" wx:if="{{item.returnId}}" disabled="{{busy}}" data-claim="{{origin.id}}" data-entry="{{item.returnId}}" bindtap="openReturn">定位实物退回</button>
+        </view>
+      </block>
+    </view>
+    <view class="card">
+      <view class="subtitle">办理履历</view>
+      <view class="exit-line" wx:for="{{detail.events}}" wx:key="revision">
+        <view>{{item.label}} · 修订 {{item.revision}} · {{item.status}}</view>
+        <view class="exit-note">{{item.time}} · {{item.actor}} · {{item.reason}}</view>
+        <view wx:if="{{item.conflicts}}">{{item.conflicts}}</view>
+        <text selectable="true">原操作号 {{item.operationId}}</text>
+        <button class="btn mt-16" data-at="{{item.recordedAt}}" disabled="{{busy}}" bindtap="atEvent">查看当时记录</button>
+      </view>
+    </view>
+  </block>
+  <sheet wx:if="{{editor}}" visible="{{true}}" title="{{editor.title}}" footer="{{true}}" closable="{{!busy}}" bind:close="dismiss">
+    <view class="strong">{{editor.target}}</view>
+    <view class="exit-note">修订 {{editor.revision}} · {{editor.action === 'propose' ? '剩余' : '本单'}} {{editor.quantity}}</view>
+    <view class="notice notice--warning" wx:if="{{editor.cash}}">仅核验已经发生的处置款，登记不会发起支付。</view>
+    <view class="notice notice--warning" wx:if="{{editor.action === 'dispose'}}">实际交接后将按批准数量退出库存。请核对实物、时间和凭据。</view>
+    <view wx:if="{{editor.original}}" class="exit-note">原记录 · {{editor.original}}</view>
+    <view wx:if="{{editor.limit}}" class="exit-note">{{editor.action === 'receive' ? '待收' : '本笔未调整余额'}} · {{editor.limit}}</view>
+    <block wx:if="{{editor.action === 'propose'}}">
+      <picker range="{{editor.types}}" range-key="label" value="{{typeIndex}}" data-field="type" bindchange="field" disabled="{{busy}}"><view class="exit-input">{{typeName || '选择退出方式'}}</view></picker>
+      <view wx:if="{{draft.type === 'return_to_owner'}}" class="exit-note">接收方 · {{editor.owner}}</view>
+      <block wx:else>
+        <label>接收方<input class="exit-input" value="{{draft.recipient}}" data-field="recipient" disabled="{{busy}}" bindinput="field" maxlength="200" /></label>
+        <label>所有权人授权依据{{editor.needsConsent ? '（必填）' : '（选填）'}}<textarea class="exit-input" value="{{draft.authorization}}" data-field="authorization" disabled="{{busy}}" bindinput="field" maxlength="1000" auto-height="{{true}}" /></label>
+      </block>
+      <picker wx:if="{{editor.places.length > 1}}" range="{{editor.places}}" range-key="label" value="{{placeIndex}}" data-field="place" bindchange="field" disabled="{{busy}}"><view class="exit-input">处置地点 · {{place || '未指定'}}</view></picker>
+      <picker wx:if="{{draft.type === 'sell'}}" range="{{editor.taxChoices}}" range-key="label" value="{{taxIndex}}" data-field="tax" bindchange="field" disabled="{{busy}}"><view class="exit-input">{{taxName || '选择税口径'}}</view></picker>
+    </block>
+    <label wx:if="{{editor.action === 'propose' || editor.action === 'dispose'}}">{{editor.action === 'propose' ? '申请数量' : '实际交接数量'}}
+      <input class="exit-input" type="number" data-field="quantity" value="{{draft.quantity}}" maxlength="8" bindinput="field" disabled="{{busy}}" />
+    </label>
+    <block wx:if="{{editor.timeLabel}}">
+      <view>{{editor.timeLabel}} · {{editor.zone}}</view>
+      <view class="exit-actions">
+        <picker mode="date" data-field="date" value="{{draft.date}}" bindchange="field" disabled="{{busy}}"><view class="exit-input">{{draft.date || '选择日期'}}</view></picker>
+        <picker mode="time" data-field="time" value="{{draft.time}}" bindchange="field" disabled="{{busy}}"><view class="exit-input">{{draft.time || '选择时间'}}</view></picker>
+      </view>
+      <label>秒（选填，默认00）<input class="exit-input" type="number" data-field="second" value="{{draft.second}}" maxlength="2" bindinput="field" disabled="{{busy}}" /></label>
+    </block>
+    <block wx:if="{{draft.type === 'sell' || editor.cash}}">
+      <label>{{editor.cash ? '核验金额' : '出售总价'}} · {{editor.currency}}<input class="exit-input" type="digit" data-field="amount" value="{{draft.amount}}" bindinput="field" disabled="{{busy}}" /></label>
+      <label>{{editor.cash ? '资金凭证编号' : '原应收凭据'}}<input class="exit-input" data-field="reference" value="{{draft.reference}}" maxlength="200" bindinput="field" disabled="{{busy}}" /></label>
+    </block>
+    <label wx:if="{{editor.evidence}}">核对依据<textarea class="exit-input" data-field="evidence" value="{{draft.evidence}}" maxlength="1000" auto-height="{{true}}" bindinput="field" disabled="{{busy}}" /></label>
+    <label>办理原因<textarea class="exit-input" data-field="reason" value="{{draft.reason}}" maxlength="500" auto-height="{{true}}" bindinput="field" disabled="{{busy}}" /></label>
+    <view slot="footer">
+      <view wx:if="{{formError}}" class="notice notice--danger">{{formError}}</view>
+      <button class="btn btn--primary" disabled="{{busy || blocked}}" bindtap="submit">核对并确认</button>
+    </view>
+  </sheet>
+</view>

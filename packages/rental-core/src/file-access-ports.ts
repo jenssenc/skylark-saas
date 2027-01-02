@@ -5,7 +5,8 @@ import type { RentalBusinessFactRepository } from "./postgres-business-facts";
 
 export type RentalFileAccessStorage = Pick<PrismaClient,
   "fileAsset" | "customerProfile" | "businessWorkspace" | "rentalItemGroup" | "customerMembershipReview" |
-  "customerCorporateContract" | "customerCorporateInvoiceProfile" | "customerCorporateCredit" | "asyncJob" | "documentPrintJob">;
+  "customerCorporateContract" | "customerCorporateInvoiceProfile" | "customerCorporateCredit" | "asyncJob" | "documentPrintJob">
+  & Partial<Pick<PrismaClient, "$transaction">>;
 export type RentalFileReferenceStorage = Pick<PrismaClient,
   "rentalOrder" | "rentalQuote" | "rentalItemGroup" | "rentalAsset" | "rentalWorkOrder" | "customerProfile" |
   "customerCorporateContract" | "customerCorporateInvoiceProfile" | "customerCorporateCredit" |

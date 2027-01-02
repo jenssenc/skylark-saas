@@ -9,6 +9,7 @@ import type {
 import { CompleteFileUploadDto, CreateFileUploadSessionDto } from "@rental-os/platform-server/file-dto";
 import type { FileStorageOwner } from "@rental-os/platform-server/files";
 import { getRequestWorkspaceId } from "@rental-os/platform-server/request-identity";
+import { isInspectionClaimUpload } from "./inspection-claim-materials-binding";
 import {
   STAFF_UPLOAD_OBSERVATION_HTTP, type StaffUploadObservationRequest, type StaffUploadObservationResponse
 } from "./staff-upload-observation";
@@ -185,7 +186,8 @@ export class StaffUploadsController {
     const locationIds = scope?.mode === "selected" ? scope.locationIds : undefined;
     if (scope?.mode === "selected" && !locationIds?.length) throw new ForbiddenException("员工地点范围未就绪，已拒绝访问");
     if (businessType === "rental_order") {
-      const stage = uploadScene === "pickup-evidence" ? "pickup" : uploadScene === "return-evidence" ? "return" : uploadScene === "handover-signature" ? metadata?.handoverStage : undefined;
+      const claim = uploadScene && isInspectionClaimUpload({ businessType, uploadScene, metadata });
+      const stage = claim ? undefined : uploadScene === "pickup-evidence" ? "pickup" : uploadScene === "return-evidence" ? "return" : uploadScene === "handover-signature" ? metadata?.handoverStage : undefined;
       const locationScope = !locationIds ? {} : stage === "pickup"
         ? { fulfillmentLocationId: { in: locationIds } }
         : stage === "return"

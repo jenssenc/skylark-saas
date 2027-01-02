@@ -36,15 +36,17 @@ export function createRentalIndustryEntitlement<Tx extends RentalCoreFactTransac
     const tenants = await tx.$queryRaw<Array<{ id: string; status: string }>>(sql`
       SELECT id,status FROM "Tenant" WHERE id=${tenantId} FOR SHARE`);
     if (tenants.length !== 1 || tenants[0].id !== tenantId || tenants[0].status?.toLowerCase() !== "active") throw notEnabled();
-    const catalog = await tx.$queryRaw<Array<{ code: string }>>(sql`
-      SELECT code FROM subscription_feature_catalog WHERE code=${feature} FOR SHARE`);
-    if (catalog.length !== 1 || catalog[0].code !== feature) throw notEnabled();
+    // 不限品类只免去品类比对。包括后台扫描在内，普通业务仍须落在本租户的有效空间。
+    // 沿现有顺序只锁功能目录，避免与后续需独占空间行的期间写入相互升级锁。
+    const catalog = await tx.$queryRaw<Array<{ code: string; categoryCode: string }>>(sql`
+      SELECT f.code, w."categoryCode" FROM subscription_feature_catalog f
+      JOIN business_workspaces w ON w."tenantId"=${tenantId} AND w.id=${workspaceId} AND w.status='active'
+      WHERE f.code=${feature} FOR SHARE OF f`);
+    if (catalog.length !== 1 || catalog[0].code !== feature || !catalog[0].categoryCode) throw notEnabled();
     const snapshot = await subscription.readCategoryCommercialContext(tenantId, tx, new Date(), [feature]);
     const entries = snapshot.entitlements.filter(entry => entry.code === feature), entry = entries[0];
     if (!snapshot.newBusinessAllowed || entries.length !== 1 || entry.available !== true || !Array.isArray(entry.categories)) throw notEnabled();
-    if (entry.categories.length) {
-      const workspace = await tx.businessWorkspace.findFirst({ where: { id: workspaceId, tenantId }, select: { categoryCode: true } });
-      if (!workspace || !entry.categories.some(code => matchesRentalCategoryCode(workspace.categoryCode, code))) throw notEnabled();
-    }
+    if (entry.categories.length && !entry.categories.some(code => matchesRentalCategoryCode(catalog[0].categoryCode, code)))
+      throw notEnabled();
   };
 }

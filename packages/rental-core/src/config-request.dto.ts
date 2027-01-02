@@ -319,7 +319,20 @@ export class BusinessSettingsAllocationInputDto {
   @IsBoolean() protectManual!: boolean;
 }
 
+export class BusinessSettingsWaitlistInputDto {
+  @IsInt() @Min(1) @Max(8) limit!: number;
+  @IsInt() @Min(1) @Max(15) displayMinutes!: number;
+  @IsInt() @Min(5) @Max(1440) intervalMinutes!: number;
+  @IsInt() @Min(24) @Max(8760) intervalHours!: number;
+  @IsOptional() @IsInt() @Min(1) @Max(3650) retentionDays?: number;
+}
+
 export class SaveTenantRentalBusinessSettingsDto implements SaveTenantRentalBusinessSettingsRequest {
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => BusinessSettingsWaitlistInputDto)
+  waitlist?: BusinessSettingsWaitlistInputDto;
   @IsOptional()
   @ValidateNested()
   @Type(() => BusinessSettingsAllocationInputDto)

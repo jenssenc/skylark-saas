@@ -1,0 +1,47 @@
+<view wx:if="{{enabled || error}}" class="claim-reductions card">
+  <view class="subtitle">赔后合同核减</view>
+  <view class="muted small mt-12">按原保单、实赔、分款与合同逐项核对。本次只登记费用核减，原收款、押金和退款沿原单另办。</view>
+  <view wx:if="{{error}}" class="notice notice--warning mt-12" role="alert">{{error}}</view>
+  <text wx:if="{{receipt}}" class="notice small mt-12" selectable="true" role="status">{{receipt}}</text>
+  <block wx:if="{{enabled}}">
+    <button class="btn btn--outline btn--block mt-12" bindtap="readPolicies" disabled="{{locked || busy}}" loading="{{busy}}">读取本单原保单</button>
+    <picker wx:if="{{policies.length > 1}}" range="{{policies}}" value="{{policyIndex}}" bindchange="selectPolicy" disabled="{{locked || busy}}">
+      <view class="choice">{{policies[policyIndex]}}</view>
+    </picker>
+    <button wx:if="{{nextAfter}}" class="btn btn--outline btn--block mt-12" data-more="{{true}}" bindtap="readPolicies" disabled="{{locked || busy}}">读取更多原保单</button>
+    <view wx:if="{{listLoaded && policies.length === 1}}" class="notice mt-12">本次原列表未提供保单记录；原核减结果仍可按本机保存的原号核对。</view>
+    <view wx:if="{{loaded && !available}}" class="notice notice--warning mt-12">本次原件未提供获权的合同核减依据，旧版缺失或权限不足保持待核。</view>
+    <block wx:if="{{available}}">
+      <text class="small mt-12" selectable="true">{{facts}}</text>
+      <view wx:if="{{blocked}}" class="notice notice--warning mt-12">{{blocked}}</view>
+      <view class="subtitle mt-16">原核减历史</view>
+      <view wx:if="{{!history.length}}" class="muted small mt-8">本版原件未列合同核减记录。</view>
+      <text wx:for="{{history}}" wx:key="id" class="small mt-12" selectable="true">{{item.text}}</text>
+      <block wx:if="{{!blocked && options.length > 1}}">
+        <picker range="{{options}}" value="{{optionIndex}}" bindchange="selectOption" disabled="{{locked || busy || pending || !recoveryReady}}">
+          <view class="choice">{{options[optionIndex]}}</view>
+        </picker>
+        <block wx:if="{{optionIndex > 0}}">
+          <text class="small mt-12" selectable="true">{{optionFacts}}</text>
+          <label for="claim-reduction-amount">本次核减金额</label>
+          <input id="claim-reduction-amount" class="choice" type="digit" value="{{amount}}" data-name="amount" bindinput="field"
+            maxlength="13" placeholder="明确填写本次核减额" disabled="{{locked || busy || pending || !recoveryReady}}" />
+          <label for="claim-reduction-reason">本次办理原因</label>
+          <textarea id="claim-reduction-reason" class="choice" value="{{reason}}" data-name="reason" bindinput="field"
+            maxlength="1000" placeholder="填写本次合同核减的办理原因" disabled="{{locked || busy || pending || !recoveryReady}}"></textarea>
+          <button class="btn btn--primary btn--block mt-12" bindtap="submit" disabled="{{locked || busy || pending || !recoveryReady || !amount || !reason}}">核实原件并登记核减</button>
+        </block>
+      </block>
+      <view wx:if="{{!blocked && options.length === 1}}" class="notice mt-12">本版未提供可办理的合同核减选项。</view>
+    </block>
+    <view class="subtitle mt-16">读取原合同核减结果</view>
+    <view wx:if="{{pending}}" class="notice small mt-12">
+      <text selectable="true">结果待核，仅读取原号 {{pending}}</text>
+      <text selectable="true">原保单记录 {{pendingPolicy}}</text>
+    </view>
+    <input class="choice" value="{{operation}}" data-name="operation" bindinput="field" maxlength="128"
+      placeholder="原合同核减操作号" disabled="{{locked || busy || pending || !recoveryReady}}" />
+    <button class="btn btn--outline btn--block mt-12" bindtap="original" disabled="{{locked || busy || !operation || !recoveryReady}}">核对原核减收据</button>
+    <view class="muted small mt-12">已提交而结果未知、原件变化或读取失联时，保留原号继续查询。当前费用变化不撤销原收据，也不证明原款已退。</view>
+  </block>
+</view>

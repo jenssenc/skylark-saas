@@ -1,5 +1,6 @@
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
+import { RENTAL_ORDER_PAGES } from "../orders/pages";
 import { rentalPersonalMemberLocation } from "./pages";
 import { CorePage, useCorePageHost } from "@rental-os/platform-admin/core";
 import {
@@ -199,6 +200,13 @@ function PersonalMembershipWorkspace({ scope }: { scope: string }) {
     enabled: canView,
   });
   const detailMember = members.data?.find((member) => member.customerId === customerId);
+  const waitlist = RENTAL_ORDER_PAGES.waitlist;
+  const canOpenWaitlist = () => {
+    const current = context.getSession();
+    return currentWorkspaceId && current.currentWorkspaceId === currentWorkspaceId && current.authenticated && current.sessionVerified
+      && current.hasPermission("rental-os:member:view") && current.hasPermission("rental-core:waitlist:view")
+      && host.pages.has(corePageKey("rental", waitlist.id)) && host.canAccess("rental", waitlist.permissions);
+  };
   const memberFilter = useListFilter(members.data, {
     fields: (row) => [row.name, row.email, row.phoneMasked],
     status: (row) => row.membershipStatus,
@@ -842,6 +850,15 @@ function PersonalMembershipWorkspace({ scope }: { scope: string }) {
           actions={
             detailMember && (
               <>
+                {canOpenWaitlist() && (
+                  <Button onClick={() => {
+                    if (!canOpenWaitlist()) return;
+                    const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: waitlist.id });
+                    host.navigate(path + "?" + new URLSearchParams({ customerId: detailMember.customerId }));
+                  }}>
+                    {t("候补清单")}
+                  </Button>
+                )}
                 <Button
                   disabled={!context.components.MemberNameFlow || !canManage || !currentWorkspaceId}
                   onClick={() =>

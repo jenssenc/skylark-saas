@@ -7,18 +7,19 @@ import { RENTAL_REVENUE_CONFIRM, RENTAL_REVENUE_VIEW, type ExtensionRentAttribut
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, Input, ListSection, Modal, Select, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalOrderSessionScope, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; extensionId: string; operationId: string; previewToken: string };
 const pendingLabels = {
+  no_chargeable_overlap: "实际取还与计租时段没有重叠，请核对取还记录和原计租时间",
   original_basis_unverified: "原续租计价依据尚未核实", applied_charge_unverified: "原续租入账依据尚未核实",
   fee_period_unverified: "原续租计租期间尚未核实", line_unlinked: "原报价行尚未关联", net_unresolved: "原租金净额尚未核实",
   resource_unmapped: "当前缺少逐件资源依据", fulfillment_pending: "实际交接尚未完成", term_unverified: "原计租期间尚未核实",
   allocation_unverified: "实际资产区间尚未核实", asset_scope_unavailable: "当前不能读取完整资产范围"
 };
 const statusLabels = { inactive: "原续租尚未生效", awaiting_review: "原核减仍待审核", not_posted: "原续租费用未入账", not_required: "原续租没有租金差额" };
-const inactiveLabels = { pending_payment: "原续租待补款", cancelled: "原续租已取消", expired: "原续租已过期" };
+const inactiveLabels = { pending_payment: "原续租尚未生效", cancelled: "原续租已取消", expired: "原续租已过期" };
 
 export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrder }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;
@@ -56,7 +57,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   useEffect(() => { choose(undefined); setModal(false); setReason(""); setNotice(""); }, [scopeKey, order.id, order.updatedAt]);
   const sources = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-sources", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent(); const value = await api.originalExtensionRentSources(order.id, { signal }); assertCurrent();
       if (signal.aborted || value.orderId !== order.id || value.orderUpdatedAt !== order.updatedAt || value.currency !== order.currency
@@ -66,7 +67,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   });
   const records = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-attributions", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent(); const rows = await api.confirmedExtensionRentAttributions(order.id, { signal }); assertCurrent();
       if (signal.aborted || rows.some(row => row.orderId !== order.id || row.currency !== order.currency)) throw new Error(t("订单范围已变化"));
@@ -75,7 +76,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   });
   const preview = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-preview", scopeKey, order.updatedAt, chosen],
-    enabled: canRead && Boolean(chosen), retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead && Boolean(chosen),
     queryFn: async ({ signal }) => {
       if (!chosen) throw new Error(t("请选择原续租"));
       assertCurrent(); const value = await api.previewExtensionRentAttribution(order.id, chosen, { signal }); assertCurrent();
@@ -104,7 +105,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
     if (fresh?.id === order.id && fresh.updatedAt === order.updatedAt) {
       const results = await Promise.allSettled([sources.refetch({ throwOnError: true }), records.refetch({ throwOnError: true }),
         chosen ? preview.refetch({ throwOnError: true }) : Promise.resolve(),
-        client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "rent-cash", scopeKey] })]);
+        client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "funding", "confirmed-rent-cash", scopeKey] })]);
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
     }

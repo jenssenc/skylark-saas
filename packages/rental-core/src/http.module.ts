@@ -5,6 +5,7 @@ import { RENTAL_HTTP_SERVICE_TOKENS } from "./http-assembly";
 import { Module, type DynamicModule, type FactoryProvider, type ModuleMetadata } from "@nestjs/common";
 import { RentalCoreController } from "./http-core.controller";
 import { RentalBusinessController } from "./http-business.controller";
+import { RentalProviderCallbackController, RENTAL_PROVIDER_CALLBACKS, type RentalProviderCallbacks } from "./http-provider-callback.controller";
 import { WorkspaceCapabilityController } from "./http-workspace-capabilities.controller";
 import { StaffOfflinePaymentController } from "./http-staff-payments.controller";
 import { CategoryGovernanceController } from "./http-category-governance.controller";
@@ -15,6 +16,16 @@ import { EnterpriseReadController } from "./http-enterprise-read.controller";
 import { EnterpriseMerchantController } from "./http-enterprise-merchant.controller";
 import { EnterpriseRentalHandoffMerchantController } from "./http-enterprise-handoff-merchant.controller";
 import { ClientApiController } from "./http-client.controller";
+import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
+import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalForecastController } from "./http-forecast.controller";
+import { RentalForecastAdviceController } from "./http-forecast-advice.controller";
+import { RentalPreventiveController } from "./http-preventive.controller";
+import { ClientDispatchController, RentalDispatchController } from "./http-dispatch.controller";
+import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
+import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
+import { RentalInsuranceController } from "./http-rental-insurance.controller";
+import { RentalInsuranceClaimController } from "./http-insurance-claim.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -34,6 +45,8 @@ import { type RentalFileLedgerHttpApplication, type RentalFileStorageHttpApplica
 
 
 export interface RentalHttpServiceGroups {
+  /** 由同一宿主明确装配。没有渠道验签参加者时原业务仍可用，渠道回执拒绝办理。 */
+  businessCallbacks?: RentalProviderCallbacks;
   rental: rental.RentalHttpApplications;
   enterprise: RentalEnterpriseHttpApplications;
   client: RentalClientHttpApplications;
@@ -71,6 +84,15 @@ export interface RentalHttpRegistration
 
 // 同一原类供旧宿主、完整模块及接口资料消费；应用服务只有宿主供给的一份实例。
 export const RENTAL_HTTP_CONTROLLERS = [
+  RentalProviderCallbackController,
+  RentalForecastController,
+  RentalForecastAdviceController,
+  ClientWaitlistController, RentalWaitlistController,
+  ClientCyclesController, RentalCyclesController,
+  RentalPreventiveController,
+  ClientDispatchController, RentalDispatchController,
+  RentalInspectionClaimsController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController, RentalInsuranceClaimController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -120,6 +142,8 @@ export class RentalHttpModule {
       controllers: RENTAL_HTTP_CONTROLLERS,
       providers: [
         { provide: APPLICATIONS, inject: options.inject, useFactory: options.useFactory },
+        { provide: RENTAL_PROVIDER_CALLBACKS, inject: [APPLICATIONS],
+          useFactory: (applications: RentalHttpServiceGroups) => applications.businessCallbacks ?? Object.freeze({}) },
         ...applicationProviders,
         CategoryGovernancePreviewGuard,
       ],
@@ -129,11 +153,19 @@ export class RentalHttpModule {
 }
 
 export {
+  RentalForecastController,
+  RentalForecastAdviceController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
   WorkspaceCapabilityController, FilesController, AssetControlEvidenceController, AcquisitionEvidenceController, StaffUploadsController, StaffOfflinePaymentController,
-  ClientApiController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
+  ClientApiController, ClientWaitlistController, RentalWaitlistController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
+  ClientCyclesController, RentalCyclesController,
+  RentalPreventiveController,
+  ClientDispatchController, RentalDispatchController,
+  RentalInspectionClaimsController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController, RentalInsuranceClaimController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";
+export { PROVIDER_CALLBACK_LIMIT, rentalProviderCallbackRoute } from "./provider-callback-route";

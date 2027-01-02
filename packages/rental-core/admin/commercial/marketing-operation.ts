@@ -5,6 +5,9 @@ import type { RentalMarketingPlan, RentalMarketingPlanEvent, RentalMarketingPric
 import type { RentalCommercialPageContext } from "./page-context";
 
 export type MarketingAction = RentalMarketingPlanEvent["action"] | "change_policy";
+type MarketingContext = Pick<RentalCommercialPageContext, "scopeKey" | "currentScopeKey" | "operationScope"> & {
+  api: Pick<RentalCommercialPageContext["api"], "marketingPlanOperation" | "marketingPricingPolicyOperation">;
+};
 export interface MarketingOperationReference {
   version: 1; scope: string; operationId: string; action: MarketingAction; planId?: string; expectedRevision: number;
 }
@@ -34,7 +37,7 @@ export function isMarketingWriteRejected(error: unknown, reference: MarketingOpe
     && response.data?.code === "rental_marketing_write_rejected" && response.data.operationId === reference.operationId);
 }
 
-export function useMarketingOperation(context: RentalCommercialPageContext, assertRead: () => void) {
+export function useMarketingOperation(context: MarketingContext, assertRead: () => void) {
   const scope = marketingOperationScope(context.operationScope), key = `rental.marketing-operation.v1:${scope}`;
   const live = useRef({ active: true, scope, context, assertRead });
   live.current = { ...live.current, scope, context, assertRead };
@@ -73,11 +76,13 @@ export function useMarketingOperation(context: RentalCommercialPageContext, asse
   };
   const run = async <Result extends RentalMarketingPlan | RentalMarketingPricingPolicy>(
     action: MarketingAction, planId: string | undefined, expectedRevision: number,
-    assertWrite: () => void, send: (operationId: string) => Promise<Result>
+    assertWrite: () => void, send: (operationId: string) => Promise<Result>, preparedOperationId?: string
   ): Promise<Result> => locked(async () => {
     assertWrite();
     if (readMarketingOperation(window.localStorage, scope)) throw new Error("请先核对原营销操作结果");
-    const reference: MarketingOperationReference = { version: 1, scope, operationId: crypto.randomUUID(), action, planId, expectedRevision };
+    const operationId = preparedOperationId ?? crypto.randomUUID();
+    if (!validId(operationId) || operationId.length > 128) throw new Error("原营销操作引用不可读取，请保留原引用核对");
+    const reference: MarketingOperationReference = { version: 1, scope, operationId, action, planId, expectedRevision };
     const text = JSON.stringify(reference);
     window.localStorage.setItem(key, text);
     if (window.localStorage.getItem(key) !== text) throw new Error("原营销操作引用未可靠保存，未发送命令");

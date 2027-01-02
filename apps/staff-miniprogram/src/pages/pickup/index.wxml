@@ -2,6 +2,15 @@
 <view class="screen {{themeClass}}"><nav-bar title="{{pickupLabel}}登记"></nav-bar>
   <state-view wx:if="{{view.status !== 'ready'}}" state="{{view.status}}" title="{{view.title}}" message="{{view.message}}" actionText="{{view.actionText}}" bind:action="onViewAction"></state-view>
   <block wx:else>
+    <view wx:if="{{carrierShipping}}" class="section section--tight"><view class="card">
+      <view class="subtitle">核对客户实际签收</view>
+      <view class="muted small mt-8">按原签收凭据填写实际时点，并按原交接要求留证。发运和物流状态不能代替签收。</view>
+      <label class="form-row"><view class="form-row__label">实际签收时间 *</view>
+        <input class="form-row__input" aria-label="客户实际签收时间，包含时区" value="{{carrierActualAt}}" maxlength="40"
+          placeholder="例如 2027-01-02T10:30:00+08:00" bindinput="onCarrierActualAt"
+          disabled="{{busy || uploading || signaturePending || fulfillmentPending || fulfillmentUnavailable}}" />
+      </label>
+    </view></view>
     <view class="handover-steps"><view class="handover-step handover-step--active"><text>1</text><view>{{pickupLabel}}登记</view></view><view class="handover-step"><text>2</text><view>{{itemLabel}}检查</view></view><view class="handover-step"><text>3</text><view>确认交付</view></view><view class="handover-step"><text>4</text><view>完成</view></view></view>
     <view class="section"><view class="card pickup-summary"><view class="kv"><text class="kv__label">订单编号</text><text class="kv__value">#{{orderNo}}</text></view><view class="kv"><text class="kv__label">客户名称</text><text class="kv__value">{{customer}} {{phone}}</text></view><view class="kv"><text class="kv__label">租赁时间</text><text class="kv__value">{{period}}</text></view><view class="kv"><text class="kv__label">{{pickupLabel}}地点</text><text class="kv__value">{{location}}</text></view><view wx:if="{{hasDeliveryAddress}}" class="kv"><text class="kv__label">收货人</text><text class="kv__value">{{deliveryRecipient}} {{deliveryPhone}}</text></view><view wx:if="{{hasDeliveryAddress}}" class="kv"><text class="kv__label">{{deliveryLabel}}地址</text><text class="kv__value">{{deliveryAddressText}}</text></view></view></view>
     <view class="section section--tight"><view class="card">
@@ -20,7 +29,7 @@
       <view class="section-title">交接门禁</view>
       <view class="muted small mt-4">以下为提交前的门禁核对，最终由服务端在提交时校验。</view>
       <view class="gate" wx:for="{{gates}}" wx:for-item="gate" wx:key="key"><view class="grow"><view class="body">{{gate.label}}</view><view wx:if="{{gate.hint}}" class="muted small">{{gate.hint}}</view></view><status-tag label="{{gate.status}}" tone="{{gate.tone}}" small="{{true}}"></status-tag></view>
-      <view class="gate"><view class="grow"><view class="body">交接确认</view><view class="muted small">客户现场签字完成即视为交接确认。</view></view><status-tag label="{{signatureFileAssetId ? '已确认' : signatureDrawn ? '已签字' : '待签字'}}" tone="{{signatureFileAssetId ? 'success' : signatureDrawn ? 'info' : 'warning'}}" small="{{true}}"></status-tag></view>
+      <view class="gate"><view class="grow"><view class="body">现场签字</view><view class="muted small">签字后仍须确认提交，交接结果以原收据为准。</view></view><status-tag label="{{signatureFileAssetId ? '已上传' : signatureDrawn ? '已签字' : '待签字'}}" tone="{{signatureFileAssetId || signatureDrawn ? 'info' : 'warning'}}" small="{{true}}"></status-tag></view>
     </view></view>
     <view wx:if="{{error}}" class="section small" style="color:var(--danger)">{{error}}</view>
     <view class="bottom-bar"><button class="btn btn--primary btn--block" loading="{{busy}}" disabled="{{busy || uploading || fulfillmentPending || fulfillmentUnavailable}}" bindtap="onSubmit">确认{{pickupLabel}}并交付</button></view>

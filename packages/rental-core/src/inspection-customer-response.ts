@@ -19,6 +19,45 @@ export function validateInspectionCustomerResponse(input: InspectionCustomerResp
   return undefined;
 }
 
+type ReviewStep = { fromAmount: number; toAmount: number; adjustedAt: string; reason: string;
+  paymentReview?: { responseCount: number; receiptKey: string } | null };
+type Answer = { decision: InspectionCustomerResponseDecision; respondedAt: string; reason: string };
+
+/** 申诉复核消费上一轮的异议。实赔可能发生在已确认或尚未回应时，沿原核减记录中的
+ * 回应条数切分轮次，同毫秒也不把历史确认套到新金额。返回每次回应实际看到的复核序号。 */
+export function inspectionResponseRounds(history: readonly Answer[], changes: readonly ReviewStep[],
+  current: number, since: number) {
+  let position = 0;
+  const before: number[] = [], seen = new Set<string>();
+  let amount = changes[0]?.fromAmount ?? current;
+  let last: Answer | undefined;
+  for (let index = 0; index <= changes.length; index++) {
+    const change = changes[index], review = change?.paymentReview;
+    const end = !change ? history.length : review ? review.responseCount : position + 1;
+    if (!Number.isSafeInteger(end) || end < position || end > history.length) return;
+    last = undefined;
+    while (position < end) {
+      const answer = history[position++], responded = Date.parse(answer.respondedAt);
+      if (!Number.isFinite(responded) || responded < since || !answer.reason.trim()
+        || validateInspectionCustomerResponse({ reviewStatus: "approved", approvedChargeAmount: amount,
+          currentStatus: last?.decision, decision: answer.decision })) return;
+      before.push(index);
+      last = answer; since = responded;
+    }
+    if (!change) break;
+    const at = Date.parse(change.adjustedAt);
+    if (!Number.isFinite(at) || at < since || !change.reason.trim() || change.fromAmount <= 0
+      || change.fromAmount !== amount || change.toAmount < 0 || change.toAmount === amount) return;
+    if (review) {
+      if (change.toAmount >= amount || !/^[a-f0-9]{64}$/.test(review.receiptKey) || seen.has(review.receiptKey)) return;
+      seen.add(review.receiptKey);
+    } else if (last?.decision !== "disputed") return;
+    since = at; amount = change.toAmount;
+  }
+  if (amount !== current) return;
+  return { before, last };
+}
+
 /** 所有结算入口共用，缺失客户响应不能被当成客户已经确认。 */
 export function inspectionClosureError(rows: Array<{ exceptions: unknown }>): string | undefined {
   for (const row of rows) {

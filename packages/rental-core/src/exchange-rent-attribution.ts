@@ -5,7 +5,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import type { ExchangeRentAdjustment } from "./exchange-rent-adjustment";
 import { ASSET_RENT_PENDING, type AssetRentPreview } from "./order-asset-rent";
-import { confirmedRentSchema, rentOperationId } from "./order-rent-confirmation";
+import { serialRentShare, rentOperationId } from "./order-rent-confirmation";
 import { sumMoney } from "./money";
 
 export const EXCHANGE_RENT_METHOD = "applied-exchange-possession-ms-v1";
@@ -13,7 +13,7 @@ const instant = z.string().datetime({ offset: true });
 const token = z.string().regex(/^[0-9a-f]{64}$/u);
 const signedMoney = z.number().min(-9_999_999_999.99).max(9_999_999_999.99)
   .refine(value => Math.round(value * 100) / 100 === value);
-const frozenShare = confirmedRentSchema.innerType().shape.assets.element;
+const frozenShare = serialRentShare;
 export const EXCHANGE_ATTRIBUTION_PENDING = [
   "original_basis_unverified", "applied_charge_unverified", "mixed_review_unallocated", "fee_period_unverified",
   ...ASSET_RENT_PENDING

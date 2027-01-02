@@ -1,3 +1,4 @@
+.ledger-tabs { flex-wrap: wrap; row-gap: 12rpx; }
 .ledger-entry { display: flex; align-items: flex-start; gap: 12rpx; padding: 0 0 24rpx; position: relative; }
 .ledger-entry::before { content: ""; position: absolute; left: 143rpx; top: 20rpx; bottom: -6rpx; width: 2rpx; background: var(--line); }
 .ledger-entry:last-child::before { display: none; }

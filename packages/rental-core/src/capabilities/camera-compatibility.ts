@@ -82,6 +82,97 @@ function refMatches(ref: RentalCompatibilityEntityRef, line: RentalCapabilityEqu
   return Boolean(ref.field && ref.value) && str((line.attributes as Attr)[ref.field!]) === ref.value;
 }
 
+// 存储和接口按机身指向附件登记，卡口、充电器和适配机型按附件指向主件登记。
+function matchesAccessoryPair(row: RentalCompatibilityRelation, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, match: typeof refMatches) {
+  if (row.relationType === "storage_support" || row.relationType === "port_support")
+    return match(row.source, parent) && match(row.target, accessory);
+  return match(row.source, accessory) && match(row.target, parent);
+}
+
+/** 只决定是否继续查单件。目录阶段没有单件号，不能直接据此承诺可交付。 */
+export function cameraAccessoryNeedsUnit(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine): boolean {
+  // 已登记的单件卡口覆盖只能在选定可排机身后核实；缺画幅依据仍不能靠卡口放行。
+  if (parent.inventoryMode === "serialized" && parent.attributes.role === "body" && accessory.attributes.role === "lens"
+    && str(accessory.attributes.mount) && str(accessory.attributes.coversFormat) && str(parent.attributes.sensorFormat)) return true;
+  const possible = (ref: RentalCompatibilityEntityRef, line: RentalCapabilityEquipmentLine) => ref.kind === "asset"
+    ? !!ref.id && line.inventoryMode === "serialized" : refMatches(ref, line);
+  return relationsOf(config).some(row => row.outcome === "allow" && row.relationType !== "equipment_target"
+    && (row.source.kind === "asset" || row.target.kind === "asset") && matchesAccessoryPair(row, accessory, parent, possible));
+}
+
+/** 候补配对沿用原规则。单件覆盖可能改变卡口，缺适配依据的边不能配货，也不能当作已证冲突。 */
+export function cameraAccessoryEvidence(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean | undefined {
+  const relations = relationsOf(config);
+  const matches = relations.filter(row => matchesAccessoryPair(row, accessory, parent, refMatches));
+  if (matches.some(row => row.outcome !== "allow")) return false;
+  // 兼容关系与配对目标是两项事实。同单已点名另一台同类主件时，通用卡口不能替代指定配对。
+  if (equipment && !matches.some(row => row.relationType === "equipment_target")
+    && relations.some(row => row.relationType === "equipment_target" && row.outcome !== "block"
+      && refMatches(row.source, accessory) && equipment.some(other => other.attributes.role === parent.attributes.role
+        && refMatches(row.target, other)))) return false;
+  const body = parent.attributes, item = accessory.attributes;
+  // 与原整单电池规则共用型号事实。另一行带了正确型号，不能替这块指定给父行的电池作证。
+  if (item.role === "battery" && body.role === "body" && str(body.batteryModel))
+    return str(item.batteryModel) ? item.batteryModel === body.batteryModel : undefined;
+  if (matches.some(row => row.relationType === "model_fit")) return true;
+  if (item.role === "lens" && body.role === "body") {
+    const mount = str(body.assetMountOverride) ?? str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
+    const knownFormat = format && covers && Object.hasOwn(FORMAT_RANK, format) && Object.hasOwn(FORMAT_RANK, covers);
+    if (knownFormat && FORMAT_RANK[covers] < FORMAT_RANK[format]) return false;
+    if (!mount) return undefined;
+    if (item.mount !== mount && !matches.some(row => row.relationType === "mount_adapter")) {
+      const pair = ([bodyMount, lensMount]: readonly [string, string]) => mount === bodyMount && item.mount === lensMount;
+      if (HARD_INCOMPATIBLE_MOUNTS.some(pair) || ADAPTABLE_MOUNTS.some(pair)) return false;
+      return undefined;
+    }
+    return knownFormat ? true : undefined;
+  }
+  if (matches.some(row => row.relationType === "battery_support" || row.relationType === "storage_support"
+    || row.relationType === "port_support")) return true;
+  // 散租同单的其他用途器材不能替指定配对提供待核依据。
+  return cameraAccessoryNeedsUnit(config, accessory, parent) ? undefined : false;
+}
+
+/** 只有已证适配才可入选。缺证与不适配均不授权。 */
+export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean {
+  return cameraAccessoryEvidence(config, accessory, parent, equipment) === true;
+}
+
+/** 替换主件与替换附件沿同一适配方向核对；机身须作为配对目标。指定父行仍用 cameraAccessoryFits。 */
+export function cameraCompanionEvidence(config: RentalCapabilityConfig, selected: RentalCapabilityEquipmentLine,
+  companion: RentalCapabilityEquipmentLine, equipment: readonly RentalCapabilityEquipmentLine[]) {
+  return selected.attributes.role === "body"
+    ? cameraAccessoryEvidence(config, companion, selected, equipment)
+    : cameraAccessoryEvidence(config, selected, companion, equipment);
+}
+
+export function cameraCompanionFits(config: RentalCapabilityConfig, selected: RentalCapabilityEquipmentLine,
+  companion: RentalCapabilityEquipmentLine, equipment: readonly RentalCapabilityEquipmentLine[]): boolean {
+  return cameraCompanionEvidence(config, selected, companion, equipment) === true;
+}
+
+/** 候补先核实际件数和父附件关系，再按等价型号交回原整单规则。规则点名的单件与改装属性分别保留。 */
+export function cameraEquipmentForReview(equipment: readonly RentalCapabilityEquipmentLine[], config: RentalCapabilityConfig) {
+  const explicit = new Set<string>();
+  for (const relation of relationsOf(config)) for (const ref of [relation.source, relation.target]) {
+    if (ref.kind === "asset" && ref.id) explicit.add(ref.id);
+  }
+  const groups = new Map<string, RentalCapabilityEquipmentLine>();
+  for (const line of equipment) {
+    const assetId = line.assetId && explicit.has(line.assetId) ? line.assetId : undefined;
+    const attributes = Object.entries(line.attributes).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const key = JSON.stringify([line.itemGroupId, assetId, attributes]);
+    const previous = groups.get(key);
+    if (previous) previous.quantity += line.quantity;
+    else groups.set(key, { ...line, assetId });
+  }
+  return [...groups.values()];
+}
+
 function related(
   relations: RentalCompatibilityRelation[],
   relationType: RentalCompatibilityRelation["relationType"],

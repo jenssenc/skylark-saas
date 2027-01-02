@@ -1,0 +1,8 @@
+.maintenance { padding-bottom: calc(56rpx + env(safe-area-inset-bottom)); }
+.maintenance .card, .maintenance .notice { min-width: 0; margin-top: 22rpx; overflow-wrap: anywhere; }
+.maintenance text { display: block; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.maintenance .entry { margin-top: 20rpx; border-top: 1rpx solid var(--line); padding-top: 20rpx; }
+.maintenance .btn, .maintenance .note { margin-top: 16rpx; white-space: normal; }
+.maintenance .choice { box-sizing: border-box; width: 100%; min-height: 80rpx; padding: 16rpx; margin-top: 16rpx; border: 1rpx solid var(--line); border-radius: 14rpx; }
+.maintenance .actions { display: flex; gap: 16rpx; align-items: center; }
+.maintenance .actions .btn, .maintenance .actions picker, .maintenance .actions input { min-width: 0; flex: 1; }

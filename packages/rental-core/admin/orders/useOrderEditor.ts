@@ -61,6 +61,11 @@ export function useOrderEditor<Values>({ form, identity, onSave, disabled = fals
     // 请求已经派发时保留这一编辑对象，原响应不能关闭后来重开的表单。
     if (!submission.current) return close();
   };
+  // 按钮和回车共用失败反馈。字段错误由原表单定位，过期代次不得向下一份表单报错。
+  const onActionError = (error: unknown) => {
+    if (!isCurrent(key) || error && typeof error === "object" && ("errorFields" in error || "name" in error && error.name === "AbortError")) return;
+    onError?.(error);
+  };
   const formProps: Pick<FormProps<Values>, "onValuesChange" | "onSubmitCapture"> = {
     onValuesChange: core.formProps.onValuesChange,
     onSubmitCapture: event => {
@@ -71,11 +76,8 @@ export function useOrderEditor<Values>({ form, identity, onSave, disabled = fals
         const pending = submission.current;
         const request = submit(values);
         if (pending?.request !== request) return request;
-      }).catch(error => {
-        if (isCurrent(key) && !(error && typeof error === "object" && ("errorFields" in error || "name" in error && error.name === "AbortError")))
-          onError?.(error);
-      });
+      }).catch(onActionError);
     }
   };
-  return { ...core, key, isCurrent, submit, validate, confirm, dismiss, formProps };
+  return { ...core, key, isCurrent, submit, validate, confirm, dismiss, onActionError, formProps };
 }

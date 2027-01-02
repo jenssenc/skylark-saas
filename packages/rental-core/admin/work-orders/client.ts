@@ -7,6 +7,7 @@ import type {
   AssignRentalWorkOrderRequest,
   CancelRentalWorkOrderRequest,
   CreateRentalWorkOrderRequest,
+  RentalCleaningAction, RentalCleaningCommand, RentalCleaningReceipt,
   RentalWorkOrderAsset,
   RentalStockDisposition,
   RentalWorkOrder,
@@ -36,6 +37,12 @@ export function createRentalWorkOrderApi(request: AdminRuntime["request"]) {
     workOrders: (status?: string, options: ReadOptions = {}) => request<RentalWorkOrder[]>("/rental/v1/work-orders", { ...options, params: { status } }),
     workOrderAssignees: (locationId?: string, options: ReadOptions = {}) => request<RentalWorkOrderAssignee[]>("/rental/v1/work-order-assignees", { ...options, params: { locationId } }),
     workOrderHistory: (id: string, options?: ReadOptions) => request<RentalWorkOrderHistoryEntry[]>(`/rental/v1/work-orders/${id}/history`, options),
+    cleaningCommand: (id: string, action: RentalCleaningAction, data: RentalCleaningCommand) =>
+      request<RentalCleaningReceipt>(`/rental/v1/work-orders/${encodeURIComponent(id)}/cleaning/${action}`,
+        { method: "post", data, retryAuthentication: false }),
+    cleaningReceipt: (id: string, action: RentalCleaningAction, operationId: string) =>
+      request<RentalCleaningReceipt>(`/rental/v1/work-orders/${encodeURIComponent(id)}/cleaning/operations/${encodeURIComponent(operationId)}`,
+        { params: { action }, retryAuthentication: false }),
     createWorkOrder: (data: CreateRentalWorkOrderRequest) => request<RentalWorkOrder>("/rental/v1/work-orders", {
       method: "post", data, ...(data.assetId ? { retryAuthentication: false } : {})
     }),

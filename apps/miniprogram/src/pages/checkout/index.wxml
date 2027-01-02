@@ -300,6 +300,8 @@
           </checkbox-group>
         </view>
         <view wx:if="{{formError}}" class="notice notice--danger mt-8">{{formError}}</view>
+        <button wx:if="{{!locked && !enterprisePending && !enterpriseBusy && quote.membershipSnapshot.bookingIdentity !== 'enterprise_employee'}}"
+          class="btn btn--secondary btn--block mt-16" bindtap="onWaitlist" disabled="{{submitting}}">带入整单查货或登记候补</button>
         <button wx:if="{{quote.membershipSnapshot.bookingIdentity === 'enterprise_employee'}}" class="btn btn--secondary mt-12"
           disabled="{{enterprisePending || enterpriseBusy || submitting || !agreed || quoteExpired || (quote.membershipSnapshot.enterpriseContractAndPayer && quote.membershipSnapshot.enterpriseBasis.approvalMode === 'per_order' && enterpriseApproval.state !== 'approved')}}"
           bindtap="onDelegateEnterpriseOrder">确认并委托商户代办</button>

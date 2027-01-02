@@ -1,0 +1,253 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<template name="candidate-comparison">
+  <view class="comparison-title">选前试算</view>
+  <view wx:if="{{comparison.prices.length}}">
+    <view wx:for="{{comparison.prices}}" wx:for-item="price" wx:key="label" class="comparison-term">
+      <view class="strong">{{price.label}}</view><text selectable="true">{{price.value}}</text>
+    </view>
+  </view>
+  <view wx:else class="note">未提供结构化选前试算金额，费用沿原说明及正式重报价核对。</view>
+  <view class="note">候选有效期至 {{comparison.expires}} · {{comparison.zone}}</view>
+  <view class="note">选择方案后须核对正式重报价及其有效期。查货不锁库存。</view>
+  <view class="comparison-title">逐行拆配核对</view>
+  <view class="note">{{comparison.allocationNote}}</view>
+  <view wx:for="{{comparison.allocations}}" wx:for-item="allocation" wx:key="id" class="comparison-term">
+    <view class="strong">{{allocation.title}} · 原数量 {{allocation.before}}</view>
+    <text class="note" selectable="true">原行编号 · {{allocation.lineId}}</text>
+    <text wx:if="{{allocation.parent}}" class="note" selectable="true">附件所属行 · {{allocation.parent}}</text>
+    <view class="note">已选型号及数量 · {{allocation.after}}</view>
+    <view wx:if="{{allocation.parent}}" class="note">父行已选型号及数量 · {{allocation.parentAfter}}</view>
+  </view>
+  <view class="comparison-title">按型号核对数量</view>
+  <view class="comparison-quantities comparison-header"><view>商品</view><view>原需求</view><view>本方案</view></view>
+  <view wx:for="{{comparison.quantities}}" wx:for-item="quantity" wx:key="id" class="comparison-quantities">
+    <view>{{quantity.name}}</view><view>{{quantity.before}}</view><view>{{quantity.after}}</view>
+  </view>
+  <view wx:if="{{comparison.serviceNote}}" class="note">{{comparison.serviceNote}}</view>
+  <view class="comparison-title">取还与服务安排 · {{comparison.zone}}</view>
+  <view wx:for="{{comparison.terms}}" wx:for-item="term" wx:key="label" class="comparison-term">
+    <view class="strong">{{term.label}}{{term.changed ? ' · 有变化' : ''}}</view>
+    <view class="note">原需求 · {{term.before}}</view><view class="note">本方案 · {{term.after}}</view>
+  </view>
+  <view class="comparison-title">原清单、硬条件与允许替代</view>
+  <view wx:for="{{comparison.restrictions}}" wx:for-item="restriction" wx:key="*this" class="note">{{restriction}}</view>
+  <view wx:for="{{comparison.requirements}}" wx:for-item="condition" wx:key="id" class="comparison-term">
+    <view>{{condition.title}}</view><text class="note">{{condition.text}}</text>
+  </view>
+  <view class="comparison-title">服务端试算与差异</view><text class="note">{{comparison.differences}}</text>
+  <view class="comparison-title">可租与兼容依据</view><text class="note">{{comparison.basis}}</text>
+</template>
+<view class="screen screen--flat waitlist {{themeClass}}">
+  <nav-bar title="我的候补"></nav-bar>
+  <view class="section">
+    <view class="actions">
+      <button wx:if="{{repeatOrder}}" class="btn" data-view="source-order" bindtap="onNavigate" disabled="{{busy || loading}}">返回原订单</button>
+      <button wx:if="{{instantQuoteId && !quote && mode !== 'instant'}}" class="btn" bindtap="onOriginalInstant" disabled="{{busy || loading}}">返回原选择</button>
+      <button class="btn" bindtap="onNavigate" disabled="{{busy}}">候补清单</button>
+      <button wx:if="{{!catalogMissing}}" class="btn btn--primary" data-view="new" bindtap="onNavigate" disabled="{{busy || loading}}">整单找货</button>
+      <button class="btn" data-view="grants" bindtap="onNavigate" disabled="{{busy}}">员工委托</button>
+    </view>
+    <view wx:if="{{quote}}" class="note">所属服务 · {{serviceName}}</view>
+    <block wx:elif="{{mode === 'list' || mode === 'denied'}}">
+      <picker wx:if="{{workspaces.length > 1}}" class="field" range="{{workspaces}}" range-key="name" value="{{serviceIndex}}"
+        disabled="{{busy || pending || loading}}" bindchange="onChooseService">所属服务 · {{serviceName}}　切换</picker>
+      <view wx:elif="{{serviceName}}" class="note">所属服务 · {{serviceName}}</view>
+      <button wx:if="{{serviceName}}" class="btn btn--small" bindtap="onRefreshServices" disabled="{{busy || pending || loading}}">刷新服务列表</button>
+    </block>
+    <view wx:elif="{{serviceName}}" class="note">所属服务 · {{serviceName}}</view>
+    <view wx:if="{{zone}}" class="note">营业时区 · {{zone}}</view>
+    <view wx:if="{{catalogMissing && !error}}" class="notice">当前服务目录暂不可用，原候补按商品和地点编号显示。
+      <button class="btn mt-8" bindtap="onRetryRead" disabled="{{busy || loading || quote}}">重新读取</button>
+    </view>
+    <view wx:if="{{error}}" class="notice notice--danger">{{error}}
+      <button wx:if="{{mode === 'denied' || mode === 'list' && !quote}}" class="btn mt-16" bindtap="onRetryRead" disabled="{{busy || loading}}">重新读取</button>
+    </view>
+    <view wx:if="{{note}}" class="notice">{{note}}</view>
+    <view wx:if="{{deadlineReached}}" class="notice">候补已到截止时间，请重新读取原候补。
+      <button class="btn mt-8" bindtap="onRetryRead" disabled="{{busy || loading}}">重新读取</button>
+    </view>
+    <view wx:if="{{outcome}}" class="card">
+      <text selectable="true">{{outcome}}</text>
+      <button wx:if="{{outcomeIntent}}" class="btn mt-16" data-intent="{{outcomeIntent}}" bindtap="onNavigate" disabled="{{busy || loading}}">查看原候补</button>
+      <button wx:elif="{{outcomeGrant}}" class="btn mt-16" data-view="grants" bindtap="onNavigate" disabled="{{busy || loading}}">查看本人委托</button>
+    </view>
+    <view wx:if="{{pending}}" class="card">
+      <view class="strong">{{pendingOrder ? '订单已成立，候补关联待补齐' : '结果待核'}}</view>
+      <text class="note" selectable="true">原操作号 · {{pending}}</text>
+      <button wx:if="{{pendingOrder}}" class="btn mt-16" bindtap="onNavigate" disabled="{{busy || loading}}" data-view="pending-order">查看原订单</button>
+      <button class="btn mt-16" bindtap="onRecover" disabled="{{busy || loading}}">{{pendingOrder ? '核对候补关联' : '核对原操作'}}</button>
+    </view>
+    <button wx:if="{{opportunity && mode === 'list' && !quote}}" class="btn" data-id="{{opportunity}}" bindtap="onOpen" disabled="{{loading || busy || pending}}">从提醒打开最新候补</button>
+    <state-view wx:if="{{loading}}" state="loading" title="正在读取"></state-view>
+    <view wx:elif="{{orderRecovery}}" class="card">
+      <text class="note" selectable="true">{{orderRecovery}}</text>
+      <button wx:if="{{recoveryOrder}}" class="btn mt-8" bindtap="onRecoveryOrder" disabled="{{busy}}">查看原订单</button>
+      <button class="btn mt-8" bindtap="onReadOriginalOrder" disabled="{{busy}}">重新核对原结果</button>
+      <button wx:if="{{!pending}}" class="btn mt-8" bindtap="onRetryRead" disabled="{{busy || loading}}">重新读取原选择</button>
+    </view>
+    <view wx:elif="{{quote}}" class="card">
+      <view class="strong">本次正式报价</view>
+      <text selectable="true">{{quote}}</text>
+      <template wx:if="{{quoteComparison}}" is="candidate-comparison" data="{{comparison: quoteComparison}}" />
+      <view class="note">请先核对本方案的型号、数量、取还和硬条件，再确认下单。实际可租性和资格仍按原建单复核。</view>
+      <view class="actions">
+        <button class="btn" disabled="{{busy || pending}}" bindtap="onBackToDemand">返回原清单</button>
+        <button wx:if="{{quoteReady}}" class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onOrder">核对并确认下单</button>
+        <button wx:else class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onReloadQuote">重新核对原报价</button>
+      </view>
+    </view>
+    <view wx:elif="{{mode === 'switch'}}" class="card">
+      <view class="note">{{switchingProduct ? '找货前请切换至商品所属服务，切换后将重新核对商品和租赁选项。' : '切换服务后，将重新核对本人权限并读取对应的候补或委托。'}}</view>
+      <button class="btn btn--primary mt-16" disabled="{{busy}}" bindtap="onSwitchService">切换至{{switchTo}}</button>
+    </view>
+    <view wx:elif="{{mode === 'instant'}}" class="card">
+      <view class="strong">当次找货原选择</view>
+      <text class="note" selectable="true">{{instantFacts}}</text>
+      <view class="actions">
+        <button class="btn" disabled="{{busy || loading}}" bindtap="onRetryRead">重新核对原结果</button>
+        <button wx:if="{{repeatQuote}}" class="btn btn--primary" disabled="{{busy || pending || loading}}" bindtap="onRepeatInstant">按原清单重新找货</button>
+      </view>
+    </view>
+    <block wx:elif="{{mode === 'list'}}">
+      <view wx:if="{{!rows.length && !error}}" class="card">还没有候补。整单查货后可选择登记，查货不会锁库存。</view>
+      <view wx:for="{{rows}}" wx:key="id" class="card" bindtap="onNavigate" data-intent="{{item.id}}" hover-class="btn-hover">
+        <view class="strong">{{item.title}}</view><view class="note">{{item.summary}}</view><view class="pill">{{item.status}}</view>
+      </view>
+      <view class="actions"><button wx:if="{{page > 1}}" class="btn" bindtap="onNavigate" data-page="{{page - 1}}">上一页</button>
+        <button wx:if="{{more}}" class="btn" bindtap="onNavigate" data-page="{{page + 1}}">下一页</button></view>
+    </block>
+    <block wx:elif="{{mode === 'detail'}}">
+      <view class="card"><view class="strong">候补详情 · 修订 {{detail.revision}}</view><text class="note">{{summary}}</text>
+        <text class="note" selectable="true">候补编号 · {{detail.intentId}}</text>
+        <text class="note" wx:if="{{quoteStatus && !quote}}" selectable="true">报价阶段 · {{quoteStatus}}</text>
+        <block wx:if="{{detail.orderState !== 'unknown' && quoteStatus && detail.quoteId && detail.quoteExpiresAt && !quote}}">
+          <button class="btn mt-8" bindtap="onPastQuote" disabled="{{busy}}">{{pastQuote ? '收起原报价' : '查看原报价'}}</button>
+          <text class="note" wx:if="{{pastQuote}}" selectable="true">{{pastQuote}}</text>
+        </block>
+        <button wx:if="{{canResumeQuote && !quote}}"
+          class="btn btn--primary mt-16" bindtap="onResumeQuote" disabled="{{busy || pending}}">继续核对本次报价</button>
+        <view class="notice" wx:if="{{detail.associationPending && !pendingOrder}}">订单已成立，候补关联待补齐，请核对原订单。
+          <button class="btn mt-8" bindtap="load" disabled="{{busy}}">刷新候补</button>
+        </view>
+        <text class="note" wx:if="{{linkedOrder}}">{{linkedOrder}}</text>
+        <view class="note" wx:if="{{!catalogMissing && editable && detail.status === 'active' && !pending}}">原候补仍在排队。机会过期或库存变化后，可在这里重新核对整单。</view>
+        <view class="note" wx:if="{{editable}}">候补不锁库存，提交订单时会再次核对整单可用性。</view>
+        <view wx:if="{{editable}}" class="actions">
+          <button wx:if="{{!catalogMissing && detail.status === 'active'}}" class="btn btn--primary" bindtap="search" disabled="{{busy || pending}}">立即查货</button>
+          <button wx:if="{{!catalogMissing}}" class="btn" bindtap="onEdit" disabled="{{busy || pending}}">编辑与提醒</button>
+          <button class="btn" wx:if="{{detail.fields.consent.sms}}" bindtap="onWithdrawAlerts" disabled="{{busy || pending}}">停止到货短信</button>
+          <button wx:if="{{!catalogMissing || detail.status === 'active'}}" class="btn" bindtap="onControl" disabled="{{busy || pending}}" data-action="{{detail.status === 'paused' ? 'resume' : 'pause'}}">{{detail.status === 'paused' ? '恢复' : '暂停'}}</button>
+          <button class="btn" bindtap="onControl" disabled="{{busy || pending}}" data-action="cancel">取消候补</button>
+        </view>
+        <button wx:if="{{repeatable}}" class="btn mt-16"
+          disabled="{{busy || pending}}" bindtap="onNavigate" data-view="again" data-intent="{{detail.intentId}}">按原清单重新找货</button>
+        <button wx:if="{{detail.orderState !== 'unknown' && detail.orderId && detail.orderId !== pendingOrder}}" class="btn mt-16" bindtap="onNavigate" disabled="{{busy || loading}}" data-view="order">{{returnToOrder ? '返回原订单' : '查看原订单'}}</button>
+      </view>
+      <view wx:if="{{opportunities.length}}" class="card"><view class="strong">通知履历</view>
+        <view wx:for="{{opportunities}}" wx:key="id" class="line">{{item.text}}
+          <button wx:if="{{item.open}}" class="btn mt-8" data-id="{{item.id}}" bindtap="onOpen" disabled="{{busy || pending}}">打开最新候补</button>
+        </view></view>
+      <view class="card"><view class="strong">修订履历</view><view wx:for="{{history}}" wx:key="*this" class="note">{{item}}</view></view>
+      <view class="actions" wx:if="{{page > 1 || more}}">
+        <button wx:if="{{page > 1}}" class="btn" bindtap="onNavigate" data-intent="{{detail.intentId}}" data-page="{{page - 1}}" disabled="{{busy}}">上一页</button>
+        <view>履历页 {{page}}</view>
+        <button wx:if="{{more && page < 100000}}" class="btn" bindtap="onNavigate" data-intent="{{detail.intentId}}" data-page="{{page + 1}}" disabled="{{busy}}">下一页</button>
+      </view>
+    </block>
+    <block wx:elif="{{mode === 'edit' && draft}}">
+      <view class="card"><view class="strong">整单必需品</view>
+        <view class="line" wx:for="{{lines}}" wx:key="id" wx:for-item="line" wx:for-index="idx">
+          <view>第 {{idx + 1}} 行 · {{line.name}}</view><text class="note" selectable="true">需求行 · {{line.id}}</text>
+          <view wx:if="{{line.parent}}" class="note">配套于 {{line.parent}}</view>
+          <picker class="field" range="{{units}}" value="{{line.unitIndex}}" data-index="{{idx}}" bindchange="onUnit" disabled="{{busy}}">计价单位 · {{line.unit}}</picker>
+          <label wx:if="{{line.usesAmount}}" class="field">{{usageLabel}}<input type="digit" value="{{line.usage}}" data-index="{{idx}}" data-field="usage" bindinput="onInput" disabled="{{busy}}" /></label>
+          <picker wx:if="{{line.pricing.length > 1 || line.option}}" class="field" range="{{line.pricing}}" range-key="name"
+            value="{{line.pricingIndex}}" data-index="{{idx}}" bindchange="onPricing" disabled="{{busy}}">租赁选项 · {{line.option || '不指定'}}</picker>
+          <label class="field">总数量<input type="number" data-field="quantity" data-index="{{idx}}" bindinput="onInput" value="{{line.quantity}}" disabled="{{busy}}"/></label>
+          <view wx:if="{{line.specs.length}}" class="note">选择必须满足的规格</view>
+          <view wx:for="{{line.specs}}" wx:key="key" data-index="{{idx}}" data-action="spec" data-key="{{item.key}}" bindtap="onLine" class="note">{{item.active ? '✓' : '○'}} {{item.name}}</view>
+          <view class="note">{{line.alternatives ? '允许替代 · ' + line.alternatives : '只接受原型号'}}</view>
+          <view class="actions">
+            <picker range="{{products}}" range-key="name" value="{{0}}" data-index="{{idx}}" bindchange="onProduct" disabled="{{busy}}"><view class="btn">加附件</view></picker>
+            <picker range="{{products}}" range-key="name" value="{{0}}" data-index="{{idx}}" data-kind="alt" bindchange="onProduct" disabled="{{busy}}"><view class="btn">增减备选</view></picker>
+            <button class="btn" data-index="{{idx}}" data-action="remove" bindtap="onLine">移除</button>
+          </view>
+        </view>
+        <picker range="{{products}}" range-key="name" value="{{0}}" bindchange="onProduct" disabled="{{busy}}"><view class="btn btn--secondary mt-16">添加必需商品</view></picker>
+      </view>
+      <view wx:if="{{draft.services.length || serviceOptions.length > 1}}" class="card">
+        <view class="strong">随单增值服务</view>
+        <view wx:if="{{serviceIssue}}" class="note">{{serviceIssue}}</view>
+        <view wx:for="{{draft.services}}" wx:key="key" wx:for-item="service" wx:for-index="idx" class="line">
+          <view>{{serviceLabels[idx].name}}</view>
+          <label class="field">数量<input type="number" value="{{service.quantity}}" data-field="serviceQuantity" data-index="{{idx}}" bindinput="onInput" disabled="{{busy}}" /></label>
+          <picker class="field" range="{{locations}}" range-key="name" value="{{serviceLabels[idx].locationIndex}}" data-field="place" data-index="{{idx}}" bindchange="onService" disabled="{{busy}}">服务地点 · {{serviceLabels[idx].location}}</picker>
+          <view wx:for="{{service.clocks}}" wx:key="label">
+            <view class="note">服务{{item.label}}（选填）</view>
+            <view class="pair">
+              <picker class="field" mode="date" value="{{item.date}}" data-index="{{idx}}" data-part="{{index}}" data-field="date" bindchange="onService" disabled="{{busy}}">{{item.date || '日期'}}</picker>
+              <picker class="field" mode="time" value="{{item.time}}" data-index="{{idx}}" data-part="{{index}}" data-field="time" bindchange="onService" disabled="{{busy}}">{{item.time || '时间'}}</picker>
+            </view>
+          </view>
+          <view class="actions">
+            <button class="btn" data-index="{{idx}}" data-field="time" bindtap="onClearService" disabled="{{busy}}">清空时段</button>
+            <button wx:if="{{service.serviceLocationId}}" class="btn" data-index="{{idx}}" data-field="place" bindtap="onClearService" disabled="{{busy}}">清空地点</button>
+            <button class="btn" data-index="{{idx}}" data-field="remove" bindtap="onClearService" disabled="{{busy}}">移除服务</button>
+          </view>
+        </view>
+        <picker wx:if="{{serviceOptions.length > 1 && draft.services.length < 50}}" range="{{serviceOptions}}" range-key="name" value="{{0}}" data-field="add" bindchange="onService" disabled="{{busy}}">
+          <view class="btn btn--secondary mt-16">添加增值服务</view>
+        </picker>
+      </view>
+      <view class="card"><view class="strong">租期与弹性时间</view>
+        <view wx:for="{{draft.clocks}}" wx:key="label">
+          <view class="row">{{item.label}}{{index > 1 ? '（选填）' : ''}}<text wx:if="{{index > 1}}" data-index="{{index}}" bindtap="onClearClock">清空</text></view>
+          <view class="pair"><picker mode="date" class="field" value="{{item.date}}" data-index="{{index}}" data-field="date" bindchange="onClock">{{item.date || '日期'}}</picker>
+            <picker mode="time" class="field" value="{{item.time}}" data-index="{{index}}" data-field="time" bindchange="onClock">{{item.time || '时间'}}</picker></view>
+        </view>
+      </view>
+      <view class="card"><view class="strong">履约方式和地点</view>
+        <view class="line" wx:for="{{places}}" wx:key="key">
+          <view class="note">{{index ? '接受的备选方案' : '首选方案'}}</view>
+          <picker class="field" range="{{fulfillmentModes}}" value="{{item.modeIndex}}" data-index="{{index}}" data-field="mode" bindchange="onPlace" disabled="{{busy}}">{{item.mode || '选择履约方式'}}</picker>
+          <picker class="field" range="{{item.pickups}}" value="{{item.pickupIndex}}" data-index="{{index}}" data-field="pickup" disabled="{{busy || !item.mode}}" bindchange="onPlace">{{item.pickup || '选择履约地点'}}</picker>
+          <picker class="field" range="{{item.returns}}" value="{{item.returnIndex}}" data-index="{{index}}" data-field="return" disabled="{{busy || !item.pickup}}" bindchange="onPlace">归还 · {{item.back || '同履约地点'}}</picker>
+          <button class="btn" wx:if="{{index}}" data-index="{{index}}" bindtap="onAlternative">移除备选</button>
+        </view>
+        <button class="btn mt-16" bindtap="onAlternative" wx:if="{{places.length < 9}}">添加允许的地点或方式</button>
+        <picker wx:if="{{needsAddress}}" class="field" range="{{addresses}}" range-key="name" value="{{addressIndex}}" data-field="address" bindchange="onPlace" disabled="{{busy}}">配送地址 · {{address || '选择本人地址'}}</picker>
+      </view>
+      <view class="card"><view class="strong">预算与提醒</view>
+        <view class="pair"><label class="field"><input placeholder="偏好预算" type="digit" value="{{draft.budget}}" data-field="budget" bindinput="onInput"/></label>
+          <picker range="{{currencies}}" value="{{currencyIndex}}" class="field" bindchange="onPlace" data-field="currency" disabled="{{busy}}">{{draft.currency || '币种'}}</picker></view>
+        <label class="row">同意本次到货短信提醒<switch checked="{{draft.sms}}" bindchange="onConsent"></switch></label>
+        <label wx:if="{{draft.sms}}" class="field">最短间隔（小时）<input value="{{draft.hours}}" type="number" data-field="hours" placeholder="至少 24 小时" bindinput="onInput"/></label>
+        <view class="note">查货不锁库存。修改需求条件可能重新排队。原购物车及优惠券单独保留。</view>
+        <view class="actions"><button wx:if="{{!detail}}" class="btn btn--primary" disabled="{{busy || pending}}" bindtap="search">立即查货</button>
+          <button class="btn" disabled="{{busy || pending || deadlineReached}}" bindtap="onSave">{{detail ? '保存修订' : '登记候补'}}</button></view>
+      </view>
+    </block>
+    <block wx:elif="{{mode === 'grants'}}">
+      <view wx:if="{{!catalogMissing}}" class="card"><view class="strong">授权员工代办</view><view class="note">仅限选定员工和单个地点，短信同意、报价与下单由本人办理。</view>
+        <label class="field"><input value="{{staff}}" data-field="staff" bindinput="onInput" placeholder="员工编号" maxlength="191"/></label>
+        <picker class="field" range="{{locations}}" range-key="name" value="{{grantPlaceIndex}}" data-field="grant" bindchange="onPlace" disabled="{{busy}}">{{grantPlace ? locations[grantPlaceIndex].name : '选择授权地点'}}</picker>
+        <view>授权截止</view><view class="pair"><picker mode="date" class="field" value="{{grantTime.date}}" data-field="date" bindchange="onClock">{{grantTime.date || '日期'}}</picker>
+          <picker mode="time" class="field" value="{{grantTime.time}}" data-field="time" bindchange="onClock">{{grantTime.time || '时间'}}</picker></view>
+        <button class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onDelegate">确认授权</button>
+      </view>
+      <view class="card" wx:for="{{grants}}" wx:key="id"><view>{{item.text}}</view><view class="note" selectable="true">委托编号 · {{item.id}}</view>
+        <button class="btn" wx:if="{{item.active}}" data-id="{{item.id}}" bindtap="onRevoke" disabled="{{busy || pending}}">撤销授权</button></view>
+      <view wx:if="{{!grants.length}}" class="note">本页暂无委托</view>
+      <view class="actions">
+        <button wx:if="{{page > 1}}" class="btn" bindtap="onNavigate" data-view="grants" data-page="{{page - 1}}" disabled="{{busy}}">上一页</button>
+        <button wx:if="{{more && page < 100000}}" class="btn" bindtap="onNavigate" data-view="grants" data-page="{{page + 1}}" disabled="{{busy}}">下一页</button>
+      </view>
+    </block>
+    <view wx:if="{{match}}" class="card"><text>{{match}}</text></view>
+    <view class="card" wx:for="{{candidates}}" wx:key="id" wx:for-item="candidate"><view class="strong">{{candidate.label}}</view><text class="note">{{candidate.plan}}</text>
+      <template is="candidate-comparison" data="{{comparison: candidate.comparison}}" />
+      <view class="note">可比应付差价在选择方案后的正式重报价中核对。</view>
+      <button class="btn btn--primary mt-16" disabled="{{busy || pending || !candidate.comparison.canContinue}}" data-id="{{candidate.id}}" bindtap="onQuote">按此方案重新报价</button>
+    </view>
+  </view>
+</view>

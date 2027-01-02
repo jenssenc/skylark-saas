@@ -1,9 +1,11 @@
 import type { RentalFundingBalance, RentalInspectionRecord, RentalOrder, RentalOrderExtension, RentalOrderExtensionPreview } from "@rental-os/shared";
 import { listItemGroups } from "../../api/context";
+import { carrierOrderSnapshot, type StaffCarrierOrder } from "../../api/carrier-shipment";
 import { getCustomer } from "../../api/customers";
+import { waitlist } from "../../api/waitlist";
 import { cancelOrder, confirmOrder, confirmNoShow, confirmOfflinePayment, createInternalOrderNote, expirePendingOrder, getOrder, getOrderFunding, listExtensions, listInspections, listInternalOrderNotes, listOfflinePaymentRegistrations, markPickupOverdue, operationLock, previewExtension, reReviewInspectionException, registerOfflinePayment, requestExtension, respondInspectionException, resumePickup, reviewExtensionRefund, reviewInspectionException, sendNoShowNotice, type RentalOrderInternalNote, type StaffOfflinePaymentRegistration } from "../../api/orders";
 import { uploadStaffImage } from "../../api/uploads";
-import { loadContext, terms } from "../../core/context";
+import { contextEvents, loadContext, terms } from "../../core/context";
 import { describeError } from "../../core/errors";
 import { isApiError } from "../../core/http";
 import { resolveImage } from "../../core/images";
@@ -19,6 +21,9 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessDateTime, formatBusinessRange, splitInstant, todayInZone, zoneLabel, zonedToInstant } from "../../core/time";
 import { ROUTES, buildUrl, callPhone, confirmDialog, copyText, navigate, promptDialog, relaunch, toast } from "../../core/ui";
 import { chooseInspectionHistoryItem } from "../../components/ai-native/inspection-page-binding";
+import { assetPageScopeKey } from "../asset-ledger/exit-operation";
+import { canReadClaimMaterials } from "../claim-materials/operation";
+import { dispatchOrderSites, dispatchTarget, readDispatchStop } from "../dispatch/handover";
 import { captureInspectionPageWork, clearInspectionTaskPage, hideInspectionTaskPage, inspectionPageScopeKey,
   openInspectionTaskPage, showInspectionTaskPage, subscribeInspectionPageScope,
   type InspectionPageWorkContext } from "../../components/ai-native/inspection-task-page-binding";
@@ -43,8 +48,14 @@ function fundingChannelLabel(provider: string): string {
 Page({
   behaviors: [themeBehavior],
   data: { aiEntryActionsAvailable: false, aiEntryActionsContext: "", canReadInspectionTasks: false, aiInspectionTaskChoosing: false, aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "",
+    sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false, cancellation: "",
+    carrierOrder: null as StaffCarrierOrder | null,
+    dispatchLinks: [] as ReturnType<typeof dispatchOrderSites>, dispatchLabel: "", canReadClaimMaterials: false,
     aiNativeEntryVisible: false, aiNativeTasks: [], aiNativePreviewTask: null, aiNativeSteps: [], aiNativeFields: [], aiNativeProposal: null, aiNativeSources: [], aiNativeMemories: [], aiNativeInspection: [], aiNativeOrderProjection: null, view: loadingState() as ViewState, id: "", orderNo: "", status: "", tone: "neutral", createdAt: "", customer: "", phone: "", customerCompany: "", customerRegion: "", period: "", pickupLocation: "", returnLocation: "", mode: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", identifierLabel: "编号", hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryPhoneCallable: "", deliveryAddressText: "", lines: [] as Array<{ id: string; name: string; quantity: number; imagePath: string; resources: Array<{ id: string; assetNo: string; quantity: number; statusLabel: string }> }>, totalQuantity: 0, amount: "", deposit: "", rentalAmount: "", discountAmount: "", serviceAmount: "", hasDiscount: false, hasService: false, hasActions: false, canConfirm: false, canAllocate: false, canPickup: false, canReturn: false, canCancel: false, canForceReleaseLock: false, operationLockOwner: "", operationLockExpiresAt: "", internalNotes: [] as RentalOrderInternalNote[], canAddInternalNote: false, internalNoteDraft: "", internalNotesBusy: false, showOfflinePayments: false, canRegisterOffline: false, canConfirmOffline: false, rentalOutstanding: 0, depositOutstanding: 0, rentalBalanceLabel: "—", offlineRegistrations: [] as Array<StaffOfflinePaymentRegistration & { instrumentLabel: string; methodLabel: string; amountLabel: string }>, offlineInstrument: "rental" as "rental" | "deposit", offlineInstrumentOptions: ["租金 / 费用", "押金"], offlineMethodOptions: ["现金", "银行转账"], offlineMethodIndex: 0, offlineAmount: "", offlineReason: "现场线下收款", offlineEvidenceId: "", offlineEvidencePath: "", hasOfflineFunding: false, onlineCollections: [] as Array<{ id: string; methodLabel: string; directionLabel: string; amountLabel: string; refund: boolean }>, hasOnlineCollections: false, canExpirePending: false, canMarkOverdue: false, isPickupOverdue: false, noticeSent: false, noShowNoticeAtLabel: "", pickupOverdueAtLabel: "", canSendNoShowNotice: false, canConfirmNoShow: false, canResumePickup: false, canExtend: false, currentEndLabel: "", extendOpen: false, extendDate: "", extendTime: "", extendMinDate: "", extendZoneHint: "", extendBusy: false, extendPreviewReady: false, extendPreview: null as null | { newEndLabel: string; payableLabel: string; depositDeltaLabel: string; hasDepositDelta: boolean; preAuthDeltaLabel: string; hasPreAuthDelta: boolean; rentalLabel: string; serviceLabel: string; hasService: boolean; billableUnits: number; paymentRequired: boolean; monthly: boolean }, extensionReviews: [] as Array<{ id: string; sequence: number; newEndLabel: string; amountLabel: string }>, hasInspectionExceptions: false, reviewBusy: false, busy: false, error: "" },
   order: undefined as RentalOrder | undefined,
+  waitlistOrigin: undefined as { workspace: string; customer: string } | undefined,
+  dispatchOrigin: undefined as ReturnType<typeof dispatchTarget>,
+  offDispatchSite: undefined as (() => void) | undefined,
   extensions: [] as RentalOrderExtension[],
   inspections: [] as RentalInspectionRecord[],
   timeZone: "Asia/Shanghai",
@@ -58,6 +69,8 @@ Page({
     this.inspectionPageEpoch++;
     this.inspectionLoadedScope = "";
     this.order = undefined;
+    this.setData({ dispatchLabel: "", dispatchLinks: [], canReadClaimMaterials: false, carrierOrder: null });
+    this.setData({ sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false });
     this.selectComponent?.("#ai-entry-actions")?.withdraw?.();
     clearInspectionTaskPage(this);
     this.setData({ aiEntryActionsAvailable: false, aiEntryActionsContext: "", canReadInspectionTasks: false, aiInspectionTaskChoosing: false, view: loadingState() });
@@ -65,6 +78,16 @@ Page({
   onLoad(query: Record<string, string>) {
     this.inspectionPageShown = false;
     this.clearInspectionReadContext();
+    this.dispatchOrigin = dispatchTarget(query);
+    this.offDispatchSite = contextEvents.on(() => {
+      if (this.dispatchOrigin && this.dispatchOrigin.scope !== assetPageScopeKey()) {
+        this.clearInspectionReadContext();
+        this.setData({ view: blockedState("调度范围已变化", "请从本人当前获派的配送任务重新进入。") });
+      } else if (this.order && !this.dispatchOrigin) this.setData({ dispatchLinks: dispatchOrderSites(this.order) });
+    });
+    if (query.waitlistWorkspace || query.waitlistCustomer) {
+      this.waitlistOrigin = { workspace: query.waitlistWorkspace, customer: query.waitlistCustomer };
+    }
     this.setData({ id: query.id ?? "" });
     this.offSubscription = subscriptionEvents.on(() => {
       const allowed = this.order?.status === "renting" && !(this.order.allocations ?? []).some((row) => row.status === "returned") && staffActionAccess("order.extend").allowed;
@@ -73,12 +96,15 @@ Page({
   },
   onUnload() {
     this.inspectionPageShown = false;
+    this.offDispatchSite?.(); this.offDispatchSite = undefined;
     this.clearInspectionReadContext();
     this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined;
     this.offSubscription?.(); this.selectComponent?.("#ai-native-workbench")?.hostLogout?.();
   },
   onHide() {
     this.inspectionPageShown = false; this.inspectionPageEpoch++;
+    this.setData({ carrierOrder: null });
+    if (this.dispatchOrigin) this.clearInspectionReadContext();
     this.selectComponent?.("#ai-entry-actions")?.withdraw?.();
     this.setData({ aiEntryActionsAvailable: false, aiEntryActionsContext: "", aiInspectionTaskChoosing: false });
     hideInspectionTaskPage(this); this.selectComponent?.("#ai-native-workbench")?.hostHide?.();
@@ -97,7 +123,10 @@ Page({
     void loadSubscription(true).catch(() => undefined); void this.load();
   },
   onPullDownRefresh() { this.load().finally(() => wx.stopPullDownRefresh()); },
+  onCarrierReload() { void this.load(); },
   async load() {
+    this.setData({ carrierOrder: null });
+    this.setData({ sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false });
     if (!this.data.id) { this.setData({ view: blockedState("缺少订单编号", "请从订单列表重新进入") }); return; }
     let work: InspectionPageWorkContext;
     this.inspectionPageEpoch++;
@@ -109,13 +138,38 @@ Page({
       this.clearInspectionReadContext();
       this.setData({ view: blockedState("无订单查看权限", "请联系管理员授权") }); return;
     }
-    if (!this.order) this.setData({ view: loadingState() });
+    // 员工只能在原经营空间接续。链接只用于交叉核对，不代表当前员工有权查看原客户或订单。
+    const origin = this.waitlistOrigin;
+    if (origin && (!origin.customer || origin.workspace !== currentSession()?.currentWorkspaceId
+      || !can("rental-core:waitlist:view") || !can("rental-os:member:view"))) {
+      this.clearInspectionReadContext();
+      this.setData({ view: blockedState("候补所属空间或权限已变化", "请在原经营空间从客户候补重新进入。") });
+      return;
+    }
+    const target = this.dispatchOrigin;
+    if (target && (!target.scope || target.scope !== assetPageScopeKey())) {
+      this.clearInspectionReadContext();
+      this.setData({ view: blockedState("调度范围已变化", "请从本人当前获派的配送任务重新进入。") });
+      return;
+    }
+    if (!this.order || target) this.setData({ view: loadingState() });
     try {
       const canReadInternalNotes = can("rental-os:order:view");
       const [order, context, groups, internalNotes] = await Promise.all([getOrder(this.data.id), loadContext(), listItemGroups().catch(() => []), canReadInternalNotes ? listInternalOrderNotes(this.data.id).catch(() => []) : Promise.resolve([] as RentalOrderInternalNote[])]);
       if (!work.current()) return;
       if (order.id !== work.orderId || !can("rental-os:order:view")) throw Error("原订单或当前查看权限已变化");
+      this.setData({ canReadClaimMaterials: canReadClaimMaterials() });
+      if (origin && (order.customerType !== "personal" || order.customerId !== origin.customer
+        || origin.workspace !== currentSession()?.currentWorkspaceId || !can("rental-core:waitlist:view") || !can("rental-os:member:view"))) {
+        this.clearInspectionReadContext();
+        this.setData({ view: blockedState("无法核对原订单", "请从原客户的候补清单重新进入。") });
+        return;
+      }
+      const route = target && await readDispatchStop(target, order);
+      if (!work.current()) return;
+      const stop = target && route?.plan.stops[target.stop - 1];
       this.order = order;
+      this.setData({ sourceAvailable: order.customerType === "personal" && !!order.customerId && can("rental-core:waitlist:view") && can("rental-os:member:view") });
       this.inspectionLoadedScope = work.scopeKey;
       const operate = can("rental-os:order:operate");
       const feeReview = can("rental-os:order:fee-review");
@@ -166,6 +220,10 @@ Page({
       const deliveryPhonePlain = delivery?.phone ?? "";
       this.setData({
         aiEntryActionsAvailable: true,
+        carrierOrder: carrierOrderSnapshot(order),
+        dispatchLinks: target ? [] : dispatchOrderSites(order),
+        dispatchLabel: target && stop ? "返回第 " + target.stop + " 站核对" + (stop.source.direction === "outbound" ? "送出" : "回收") + "清单" : "",
+        cancellation: order.status === "cancelled" ? [order.cancellationReason || "已取消", order.cancelledAt && formatBusinessDateTime(order.cancelledAt, timeZone)].filter(Boolean).join(" · ") : "",
         aiEntryActionsContext: JSON.stringify([work.scopeKey, order.id, order.updatedAt, this.inspectionPageEpoch]),
         view: readyState(), canReadInspectionTasks: true, orderNo: order.orderNo, status: orderStatusLabel(order.status), tone: orderStatusTone(order.status), createdAt: formatBusinessDateTime(order.createdAt, timeZone), customer: order.customerName, customerCompany: "", customerRegion: "",
         phone: maskPhone(order.contactPhone), period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone),
@@ -272,9 +330,53 @@ Page({
     if (!phone || /[^\d+\-\s]/.test(phone)) { toast("收货人号码已脱敏，需在后台解密后再联系"); return; }
     callPhone(phone);
   },
+  async onBookingSource() {
+    if (!this.data.sourceAvailable || this.data.sourceBusy || !this.order || this.order.id !== this.data.id) return;
+    let work: InspectionPageWorkContext;
+    try { work = captureInspectionPageWork(this); } catch { return; }
+    const current = () => work.current() && can("rental-core:waitlist:view") && can("rental-os:member:view") && can("rental-os:order:view");
+    if (!current()) return;
+    this.setData({ sourceBusy: true, sourceIntent: "", sourceText: "" });
+    try {
+      const source = await waitlist.orderSource(work.orderId);
+      if (!current()) return;
+      const kind = { original: "原清单方案", location: "其他履约地点", reschedule: "改期方案", substitute: "替代型号" }[source.kind];
+      if (source.orderId !== work.orderId || !kind || !Number.isFinite(Date.parse(source.observedAt))
+        || !(source.source === "instant" || source.source === "intent" && source.revision > 0 && /^[a-zA-Z0-9_.:-]{1,191}$/.test(source.intentId)))
+        throw new Error("来源待核");
+      this.setData({ sourceText: [source.source === "instant" ? "当次找货" : "候补修订 " + source.revision, kind, formatBusinessDateTime(source.observedAt, this.timeZone)].join(" · "),
+        sourceIntent: source.source === "intent" ? source.intentId : "" });
+    } catch { if (current()) this.setData({ sourceText: "暂未查到可核对的找货来源" }); }
+    finally { if (current()) this.setData({ sourceBusy: false }); }
+  },
+  onOpenIntent() {
+    const workspace = currentSession()?.currentWorkspaceId;
+    if (!workspace || !this.inspectionPageShown || this.inspectionLoadedScope !== inspectionPageScopeKey() || this.data.view.status !== "ready"
+      || !this.data.sourceAvailable || !this.data.sourceIntent || this.order?.id !== this.data.id || !this.order.customerId
+      || !can("rental-core:waitlist:view") || !can("rental-os:member:view") || !can("rental-os:order:view")) return;
+    navigate(buildUrl(ROUTES.waitlist, { id: this.order.customerId, intent: this.data.sourceIntent, workspace, order: this.order.id }));
+  },
   onCustomer() { if (this.order?.customerId) navigate(buildUrl(ROUTES.customer, { id: this.order.customerId })); },
-  onPickup() { navigate(buildUrl(ROUTES.pickup, { id: this.data.id })); },
-  onReturn() { navigate(buildUrl(ROUTES.return, { id: this.data.id })); },
+  onDispatch(event: WechatMiniprogram.TouchEvent) {
+    if (!this.inspectionPageShown || this.inspectionLoadedScope !== inspectionPageScopeKey() || this.data.view.status !== "ready"
+      || !this.order || this.order.id !== this.data.id) return;
+    const site = event.currentTarget.dataset.site;
+    if (!this.dispatchOrigin && dispatchOrderSites(this.order).some(row => row.site === site))
+      navigate(buildUrl(ROUTES.dispatch, { dispatchOrder: this.order.id, dispatchSite: site }));
+  },
+  onReturnToTask() {
+    const pages = getCurrentPages();
+    if (this.dispatchOrigin && pages[pages.length - 2]?.route === ROUTES.dispatch.slice(1)) wx.navigateBack({ delta: 1 });
+    else navigate(ROUTES.dispatch);
+  },
+  onPickup() {
+    if (this.dispatchOrigin) return this.onReturnToTask();
+    navigate(buildUrl(ROUTES.pickup, { id: this.data.id }));
+  },
+  onReturn() {
+    if (this.dispatchOrigin) return this.onReturnToTask();
+    navigate(buildUrl(ROUTES.return, { id: this.data.id }));
+  },
   applyOfflinePayments(funding?: RentalFundingBalance, registrations: StaffOfflinePaymentRegistration[] = [], order?: RentalOrder) {
     const currentOrder = order ?? this.order;
     const currency = currentOrder?.currency ?? "CNY";
@@ -627,6 +729,10 @@ Page({
     try { await respondInspectionException(this.data.id, inspectionId, exceptionIndex, { decision: "confirmed", reason }); toast("已记录客户确认", { icon: "success" }); await this.load(); }
     catch (error) { this.setData({ error: unknownResultOr(error) }); }
     finally { this.setData({ reviewBusy: false }); }
+  },
+  onClaimMaterials() {
+    if (this.order && this.inspectionPageShown && this.inspectionLoadedScope === inspectionPageScopeKey() && canReadClaimMaterials())
+      navigate(buildUrl(ROUTES.claimMaterials, { id: this.order.id }));
   },
   onViewAction() { if (!handleCommonViewAction(this.data.view, { redirect: buildUrl(ROUTES.order, { id: this.data.id }) })) void this.load(); }
 });

@@ -8,7 +8,9 @@ import {
   type RentalBookingIdentityInput,
   type RentalQuoteRequest,
   type RentalQuoteSnapshotV1,
+  type WaitlistDemand,
 } from "@rental-os/rental-core";
+import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Card, Col, Descriptions, Divider, InputNumber, Row, Space, Typography } from "antd";
 import { App, DataTableStatus, Radio, Result } from "@rental-os/platform-admin/ui";
@@ -26,7 +28,9 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { CorePage, CorePageActions, UnsavedChangesGuard, useCorePageHost, usePreservedAgentTaskNavigationState, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { useOrderEditor } from "./useOrderEditor";
-import { rentalOrderLocation } from "./pages";
+import { RENTAL_ORDER_PAGES, rentalOrderLocation } from "./pages";
+import { WaitlistDelegation } from "./WaitlistDelegation";
+import { useWaitlistClient } from "./WaitlistOrderSource";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import styles from "./RentalOrderCreatePage.module.css";
 import { detailFulfillmentLabels as fulfillmentModeLabels } from "./orderDetailPresentation";
@@ -74,6 +78,9 @@ function RentalOrderCreateContent() {
   const [submissionMode, setSubmissionMode] = useState("ordinary");
   const currentSubmissionMode = useRef(submissionMode); currentSubmissionMode.current = submissionMode;
   const [selectedServices, setSelectedServices] = useState<SelectedService[]>([]);
+  const waitlist = useWaitlistClient();
+  const [waiting, setWaiting] = useState<{ customerId: string; demand: WaitlistDemand }>();
+  const [registered, setRegistered] = useState<string>();
   const customerId = Form.useWatch("customerId", form);
   const bookingIdentity = Form.useWatch("bookingIdentity", form);
   const fulfillmentMode = Form.useWatch("fulfillmentMode", form) as string | undefined;
@@ -129,6 +136,38 @@ function RentalOrderCreateContent() {
   });
   // 同一编辑代次复用表单身份，查询刷新不会中断已经开始的字段校验。
   const quoteForm = useMemo(() => ({ ...form, validateFields: quoteEditor.validate }), [form, quoteEditor.key]);
+
+  const waitPage = RENTAL_ORDER_PAGES.waitlistDetail;
+  const canDelegate = submissionMode === "ordinary" && bookingIdentity?.bookingIdentity === "personal"
+    && context.session.sessionVerified && context.session.authenticated && context.session.hasPermission("rental-core:waitlist:manage")
+    && context.session.hasPermission("rental-core:waitlist:view") && context.session.hasPermission("rental-os:member:view")
+    && host.canAccess("rental", waitPage.permissions) && host.canAccess("rental", [{ resource: "waitlist", action: "manage" }]);
+  function openWaitlist() {
+    const values: FormValues = form.getFieldsValue(true);
+    if (!canDelegate || !quoteEditor.isCurrent() || values.bookingIdentity?.bookingIdentity !== "personal" || !selectedMember
+      || selectedMember.membershipStatus !== "active" || values.customerId !== selectedMember.customerId || !members.isSuccess)
+      return message.error(t("请选择租户内的有效个人会员"));
+    const pickup = locations.data?.find(row => row.id === values.fulfillmentLocationId && row.status === "enabled");
+    const timeZone = pickup?.timezone || DEFAULT_BUSINESS_TIME_ZONE;
+    const [start, end] = values.period ?? [];
+    if (!locations.isSuccess || !pickup || !isValidTimeZone(timeZone) || !values.fulfillmentMode || !start?.isValid() || !end?.isAfter(start)
+      || !values.lines?.length || values.lines.some(line => !line.pricingGroupId || !Number.isInteger(line.quantity) || line.quantity < 1))
+      return message.error(t("请先核对本单的定价分组、数量、地点和租期"));
+    const delivery = isDeliveryMode(values.fulfillmentMode) && deliveryDestination === "customer_address";
+    if (!delivery && values.returnLocationId && values.returnLocationId !== pickup.id) return message.error(t("跨地点需求请由客户本人办理"));
+    if (delivery && (values.deliveryAddressMode === "new" || !values.deliveryAddressId
+      || !bookingAddresses.isSuccess || !bookingAddresses.data.some(item => item.id === values.deliveryAddressId)))
+      return message.error(t("候补需选择本人已保存的收货地址，本单临时地址仅限本单使用"));
+    // 只带入履约条件。按组预约没有唯一型号，须经办人在原组内明确选择后才能查货或登记。
+    setWaiting({ customerId: selectedMember.customerId, demand: {
+      startAt: start.toISOString(), endAt: end.toISOString(), timeZone, fulfillmentMode: values.fulfillmentMode,
+      fulfillmentLocationId: pickup.id, returnLocationId: delivery ? undefined : values.returnLocationId,
+      deliveryAddressId: delivery ? values.deliveryAddressId : undefined,
+      lines: values.lines.map(({ itemGroupId, pricingGroupId, pricingUnit, usageQuantity, quantity }) => ({
+        lineId: crypto.randomUUID(), itemGroupId: itemGroupId ?? "", pricingGroupId, pricingUnit, usageQuantity: usageQuantity ?? undefined, quantity
+      })), services: selectedServices.map(service => ({ ...service }))
+    } });
+  }
 
   useEffect(() => {
     if (locations.data?.length && pricingGroups.data?.length && pricing.data?.length && !form.getFieldValue("fulfillmentLocationId")) {
@@ -239,6 +278,8 @@ function RentalOrderCreateContent() {
   }
 
   function startAnotherOrder() {
+    setRegistered(undefined);
+    setWaiting(undefined);
     setCreated(undefined);
     invalidateQuote();
     setSelectedServices([]);
@@ -282,7 +323,11 @@ function RentalOrderCreateContent() {
 
   const ordinaryForm = <Form<FormValues> form={form} layout="vertical" disabled={createOrder.isPending}
       onSubmitCapture={quoteEditor.formProps.onSubmitCapture}
-      onValuesChange={(changed, values) => { quoteEditor.formProps.onValuesChange?.(changed, values); invalidateQuote(); }}>
+      onValuesChange={(changed, values) => {
+        quoteEditor.formProps.onValuesChange?.(changed, values);
+        if ("customerId" in changed || "bookingIdentity" in changed) { setRegistered(undefined); setWaiting(undefined); }
+        invalidateQuote();
+      }}>
       <Row gutter={[16, 16]} align="stretch">
         <Col xs={24} xl={17}>
           <Space orientation="vertical" size={16} style={{ width: "100%" }}>
@@ -572,6 +617,11 @@ function RentalOrderCreateContent() {
                   </Row>
                 </>}
                 <CorePageActions slot="content:quote" />
+                {registered && canDelegate && <Button type="link" onClick={() => {
+                  if (!customerId || form.getFieldValue("customerId") !== customerId || !quoteEditor.isCurrent() || !host.canAccess("rental", waitPage.permissions)) return;
+                  const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: waitPage.id, params: { intentId: registered } });
+                  host.navigate(path + "?" + new URLSearchParams({ customerId }));
+                }}>{t("查看原候补")} · {registered}</Button>}
               </Card>
             </Space>
           </div>
@@ -582,6 +632,11 @@ function RentalOrderCreateContent() {
     id: "back", kind: "navigate", slot: "navigation", label: { default: t("返回订单") }, icon: <ArrowLeftOutlined />, to: rentalOrderLocation()
   }];
   if (submissionMode === "ordinary") {
+    if (canDelegate && selectedMember) pageActions.push({
+      id: "waitlist", kind: "open", slot: "content:quote", label: { default: t("带本单清单受托查货") },
+      permissions: [{ resource: "waitlist", action: "manage" }], open: openWaitlist,
+      disabled: createQuote.isPending || createOrder.isPending || quoteEditor.busy || !!waiting
+    });
     pageActions.push({
       id: "quote", kind: "save", slot: "content:quote", emphasis: quote ? "secondary" : "primary",
       label: { default: t(quote ? "重新计算报价" : "生成报价") },
@@ -608,5 +663,10 @@ function RentalOrderCreateContent() {
         children: <EnterpriseMerchantOrderDelegationPanel active={submissionMode === "delegated"} />,
         disabled: createQuote.isPending || createOrder.isPending },
     ]} />
+    {waiting && canDelegate && waiting.customerId === customerId && <WaitlistDelegation key={waiting.customerId} scope={queryScope} client={waitlist} canManage detail={false}
+      customerFilter={waiting.customerId} booking={{ demand: waiting.demand, dismiss: () => setWaiting(undefined) }} go={setRegistered}
+      places={(locations.data ?? []).filter(place => place.id === waiting.demand.fulfillmentLocationId)}
+      items={[...new Map((pricingGroups.data ?? []).filter(group => group.status === "enabled").flatMap(group => group.members)
+        .filter(member => member.status === "enabled").map(member => [member.id, { label: member.name + " · " + member.id, value: member.id }])).values()]} />}
   </CorePage>;
 }

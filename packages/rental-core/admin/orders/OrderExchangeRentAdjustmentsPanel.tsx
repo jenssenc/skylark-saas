@@ -4,7 +4,7 @@ import { RENTAL_REVENUE_VIEW, type RentalOrder } from "@rental-os/rental-core";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ListSection, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import { OrderExchangeRentAttributionPanel } from "./OrderExchangeRentAttributionPanel";
 
@@ -22,7 +22,7 @@ export function OrderExchangeRentAdjustmentsPanel({ order, scopeKey, refreshOrde
     && (session.hasPermission("rental-core:asset:view") || session.hasPermission("rental-core:asset:manage"));
   const query = useQuery({
     queryKey: ["rental-core", "order", order.id, "exchange-rent-adjustments", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       const result = await api.originalExchangeRentAdjustments(order.id, { signal });
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");

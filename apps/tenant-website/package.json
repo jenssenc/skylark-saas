@@ -9,7 +9,7 @@
     "check:render": "node scripts/check-storefront-render.mjs",
     "preview": "vite preview --host 127.0.0.1",
     "prebuild": "npm run build -w @rental-os/rental-api",
-    "predev": "npm run build -w @rental-os/platform-contracts"
+    "predev": "npm run build -w @rental-os/core-contracts && npm run build -w @rental-os/shared"
   },
   "dependencies": {
     "@ant-design/icons": "6.3.2",

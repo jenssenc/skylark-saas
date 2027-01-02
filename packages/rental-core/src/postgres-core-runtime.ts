@@ -7,7 +7,9 @@ import { BadRequestException, ConflictException, ForbiddenException, Logger, Not
 import { createHash, randomUUID } from "node:crypto";
 import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
-import { allocationPickupReceiptSchema, stampAllocationPickup } from "./allocation-pickup-evidence";
+import { DISPATCH_INCIDENT_NOTIFICATION_EVENT } from "./transport-dispatch-notifications";
+import { allocationPickupReceiptSchema, inspectionPossessionStart, stampAllocationPickup } from "./allocation-pickup-evidence";
+import { dispositionPartKey, linkDispositionAllocations } from "./stock-disposition-allocation";
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
@@ -16,12 +18,21 @@ import { assertInspectionRequiredResults } from "./inspection-result-validation"
 import { optionalUsageReading, usageDelta } from "./usage-reading";
 import { hasWholeEarlyReturnReduction } from "./early-return";
 import { quoteRentalLineSource } from "./quote-line-source";
-import { inventoryBasisGroups, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
+import { feeReviewPricingBasis, originalOrderPricing, assertOriginalPricingBasis } from "./postgres-order-pricing-source";
+import type { RentalOrderReschedulePricingBasis } from "./contracts";
+import { assertCollectionAppointmentOrder, assertDeliveryAppointmentOrder, deliveryAppointmentRequestKey, deliveryAppointmentSnapshot,
+  type OrderDeliveryAppointmentPlan } from "./order-delivery-appointment";
+import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { readCollectionAppointmentFeeBasis } from "./postgres-dispatch-appointment-fees";
+import type { DispatchAppointmentConfirmation } from "./transport-dispatch-appointment";
+import { inventoryBasisGroups, assertInventoryBasisContext, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
 import { selectDamageWaiver } from "./damage-waiver";
 import { inspectionClosureError } from "./inspection-customer-response";
 import { readFrozenInspectionTemplates, snapshotInspectionTemplate } from "./inspection-template-snapshot";
 import { hasRentalBusinessTenantFence } from "./postgres-business-fence";
 import type { SaveRentalAssetOperatingProfile } from "./asset-operating-profile";
+import type { AssetPeriodCommand, AssetPeriodReceipt, AssetPeriodTarget } from "./asset-accounting-period";
+import type { AssetReentry } from "./postgres-asset-reentry";
 import type { RentalStockReceivingSourcesQuery } from "./asset-receiving-sources";
 import type { AcquisitionAction } from "./asset-acquisitions";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
@@ -29,7 +40,9 @@ import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlReques
   RentalAssetControlCommand, SaveRentalAssetControlTypeRequest } from "./asset-controls";
 import type { RentalBusinessContext as BusinessContext } from "./configuration-basis";
 import { capabilityRequirementRoots, resolveCapabilityRequirements } from "./capability-conditions";
-import { validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
+import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
+import { WAITLIST_SUPPLY_BATCH_SIZE, waitlistRecoveryEvidence, type WaitlistDeficit } from "./waitlist-matching";
+import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 import { readRentalCategoryCode, rentalDefaultWorkspaceName } from "./category-identity";
 import { normalizeBusinessOptionsForCategory, normalizeBusinessSettingsForCategory } from "./business-settings";
 import { assertInspectionAllocationScope, exchangeBasis, exchangeInspectionTemplates, exchangePickupInspectionRequirements, projectExchangeInspectionTemplates } from "./exchange-inspection";
@@ -93,6 +106,7 @@ import {
   RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE,
   RENTAL_ORDER_LIST_MAX_PAGE_SIZE,
   type RentalOrderChange,
+  type RescheduleRentalOrderChangeRequest,
   type RentalOrderChangePreview,
   type RentalOrderExchangeInspectionSnapshot,
   type RentalExchangePickupInspectionRequest,
@@ -100,6 +114,7 @@ import {
   type RentalOrderExchangeDisposition,
   type RentalOrderServiceOccurrence,
   type RentalOrderFeeReview,
+  type RentalOrderFeeReviewPricingBasis,
   type RentalOrderExtension,
   type RentalOrderExtensionPreview,
   type RentalPricingRate,
@@ -144,21 +159,28 @@ import {
 import { getRequestWorkspaceId, getRequestIdentity, getRequestStaffLocationIds } from "@rental-os/platform-server/request-identity";
 import { parseRentalAssetScheduleQuery } from "./asset-schedule-query";
 import type { RentalAssetSchedule } from "./asset-schedule";
+import { AssetUtilizationQuerySchema, CompositionUtilizationQuerySchema, type AssetUtilizationQuery,
+  type AssetUtilizationView, type CompositionUtilizationView } from "./asset-utilization";
 import { claimCreatedRentalWorkspaceConfiguration } from "./postgres-workspace-scope";
 import { ACTIVE_ASSIGNMENTS, allocationComplete } from "./allocation-policy";
 import { RentalStateRepository } from "./postgres-state";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone, businessHoursError } from "./business-day";
 import { hasOriginalRentalCurrency, roundMoney } from "./money";
-import { assertExchangePricingSegments, assertIncrementalPricingSnapshot, currentExchangePricingIds } from "./exchange-pricing-source";
+import { assertExchangePricingSegments, assertExtensionReleases, assertIncrementalPricingSnapshot, currentExchangePricingIds } from "./exchange-pricing-source";
 import { assertExchangeMembershipPricing } from "./exchange-membership";
 import { assertExchangeCouponPricing } from "./exchange-coupon";
 import { assertExchangeDiscountPricing } from "./exchange-discount";
 import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
+import { inventoryPoolDemand, poolAvailableQuantity, poolReservedQuantity } from "./inventory-capacity";
+import { partnerDemandSegments, partnerInventory, partnerPoolKey, partnerReservationDemand,
+  type PartnerPool, type PartnerWindow } from "./postgres-partner-supply";
 import { extensionPaymentRequired } from "./extension-lifecycle";
 import { assertCurrentExtensionReductionBasis, assertOriginalTotalExtensionLedger } from "./repricing-context";
 import { effectiveExtensionRule, effectiveNoShowRule, effectiveUnpaidHoldRule, inclusiveTaxAmount } from "./rule-defaults";
 import { redactDeliveryAddressPhone } from "./delivery-address-privacy";
 import { carrierSerializedCapacityConflict, carrierShipmentInventoryMutationBlocked, rentalOrderDueAt, shiftedCarrierDueAt } from "./carrier-shipment";
+import { assertDispatchAppointmentMutable, assertDispatchResourcesMutable, isLocalDelivery } from "./postgres-dispatch-occupancy";
+import { assertCollectionMutable, assertDispatchHandover } from "./postgres-dispatch-storage";
 import { RentalFundingService } from "./postgres-funding";
 
 import { parseRentalItemGroupPageQuery, type RentalConfigStore, type RentalDefaultWorkspaceInitialization,
@@ -193,6 +215,7 @@ import { appendOccurrences, extensionRequestKey, stampOccurrences } from "./serv
 import { serviceCancellationAmounts, type ServiceCancellationSelection } from "./service-cancellation";
 import { buildRentalCategorySamples } from "./category-samples";
 import { evaluateRentalQualification } from "./qualification";
+import { OrderQualificationRefusal } from "./order-qualification-refusal";
 import { RentalServiceCapacityService } from "./postgres-service-capacity";
 import { type RentalBusinessConfigStore } from "./postgres-business-configuration";
 import { assertExchangeServices, resolveExchangeServices, exchangeServiceConfirmationHash } from "./service-catalog";
@@ -436,7 +459,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         definition = await this.categoryResolver.forVersion(categoryCode, historical.categoryVersionId, tx);
       }
     } else {
-      definition = await this.getWorkspaceCategory(tenantId);
+      // 原事务已锁定经营空间时，另开页面读取会等待自己的锁。
+      definition = tx ? (await lockActiveCategoryBinding(tx, tenantId, this.workspaceOf(tenantId))).definition
+        : await this.getWorkspaceCategory(tenantId);
       categoryCode = definition.code;
     }
     if (!this.hooks) {
@@ -573,8 +598,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 先读取当前持久配置，缺档案或经营设置时拒绝，避免业务访问重新初始化空间。
    * 明确的内存/演示宿主才沿原路径补落配置与样本；同一空间的并发读取共用一次初始化。
    */
-  private async factContext(tenantId: string, readOnly = false) {
-    const committed = await this.refreshCommittedWorkspace(tenantId);
+  private async factContext(tenantId: string, readOnly = false, tx?: TTransaction) {
+    const committed = tx ? await this.loadCommittedWorkspace(tenantId, this.workspaceOf(tenantId), tx)
+      : await this.refreshCommittedWorkspace(tenantId);
     if (committed && !committed.effectiveProfile) throw new ConflictException("经营空间档案尚未持久化，不能通过业务访问重新初始化");
     if (committed && !committed.businessSettings) throw new ConflictException("经营设置尚未持久化，不能通过业务访问重新初始化空间");
     if (committed) {
@@ -1233,7 +1259,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     };
     validateRewardCoupon(input.membership.signupRewardEnabled, input.membership.signupRewardType, input.membership.signupRewardAmount, input.membership.signupRewardCouponTemplateId);
     validateRewardCoupon(input.membership.referralRewardEnabled, input.membership.referralRewardType, Math.max(input.membership.referrerRewardAmount, input.membership.inviteeRewardAmount), input.membership.referralRewardCouponTemplateId);
-    const supportedNotificationEvents = new Set(["member.registered", "referral.rewarded", "order.created", "order.confirmed", "order.cancelled", "order.pickup_overdue", "order.no_show", "pickup.completed", "return.completed", "pickup.reminder", "return.reminder", "order.overdue", "qualification.reviewed", "refund.completed", "asset.exception"]);
+    const supportedNotificationEvents = new Set(["member.registered", "referral.rewarded", "order.created", "order.confirmed", "order.cancelled", "order.pickup_overdue", "order.no_show", "pickup.completed", "return.completed", "pickup.reminder", "return.reminder", "order.overdue", "qualification.reviewed", "refund.completed", "asset.exception", "waitlist.available", DISPATCH_INCIDENT_NOTIFICATION_EVENT]);
     if (!input.notifications.editableChannels.length || input.notifications.enabledEvents.some((event) => !supportedNotificationEvents.has(event))) throw new BadRequestException("通知渠道不能为空，且只能启用已注册的系统事件");
     const nextSettings = {
       ...input,
@@ -1843,16 +1869,34 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   async saveAsset(tenantId: string, input: SaveRentalAssetRequest) {
     // Keep the checked request fixed across configuration, inventory and hook waits.
-    input = structuredClone(input);
+    return this.writeAsset(tenantId, structuredClone(input));
+  }
+
+  private async assetWriteContext(tenantId: string, tx?: TTransaction) {
+    if (tx) {
+      // 再登记沿签退事务的原配置校验型号、仓储地点及品类。禁止另连读取或发布未提交的配置。
+      const { snapshot, binding, definition } = await this.categoryWriteContext(tenantId, undefined, false, tx);
+      if (!snapshot?.effectiveProfile || !snapshot.businessSettings) throw new ConflictException("再次入库需要完整的经营空间档案和经营设置");
+      return { state: snapshot, binding, definition };
+    }
     const state = await this.factContext(tenantId);
+    return { state, ...await this.categoryWriteContext(tenantId, state.profile.categoryCode) };
+  }
+
+  private async writeAsset(tenantId: string, input: SaveRentalAssetRequest, reentry?: { tx: TTransaction; ref: AssetReentry }) {
+    const { state, definition, binding } = await this.assetWriteContext(tenantId, reentry?.tx);
     const group = this.group(state, input.itemGroupId);
     if (group.inventoryMode !== RentalInventoryMode.Serialized) throw new BadRequestException("只有序列化库存可以登记独立资产");
     const location = this.activeLocation(state, input.locationId, "storage");
     if (!input.assetNo?.trim()) throw new BadRequestException("资产编号不能为空");
-    const writeContext = await this.categoryWriteContext(tenantId, state.profile.categoryCode);
-    const definition = writeContext.definition;
     const assetNo = input.assetNo.trim();
-    const assets = await this.factStore.listAssets(tenantId);
+    const assets = await this.factStore.listAssets(tenantId, reentry?.tx);
+    if (reentry) {
+      const prior = assets.find(row => row.id === reentry.ref.originalId);
+      if (!prior?.exit || prior.exit.serialArchived || prior.status !== RentalAssetStatus.Disabled
+        || prior.serialNo !== input.serialNo || prior.itemGroupId !== group.id) throw new ConflictException("原签退设备或序列号不符");
+      input.attributes = structuredClone(prior.attributes);
+    }
     const existing = input.id ? assets.find((row) => row.id === input.id) : undefined;
     if (input.id && !existing) throw new NotFoundException("资产不存在");
     const assetAttributes = { ...(input.attributes ?? {}) };
@@ -1870,7 +1914,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       assets,
       input.id,
       attributeAliases,
-      (asset) => ({ serialNo: asset.serialNo })
+      (asset) => ({ serialNo: asset.exit?.serialArchived || asset.id === reentry?.ref.originalId ? "" : asset.serialNo })
     );
     if (assets.some((row) => row.assetNo === assetNo && row.id !== input.id)) throw new ConflictException("资产编号已存在");
     const timestamp = now();
@@ -1880,11 +1924,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       locationId: location.id, locationName: location.name, status: input.status ?? existing?.status ?? RentalAssetStatus.Available,
       attributes: reconciledAttributes.stored, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp
     };
-    await this.runHook(tenantId, "item_onboarding", { type: "asset", id: result.id }, { ...result, attributes: reconciledAttributes.active, serialNo: supportsSerialNo ? result.serialNo : undefined });
+    await this.runHook(tenantId, "item_onboarding", { type: "asset", id: result.id },
+      { ...result, attributes: reconciledAttributes.active, serialNo: supportsSerialNo ? result.serialNo : undefined }, reentry?.tx);
     await this.factStore.upsertAsset(
       result,
       this.uniqueAttributeClaims(definition.businessModel.assetFields, "asset", assetAttributes, attributeAliases),
-      { reason: input.id ? "资产资料维护" : "资产登记", operator: input.operator }, writeContext.binding
+      { reason: reentry?.ref.reason ?? (input.id ? "资产资料维护" : "资产登记"), operator: input.operator }, binding, reentry
     );
     return result;
   }
@@ -1901,9 +1946,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   async listStockDispositions(tenantId: string, orderId?: string) {
-    this.workspaceOf(tenantId);
-    if (orderId) await this.requireOrder(tenantId, orderId);
-    return this.factStore.listStockDispositions(tenantId, orderId);
+    const workspaceId = this.workspaceOf(tenantId);
+    const order = orderId ? await this.requireOrder(tenantId, orderId) : undefined;
+    const receipts = await this.factStore.listStockDispositions(tenantId, orderId);
+    const actor = getRequestIdentity();
+    // 处置列表本身沿原读权。只有当前原单读者才能在该订单内看到分配关系。
+    if (!order || order.id !== orderId || order.tenantId !== tenantId || !actor?.userId || actor.isSaasAdmin
+      || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId
+      || (actor.audience !== "operator" && actor.audience !== "staff")
+      || !(actor.isPlatformAdmin || actor.permissions?.includes("*") || actor.permissions?.includes("rental-os:order:view"))) return receipts;
+    return linkDispositionAllocations(order, workspaceId, receipts);
   }
 
   async listWorkOrders(tenantId: string, status?: RentalWorkOrderStatus) {
@@ -1912,6 +1964,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new BadRequestException("养护工单状态无效");
     }
     return this.factStore.listWorkOrders(tenantId, status);
+  }
+
+  cleaningSource(tenantId: string, id: string, original?: import("./work-order-cleaning").CleaningOriginal) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.cleaningSource) throw new ServiceUnavailableException("原清洁工单读取未装配");
+    return this.factStore.cleaningSource(tenantId, id, original);
+  }
+
+  commandCleaning(request: import("./work-order-cleaning").CleaningRequest, operator: string, tx: TTransaction) {
+    this.workspaceOf(request.source.tenantId);
+    if (!this.factStore.commandCleaning || !tx) throw new ServiceUnavailableException("清洁分批原事务未装配");
+    return this.factStore.commandCleaning(request, operator, tx);
   }
 
   async listWorkOrderAssignees(tenantId: string, locationId?: string): Promise<RentalWorkOrderAssignee[]> {
@@ -1929,6 +1993,61 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("调拨经营时区配置缺失或无效");
     if (requestFingerprint(getRequestIdentity()) !== identity) throw new ForbiddenException("调拨选项读取期间身份变化");
     return { ...options, timeZone };
+  }
+  async assetTimeReport(tenantId: string, value: unknown, exporting: boolean) {
+    if (!this.factStore.assetTimeReport) throw new ServiceUnavailableException("经营时间汇总未装配");
+    return this.utilizationRead(tenantId, [], undefined, undefined, (_asOf, zone) =>
+      this.factStore.assetTimeReport!(tenantId, value, exporting, zone));
+  }
+
+  async assetUtilization(tenantId: string, value: unknown, tx?: TTransaction, observedAt?: string): Promise<AssetUtilizationView> {
+    const parsed = AssetUtilizationQuerySchema.safeParse(value);
+    if (!parsed.success) throw new BadRequestException("请选择单件、批次或地点数量库存，并指定经营期间");
+    const { startAt, endAt, ...target } = parsed.data;
+    if (!this.factStore.assetUtilization) throw new ServiceUnavailableException("经营时间读取未装配");
+    return this.utilizationRead(tenantId, [parsed.data], tx, observedAt, (asOf, zone) =>
+      this.factStore.assetUtilization!(tenantId, target, { startAt, endAt, asOf }, zone, tx));
+  }
+
+  /** 经营台内部批读。所有期间共用原 RepeatableRead 事务、观察时点和营业时区，按输入顺序返回。 */
+  async assetUtilizationBatch(tenantId: string, values: readonly AssetUtilizationQuery[], tx?: TTransaction,
+    observedAt?: string): Promise<AssetUtilizationView[]> {
+    const parsed = AssetUtilizationQuerySchema.array().min(1).max(100).safeParse(values);
+    if (!parsed.success) throw new BadRequestException("请指定一至一百个经营对象及期间");
+    if (!this.factStore.assetUtilizationBatch) throw new ServiceUnavailableException("经营期间批读未装配");
+    return this.utilizationRead(tenantId, parsed.data, tx, observedAt, (asOf, zone) =>
+      this.factStore.assetUtilizationBatch!(tenantId, parsed.data, asOf, zone, tx));
+  }
+
+  async fixedCompositionUtilization(tenantId: string, value: unknown, tx?: TTransaction,
+    observedAt?: string): Promise<CompositionUtilizationView> {
+    const parsed = CompositionUtilizationQuerySchema.safeParse(value);
+    if (!parsed.success) throw new BadRequestException("请指定固定组合及经营期间");
+    const { compositionId, startAt, endAt } = parsed.data;
+    if (!this.factStore.fixedCompositionUtilization) throw new ServiceUnavailableException("组合经营时间读取未装配");
+    return this.utilizationRead(tenantId, [parsed.data], tx, observedAt, (asOf, zone) =>
+      this.factStore.fixedCompositionUtilization!(tenantId, compositionId, { startAt, endAt, asOf }, zone, tx));
+  }
+
+  private async utilizationRead<T>(tenantId: string, ranges: { startAt: string; endAt: string }[],
+    tx: TTransaction | undefined, observedAt: string | undefined,
+    read: (asOf: string, zone: (current: TTransaction) => Promise<string>) => Promise<T>) {
+    const asOf = tx && observedAt ? observedAt : new Date().toISOString();
+    const at = Date.parse(asOf);
+    if (!(at <= Date.now()) || ranges.some(row => !(Date.parse(row.startAt) < Date.parse(row.endAt) && Date.parse(row.endAt) <= at)))
+      throw new BadRequestException("经营期间须早于观察时点且起止有效");
+    const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
+    if (!this.configStore.readReadinessConfiguration) throw new ServiceUnavailableException("经营时间读取未装配");
+    const result = await read(asOf, async current => {
+      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId, current);
+      const zone = config.businessSettings?.calendar.timeZone;
+      if (config.tenantId !== tenantId || config.workspaceId !== workspaceId || !zone || !isValidTimeZone(zone))
+        throw new ConflictException("经营时间缺少当前营业时区");
+      return zone;
+    });
+    if (this.workspaceOf(tenantId) !== workspaceId || identity !== requestFingerprint(getRequestIdentity()))
+      throw new ForbiddenException("经营时间读取期间身份或范围变化");
+    return result;
   }
   async assetOperatingProfile(tenantId: string, assetId: string) {
     const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
@@ -1963,6 +2082,65 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!this.factStore.assetAcquisition) throw new ServiceUnavailableException("取得凭证事实未装配");
     return this.acquisitionRead(tenantId, () => this.factStore.assetAcquisition!(tenantId, id, allowMissing));
   }
+  partnerAgreements(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.partnerRepository) throw new ServiceUnavailableException("合作供给原件未装配");
+    return this.factStore.partnerRepository(() => this.assetAccounting(tenantId), async (tx, ref) => {
+      await this.writeAsset(tenantId, { assetNo: ref.assetNo, serialNo: ref.serialNo, itemGroupId: ref.groupId,
+        locationId: ref.locationId, operator: ref.actorId, status: RentalAssetStatus.Disabled }, { tx, ref });
+    });
+  }
+  private purchaseReturns(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.purchaseReturnRepository) throw new ServiceUnavailableException("采购退回原件未装配");
+    return this.factStore.purchaseReturnRepository();
+  }
+  async assetPurchaseReturns(tenantId: string, query: unknown): Promise<import("./asset-purchase-returns").PurchaseReturnView> {
+    return (await this.acquisitionRead(tenantId, () => this.purchaseReturns(tenantId).read(tenantId, query)))!;
+  }
+  commandPurchaseReturn(tenantId: string, claimId: string, input: import("./asset-purchase-returns").PurchaseReturnCommand, tx: TTransaction) {
+    return this.purchaseReturns(tenantId).command(tx, tenantId, claimId, input);
+  }
+  verifyPurchaseReturnReceipt(tenantId: string, original: import("./purchase-return-policy").OriginalReturn) {
+    return this.purchaseReturns(tenantId).verifyReceipt(tenantId, original);
+  }
+  private exitRepository(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.assetExitRepository) throw new ServiceUnavailableException("资产退出事实未装配");
+    return this.factStore.assetExitRepository();
+  }
+  async assetExitSource(tenantId: string, kind: import("./asset-exit").AssetExitKind, id: string) {
+    return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).source(tenantId, kind, id)))!;
+  }
+  /** 经营建议内部读口。处置资格取当前原件，期间及政策只能按固定截止取证。 */
+  async assetExitBasisIn(tx: TTransaction, tenantId: string, target: AssetPeriodTarget, asOf: string,
+    month: string | undefined, preparing: boolean) {
+    if (!tx) throw new ServiceUnavailableException("退出评估缺少原业务事务");
+    return this.utilizationRead(tenantId, [], tx, asOf, async (at, zone) => {
+      const subject = await this.exitRepository(tenantId).sourceIn(tx, tenantId, target.kind, target.id, preparing);
+      const period = month ? await this.assetAccounting(tenantId).periodAt(tx, tenantId, target, month, at) : null;
+      return { ...subject, source: { ...subject.source, timeZone: await zone(tx) }, period };
+    });
+  }
+  async assetExits(tenantId: string, query: unknown) {
+    return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).list(tenantId, query)))!;
+  }
+  async assetExit(tenantId: string, id: string, query: unknown = {}) {
+    return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).read(tenantId, id, query)))!;
+  }
+  verifyAssetExitReceipt(tenantId: string, receipt: Exclude<import("./asset-exit").AssetExitReceipt, { status: "unknown" }>,
+    proposal: import("./postgres-asset-exit").ExitReference | null) {
+    return this.exitRepository(tenantId).verifyReceipt(tenantId, receipt, proposal);
+  }
+  async commandAssetExit(tenantId: string, id: string, action: import("./asset-exit").AssetExitAction, value: unknown, tx: TTransaction) {
+    const workspaceId = this.workspaceOf(tenantId);
+    if (!tx || !this.configStore.readReadinessConfiguration) throw new ServiceUnavailableException("资产退出原库存事务或营业配置未装配");
+    const config = await this.configStore.readReadinessConfiguration(tenantId, workspaceId, tx);
+    const timeZone = config.businessSettings?.calendar.timeZone;
+    if (config.tenantId !== tenantId || config.workspaceId !== workspaceId || !timeZone || !isValidTimeZone(timeZone))
+      throw new ConflictException("资产退出营业时区不可用");
+    return this.exitRepository(tenantId).command(tx, tenantId, id, action, value, timeZone);
+  }
   operatingLot(tenantId: string, id: string, allowMissing = false) {
     if (!this.factStore.operatingLot) throw new ServiceUnavailableException("经营批次事实未装配");
     return this.acquisitionRead(tenantId, () => this.factStore.operatingLot!(tenantId, id, allowMissing));
@@ -1970,6 +2148,42 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   fixedComposition(tenantId: string, id: string, allowMissing = false) {
     if (!this.factStore.fixedComposition) throw new ServiceUnavailableException("固定组合事实未装配");
     return this.acquisitionRead(tenantId, () => this.factStore.fixedComposition!(tenantId, id, allowMissing));
+  }
+  fixedCompositionAccounting(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccounting || !funding) throw new ServiceUnavailableException("固定组合经营期间或资金来源未装配");
+    return this.factStore.fixedCompositionAccounting(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  fixedCompositionAccountingExport(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingExport || !funding) throw new ServiceUnavailableException("固定组合经营导出或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingExport(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  fixedCompositionAccountingTrend(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingTrend || !funding) throw new ServiceUnavailableException("固定组合跨期趋势或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingTrend(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  fixedCompositionAccountingTrendExport(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingTrendExport || !funding) throw new ServiceUnavailableException("固定组合跨期导出或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingTrendExport(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
   }
   fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) {
     this.workspaceOf(tenantId); if (!this.factStore.fixedCompositionReceiptRevision) throw new ServiceUnavailableException("固定组合原操作未装配");
@@ -1987,9 +2201,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     this.workspaceOf(tenantId); if (!this.factStore.commandFixedComposition || !tx) throw new ServiceUnavailableException("固定组合原事务未装配");
     return this.factStore.commandFixedComposition(tenantId, id, action, input, tx);
   }
-  operatingLotReceiptRevision(tenantId: string, id: string, allowMissing: boolean) {
+  operatingLotReceiptRevision(tenantId: string, id: string, allowMissing: boolean,
+    receipt?: Extract<import("./operating-lots").LotReceipt, { status: "committed" }>) {
     this.workspaceOf(tenantId); if (!this.factStore.operatingLotReceiptRevision) throw new ServiceUnavailableException("经营批次原操作未装配");
-    return this.factStore.operatingLotReceiptRevision(tenantId, id, allowMissing);
+    return this.factStore.operatingLotReceiptRevision(tenantId, id, allowMissing, receipt);
   }
   async operatingLots(tenantId: string, after?: string, acquisitionId?: string) {
     if (!this.factStore.operatingLots) throw new ServiceUnavailableException("经营批次事实未装配");
@@ -2043,6 +2258,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!this.factStore.orderRentBasis) throw new ServiceUnavailableException("原始租金依据暂不可读");
     return this.factStore.orderRentBasis(tenantId, id);
   }
+  previewLotRent(tenantId: string, id: string, input: import("./order-rent-confirmation").LotRentPreviewInput) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.previewLotRent) throw new ServiceUnavailableException("原数量批次归集暂不可读");
+    return this.factStore.previewLotRent(tenantId, id, input);
+  }
   confirmedOriginalRent(tenantId: string, id: string) {
     this.workspaceOf(tenantId);
     if (!this.factStore.confirmedOriginalRent) throw new ServiceUnavailableException("原确认租金分摊暂不可读");
@@ -2055,6 +2275,62 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const corporate = this.corporateSettlement;
     if (!corporate?.readOrderRentCash) throw new ServiceUnavailableException("企业原核销读取未装配");
     return corporate.readOrderRentCash(tenantId, workspaceId, id, tx);
+  }
+
+  private assetAccounting(tenantId: string) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.assetAccountingRepository || !funding) throw new ServiceUnavailableException("经营期间或资金来源未装配");
+    return this.factStore.assetAccountingRepository(async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  /** 仅在联合读取的原事务内比较。营业时区和资产范围均由本域重核。 */
+  async operatingComparison(tx: TTransaction, tenantId: string, key: import("./waitlist").WaitlistModelKey,
+    window: import("./asset-utilization").AssetUtilizationWindow, zone: string) {
+    if (!tx || !this.factStore.operatingComparison) throw new ServiceUnavailableException("缺少联合经营来源");
+    return this.utilizationRead(tenantId, [window], tx, window.asOf, async (_at, currentZone) => {
+      if (await currentZone(tx) !== zone) throw new ConflictException("经营时区已变化，请重新查询");
+      return this.factStore.operatingComparison!(tx, tenantId, key, window, zone, this.assetAccounting(tenantId));
+    });
+  }
+  assetReport(tenantId: string, query: unknown, exporting: boolean) {
+    return this.assetAccounting(tenantId).report(tenantId,query,exporting);
+  }
+  assetPeriod(tenantId: string, target: AssetPeriodTarget, month: string, exporting: boolean, token?: string) {
+    return this.assetAccounting(tenantId).read(tenantId, target, month, exporting, token);
+  }
+  verifyAssetPeriodReceipt(tenantId: string, receipt: Exclude<AssetPeriodReceipt, { status: "unknown" }>) {
+    return this.assetAccounting(tenantId).verifyReceipt(tenantId, receipt);
+  }
+  commandAssetPeriod(tenantId: string, target: AssetPeriodTarget, input: AssetPeriodCommand, tx: TTransaction) {
+    if (!tx) throw new ServiceUnavailableException("经营期间缺少原业务事务");
+    return this.assetAccounting(tenantId).command(tx, tenantId, target, input);
+  }
+  async orderAssetAccounting(tenantId: string, id: string, existingTx?: TTransaction, includeCash = false) {
+    const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
+    const funding = this.funding;
+    if (!this.factStore.orderAssetAccounting || !this.configStore.readReadinessConfiguration || !funding)
+      throw new ServiceUnavailableException("经营核对的原订单、时区或资金来源未装配");
+    const readZone = async () => {
+      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId, existingTx);
+      const timeZone = config.businessSettings?.calendar.timeZone;
+      if (!timeZone || !isValidTimeZone(timeZone) || config.tenantId !== tenantId || config.workspaceId !== workspaceId)
+        throw new ConflictException("经营核对需要有效的营业时区");
+      if (identity !== requestFingerprint(getRequestIdentity()) || workspaceId !== this.workspaceOf(tenantId))
+        throw new ForbiddenException("经营核对期间身份或范围变化");
+      return timeZone;
+    };
+    const zone = await readZone();
+    // 原经营核对已在锁内复核本单的每笔收付。只给显式请求的订单明细，不传给联合统计。
+    let cashDetail: import("./confirmed-rent-cash").ConfirmedRentCash | undefined;
+    const snapshot = await this.factStore.orderAssetAccounting(tenantId, id, zone,
+      async (tenant, workspace, order, tx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }), existingTx,
+      includeCash && !existingTx ? cash => { cashDetail = cash; } : undefined);
+    if (zone !== await readZone()) throw new ConflictException("经营时区已变化，请重新核对");
+    return cashDetail ? { ...snapshot, cashDetail } : snapshot;
   }
 
   confirmedOriginalRentCash(tenantId: string, id: string) {
@@ -2133,8 +2409,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
   confirmOriginalRent(tenantId: string, id: string, input: import("./order-rent-confirmation").ConfirmRentInput, tx: TTransaction) {
     this.workspaceOf(tenantId);
-    if (!tx || !this.factStore.confirmOriginalRent) throw new ServiceUnavailableException("原租金分摊确认事务未装配");
-    return this.factStore.confirmOriginalRent(tenantId, id, input, tx);
+    const funding = this.funding;
+    if (!tx || !this.factStore.confirmOriginalRent || !funding) throw new ServiceUnavailableException("原租金分摊确认事务或原款读取未装配");
+    return this.factStore.confirmOriginalRent(tenantId, id, input, tx,
+      async (tenant, workspace, order, sourceTx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, sourceTx),
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, sourceTx, record) }));
   }
   verifyRentConfirmationReceipt(tenantId: string, id: string, key?: { quoteLine: number; previewToken: string }) {
     this.workspaceOf(tenantId);
@@ -2384,7 +2663,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       this.factStore.activeReservations(tenantId)
     ]);
     return stocks.map((row) => {
-      const reservedQuantity = this.reservedQuantity(reservations, row.itemGroupId, row.locationId);
+      const reservedQuantity = poolReservedQuantity(reservations, row.itemGroupId, row.locationId);
       return { ...row, reservedQuantity, availableQuantity: Math.max(0, row.onHandQuantity - row.maintenanceQuantity - reservedQuantity) };
     });
   }
@@ -2438,6 +2717,174 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * original arithmetic is shared; final order admission still locks/rechecks. */
   async readAvailability(tenantId: string, value: RentalAvailabilityRequest): Promise<RentalAvailabilityResult> {
     return this.readAvailabilityFrom(tenantId, value);
+  }
+
+  /** 候补沿本次原试算的价格、套装及周转依据读整单。复核均在同一只读业务快照内，正式建单仍须锁后重算。 */
+  async readWaitlistSupply(tenantId: string, quote: RentalQuoteSnapshotV1, verify: (tx: TTransaction) => Promise<void>,
+    reviewEquipment?: WaitlistEquipmentReview) {
+    const [result] = await this.readWaitlistSupplyBatch(tenantId, [{ quote, verify, reviewEquipment }]);
+    return result;
+  }
+
+  async readWaitlistSupplyBatch(tenantId: string, checks: readonly {
+    quote: RentalQuoteSnapshotV1; verify: (tx: TTransaction) => Promise<void>; reviewEquipment?: WaitlistEquipmentReview;
+  }[]) {
+    if (!checks.length || checks.length > WAITLIST_SUPPLY_BATCH_SIZE) throw new BadRequestException("候补供给批量范围无效");
+    const workspaceId = this.workspaceOf(tenantId), binding = requestFingerprint(getRequestIdentity());
+    const assertCurrent = () => {
+      if (binding !== requestFingerprint(getRequestIdentity()) || this.workspaceOf(tenantId) !== workspaceId)
+        throw new ForbiddenException("候补观察期间身份或范围变化");
+    };
+    const { factStore } = this;
+    if (!factStore.observeWaitlistSupply) throw new ServiceUnavailableException("候补观察未装配");
+    const { customerId, fulfillmentLocationId: locationId } = checks[0].quote.request;
+    const catalog = new Set<string>(), required = new Set<string>(), consumables = new Set<string>(), stockIds = new Set<string>();
+    const plans = checks.map(({ quote, verify, reviewEquipment }) => {
+      if (quote.request.customerId !== customerId || quote.request.fulfillmentLocationId !== locationId)
+        throw new ForbiddenException("候补观察不能跨客户或取货地点");
+      const plan = this.waitlistSupplyPlan(tenantId, workspaceId, quote, verify, reviewEquipment);
+      for (const group of plan.basis.groups) {
+        catalog.add(group.id);
+        if (!plan.required.has(group.id)) continue;
+        required.add(group.id);
+        if (group.inventoryMode === RentalInventoryMode.Quantity || group.inventoryMode === RentalInventoryMode.Consumable)
+          stockIds.add(group.id);
+        if (group.inventoryMode === RentalInventoryMode.Consumable) consumables.add(group.id);
+      }
+      return plan;
+    });
+    if (catalog.size > 100) throw new BadRequestException("候补批量涉及的型号过多");
+    const result = await factStore.observeWaitlistSupply(tenantId, workspaceId, async tx => {
+      if (!factStore.readAvailabilitySnapshot) throw new ServiceUnavailableException("候补库存读取未装配");
+      // 原准入按地点排序锁定并逐项核能力。不能把同店自取的结论用于配送，或跳过异店归还。
+      assertCurrent();
+      await this.fulfillmentAdmission(tenantId, plans.flatMap(plan => plan.requirements), tx);
+      for (const plan of plans) {
+        assertCurrent();
+        await plan.verifyQuote(tx);
+      }
+      // 一次核原目录（含可选替换件），逐份与冻结的完整组成比对。实际扣量只用每份的必选池。
+      const groups = await readInventoryDependencies(this.configStore, tenantId, workspaceId, [...catalog], tx, "quote", assertCurrent);
+      const verified = [];
+      for (const plan of plans) {
+        assertCurrent();
+        assertInventoryBasisContext(plan.basis, plan.lines, groups);
+        verified.push({ plan, services: await plan.verifyBooking(tx) });
+      }
+      assertCurrent();
+      if (!factStore.partnerSupply) throw new ServiceUnavailableException("候补合作供给复核未装配");
+      const partner = await factStore.partnerSupply(tenantId, workspaceId,
+        [...required].map(itemGroupId => ({ itemGroupId, locationId })), tx);
+      assertCurrent();
+      const admissions = plans.map(({ window }) => partner({ ...window,
+        ...bufferedRentalPeriod(window.startAt, window.endAt, window.ruleSnapshot) }));
+      const [first, ...additional] = plans.map((plan, index) => ({ ...plan.window, blockedAssets: admissions[index].blockedAssets }));
+      const snapshot = await factStore.readAvailabilitySnapshot(tenantId, workspaceId, { locationId,
+        itemGroupIds: [...required] }, tx, { ...first, additional, consumableIds: [...consumables], stockIds: [...stockIds] });
+      const capacities = [snapshot.waitlistCapacity, ...snapshot.waitlistAlternatives ?? []];
+      if (capacities.length !== plans.length) throw new ServiceUnavailableException("候补方案与库存窗口数量不符");
+      return verified.map(({ plan, services }, index) => plan.evaluate(partnerInventory(snapshot, admissions[index]), capacities[index], services));
+    });
+    assertCurrent();
+    return result;
+  }
+
+  private waitlistSupplyPlan(tenantId: string, workspaceId: string, quote: RentalQuoteSnapshotV1,
+    verify: (tx: TTransaction) => Promise<void>, reviewEquipment?: WaitlistEquipmentReview) {
+    const actor = getRequestIdentity();
+    const { request, membershipSnapshot, serviceSnapshots = [], sourceSnapshot } = quote;
+    if (!actor?.userId || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId || actor.isSaasAdmin
+      || sourceSnapshot?.actor.id !== actor.userId || sourceSnapshot.workspaceId !== workspaceId || sourceSnapshot.audience !== actor.audience
+      || quote.tenantId !== tenantId || !membershipSnapshot || membershipSnapshot.personalCustomerId !== request.customerId
+      || actor.audience === "client" && request.customerId !== actor.userId) throw new ForbiddenException("候补观察身份与报价不一致");
+    const locations = getRequestStaffLocationIds();
+    const selected = [request.fulfillmentLocationId, request.returnLocationId ?? request.fulfillmentLocationId,
+      ...serviceSnapshots.map(service => service.serviceLocationId)];
+    if (locations && selected.some(id => !locations.includes(id))) throw new ForbiddenException("候补履约地点不可访问");
+    const { memberships, serviceCapacities } = this;
+    if (!memberships || !quote.categoryVersionId || typeof verify !== "function")
+      throw new ServiceUnavailableException("候补缺少原库存、报价或会员读取能力");
+    const groups = inventoryBasisGroups(quote.inventoryBasis, tenantId, workspaceId, request.lines);
+    const period = bufferedRentalPeriod(request.startAt, request.endAt, quote.ruleSnapshot);
+    this.validatePeriod(request.startAt, request.endAt);
+    const locationId = request.fulfillmentLocationId;
+    const required = new Set(request.lines.map(line => line.itemGroupId!));
+    for (const group of groups) {
+      if (!required.has(group.id)) continue;
+      for (const part of group.bundleComponents) if (!part.optional) required.add(part.itemGroupId);
+    }
+    const basis = { ...quote.inventoryBasis!, groups };
+    const timeZone = quote.pricingContext?.timeZone;
+    if (!timeZone || !isValidTimeZone(timeZone)) throw new ServiceUnavailableException("候补缺少原报价营业时区");
+    const window = { startAt: request.startAt, endAt: request.endAt, categoryCode: quote.categoryCode, timeZone, reviewEquipment,
+      fulfillmentLocationId: locationId, returnLocationId: request.returnLocationId, fulfillmentMode: request.fulfillmentMode,
+      ruleSnapshot: quote.ruleSnapshot };
+    const requirements: RentalFulfillmentRequirement[] = [{ locationId, capability:
+      ["delivery", "onsite_delivery"].includes(request.fulfillmentMode) ? "delivery" : "pickup",
+      partner: request.fulfillmentMode === "partner_pickup_return" }, { locationId: selected[1], capability: "return" }];
+    const verifyQuote = async (tx: TTransaction) => {
+      await verify(tx);
+      await validateNewQuoteCapabilitySnapshot(tx, workspaceId, quote);
+      await validateQuotedCapabilityRequirements(tx, workspaceId, quote);
+    };
+    const verifyBooking = async (tx: TTransaction) => {
+      const rule = quote.ruleSnapshot.qualification;
+      const qualification = await memberships.assertBookingQualificationForAction(tenantId, workspaceId, membershipSnapshot,
+        rule, "submit", { minimumValidityFromAt: request.startAt, validThroughAt: request.endAt }, tx);
+      if (!qualification || typeof qualification !== "object" || !("ok" in qualification) || qualification.ok !== true
+        || rule.required && (!("qualificationType" in qualification) || typeof qualification.qualificationType !== "string"))
+        throw new ServiceUnavailableException("候补缺少原资格结论");
+      // 候补可选 50 项，原服务读口每次最多 20 项。原报价每服务一行且容量归属单一服务，
+      // 先核唯一性，再在同一库存快照内分批，避免跨批漏计共享容量。
+      let services;
+      if (serviceSnapshots.length) {
+        if (!serviceCapacities) throw new ServiceUnavailableException("候补服务容量未装配");
+        if (new Set(serviceSnapshots.map(row => row.serviceId)).size !== serviceSnapshots.length)
+          throw new ConflictException("候补报价存在重复服务，请核对原清单");
+        const batches = [];
+        for (let offset = 0; offset < serviceSnapshots.length; offset += 20) {
+          const batch = await serviceCapacities.readAvailabilityForQuote(tenantId, serviceSnapshots.slice(offset, offset + 20), tx);
+          if (typeof batch?.available !== "boolean" || batch.reservation !== "not_attempted" || batch.maintenance !== "not_attempted")
+            throw new ServiceUnavailableException("候补缺少服务容量只读依据");
+          batches.push(batch);
+        }
+        services = batches.length === 1 ? batches[0] : { ...batches[0], available: batches.every(row => row.available),
+          fingerprint: requestFingerprint(batches.map(row => row.fingerprint)) };
+      }
+      return services;
+    };
+    const evaluate = (snapshot: RentalAvailabilitySnapshot, capacity: RentalAvailabilitySnapshot["waitlistCapacity"],
+      services: Awaited<ReturnType<typeof verifyBooking>>) => {
+      if (!capacity) throw new ServiceUnavailableException("候补缺少连续配货依据");
+      const deficits: WaitlistDeficit[] = [];
+      const demand = { ...period, locationId, lines: request.lines.map(line => ({ itemGroupId: line.itemGroupId!, quantity: line.quantity })) };
+      // 未实收的份额仍占用本次查询窗，连已有缺件的清单也须给出实物缺口。仅在不足时核对预计归还的影响。
+      const pending = snapshot.reservations.some(row => required.has(row.itemGroupId) && row.awaitingReturn
+        && (row.startAt > period.startAt || row.endAt < period.endAt));
+      const physical = pending ? { ...snapshot, reservations: snapshot.reservations.map(row =>
+        row.awaitingReturn ? { ...row, ...period } : row) } : snapshot;
+      const { confirmed, planned, qualified, equipment, documentRejectedGroups } = capacity;
+      const inventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, qualified);
+      const documentDeficits = deficits.filter(row => documentRejectedGroups.has(row.itemGroupId));
+      // 缺件池和实物逐行结论须取自同一次核算。证照不足可与另一行缺货并存，候选仍按具备证照的容量准入。
+      let physicalInventory = inventory;
+      if (!inventory.available && deficits.some(({ itemGroupId }) =>
+        (confirmed.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0))) {
+        deficits.length = 0;
+        physicalInventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, confirmed);
+      }
+      // 证照原因取自原实物拒绝标记，再核同池原缺件裁定，筛出本单确受影响的行；公开只投影行号。
+      const physicalMissing = new Map(deficits.map(row => [row.itemGroupId, row.missingQuantity]));
+      const documentRestrictedLineIndexes = [...new Set(documentDeficits
+        .filter(row => (physicalMissing.get(row.itemGroupId) ?? 0) < row.missingQuantity)
+        .flatMap(row => row.indexes))];
+      const documentRestricted = documentRestrictedLineIndexes.length > 0 || !inventory.available && physicalInventory.available;
+      const pendingReturn = !physicalInventory.available && (pending || deficits.some(({ itemGroupId }) =>
+        (planned.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0)))
+        && this.computeAvailability({ itemGroups: groups }, snapshot, demand, undefined, planned).available;
+      return { inventory, physicalInventory, deficits, services, equipment, pendingReturn, documentRestricted, documentRestrictedLineIndexes };
+    };
+    return { required, window, basis, lines: request.lines, requirements, verifyQuote, verifyBooking, evaluate };
   }
 
   /** ORIGINAL owner-Native read, not inventory reservation or commit evidence.
@@ -2509,7 +2956,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       locationId: input.locationId, itemGroupIds: groups.map(group => group.id)
     }, tx);
     current();
-    return this.computeAvailability({ itemGroups: groups }, snapshot, input);
+    const eligible = await this.partnerInventoryFor(tenantId, snapshot, input, tx);
+    current();
+    return this.computeAvailability({ itemGroups: groups }, eligible, input);
   }
 
   async availability(tenantId: string, input: RentalAvailabilityRequest): Promise<RentalAvailabilityResult> {
@@ -2517,7 +2966,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     this.validatePeriod(input.startAt, input.endAt);
     await this.fulfillmentAdmission(tenantId, [{ locationId: input.locationId }]);
     if (!input.lines?.length) throw new BadRequestException("至少需要一个租赁明细");
-    return this.computeAvailability(state, await this.loadInventorySnapshot(tenantId), input);
+    const snapshot = await this.partnerInventoryFor(tenantId, await this.loadInventorySnapshot(tenantId), input);
+    return this.computeAvailability(state, snapshot, input);
   }
 
   /**
@@ -2546,9 +2996,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     // Verify CURRENT content before locking frozen targets; never expand a changed kit.
     if (quote) await assertRentalInventoryBasis(this.configStore, tenantId, workspaceId, input.lines, quote.inventoryBasis, tx);
     await this.factStore.lockInventoryTargets(tenantId, input.locationId, [...targets.values()], tx);
-    const checked = this.computeAvailability(state, await this.loadInventorySnapshot(tenantId, tx), {
-      ...input, ...bufferedRentalPeriod(input.startAt, input.endAt, rule)
-    });
+    const period = bufferedRentalPeriod(input.startAt, input.endAt, rule);
+    const snapshot = await this.partnerInventoryFor(tenantId, await this.loadInventorySnapshot(tenantId, tx), {
+      ...period, locationId: input.locationId, returnLocationId: quote?.request.returnLocationId,
+      fulfillmentMode: quote?.request.fulfillmentMode
+    }, tx, [...targets.keys()]);
+    const checked = this.computeAvailability(state, snapshot, { ...input, ...period });
     if (!checked.available) throw new ConflictException("库存已被其他订单占用，请重新选择租期或数量");
     return checked;
   }
@@ -2563,16 +3016,34 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     // Controller pricing can already own this transaction. Acquire the same
     // customer gates before workspace/inventory as the later Core commit does.
     if (tx) {
+      if (order.status === RentalCoreOrderStatus.Renting) await assertCollectionMutable(tx, this.workspaceOf(tenantId), order);
       await this.assertOrderQualification(tenantId, order, "extension", newEndAt, tx);
       await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
     }
-    if (order.reservations.some(row => {
-      const group = this.group(state, row.itemGroupId);
-      // 一次性耗材在领取时就已完成消费并释放预占，不存在“部分归还后继续占用”
-      // 的事实；混合订单仍要对其它可归还商品执行原有边界。
-      return group.inventoryMode !== RentalInventoryMode.Consumable && row.releasedQuantity > 0;
-    })) throw new ConflictException("已有部分归还，不能按整单自动续租，请人工处理剩余商品");
-    const period = bufferedRentalPeriod(order.actualRentalStartAt ?? order.startAt, newEndAt, order.ruleSnapshot);
+    // 撤行已经改过原价，不能再按最初的整行数量计租。耗材消耗和换出件的释放也不是部分退租。
+    if (order.lines.some(line => (line.cancelledQuantity ?? 0) > 0))
+      throw new ConflictException("取货前已取消部分商品，续租前请核对剩余商品和租金");
+    const released = order.reservations.filter(row => row.releasedQuantity > 0
+      && this.group(state, row.itemGroupId).inventoryMode !== RentalInventoryMode.Consumable);
+    if (released.length) {
+      const changes = currentExchangePricingIds(order).size ? await this.factStore.listOrderChanges(tenantId, order.id, tx) : [];
+      assertExtensionReleases(order, this.resolveWorkspaceId(tenantId), released, changes);
+    }
+    return this.assertOrderInventoryPeriodAvailable(tenantId, order, order.actualRentalStartAt ?? order.startAt, newEndAt, tx);
+  }
+
+  /** 部分撤行尚未接通改期分摊，保留独立关闭闸门；续租、换货和归还另核完整计价原件。 */
+  private async assertOriginalReschedulePricing(tenantId:string,order:RentalOrder,tx?:TTransaction) {
+    if ((await this.factStore.listOrderChanges(tenantId,order.id,tx)).some(change=>change.type==="reschedule" && change.status==="applied"))
+      throw new ConflictException("订单已有原报价改期，后续重算须先采用该次改期计价原件，不能复用最初报价");
+  }
+
+  /** 原预占换窗和续租共用同一库存锁/上游授权算法；仅在锁后扣除本单预占。 */
+  private async assertOrderInventoryPeriodAvailable(tenantId: string, order: RentalOrder, startAt: string,
+    newEndAt: string, tx?: TTransaction, quote?: RentalQuoteSnapshotV1) {
+    const state = this.state(tenantId), workspaceId = this.workspaceOf(tenantId);
+    const inventoryState = quote ? { itemGroups: inventoryBasisGroups(quote.inventoryBasis, tenantId, workspaceId, quote.request.lines) } : state;
+    const period = bufferedRentalPeriod(startAt, newEndAt, order.ruleSnapshot);
     const demands = new Map<string, { itemGroupId: string; locationId: string; quantity: number }>();
     for (const reservation of order.reservations) {
       const remaining = reservation.quantity - reservation.releasedQuantity;
@@ -2585,27 +3056,226 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!demands.size) throw new ConflictException("订单没有可延长的有效库存占用");
     const ordered = [...demands.values()].sort((a, b) => `${a.locationId}:${a.itemGroupId}`.localeCompare(`${b.locationId}:${b.itemGroupId}`));
     await this.fulfillmentAdmission(tenantId, [...new Set(ordered.map(row => row.locationId))].map(locationId => ({ locationId })), tx);
+    if (quote && tx) await assertRentalInventoryBasis(this.configStore, tenantId, workspaceId, quote.request.lines, quote.inventoryBasis, tx);
     if (tx) {
       for (const demand of ordered) {
         await this.factStore.lockInventoryTargets(tenantId, demand.locationId, [{
-          itemGroupId: demand.itemGroupId, inventoryMode: this.group(state, demand.itemGroupId).inventoryMode
+          itemGroupId: demand.itemGroupId, inventoryMode: this.group(inventoryState, demand.itemGroupId).inventoryMode
         }], tx);
       }
     }
-    const snapshot = await this.loadInventorySnapshot(tenantId, tx);
-    for (const allocation of order.allocations.filter((row) => ACTIVE_ASSIGNMENTS.includes(row.status) && row.assetId)) {
-      const asset = snapshot.assets.find((row) => row.id === allocation.assetId);
-      if (asset) this.assertAssetDocumentsCoverPeriod(state, asset, newEndAt);
-    }
+    const original = await this.loadInventorySnapshot(tenantId, tx);
+    const supply = await this.partnerWindow(tenantId, ordered, { ...period, returnLocationId: order.returnLocationId,
+      fulfillmentMode: order.fulfillmentMode }, tx, order.id);
+    const snapshot = supply ? partnerInventory(original, supply) : original;
+    const assignments = order.allocations.flatMap(row => ACTIVE_ASSIGNMENTS.includes(row.status) && row.assetId ? [row.assetId] : []);
+    const assigned = new Set(assignments);
+    if (assignments.some(id => supply?.blockedAssets.has(id))) throw new ConflictException("上游合作期限未覆盖续租和回收期间");
+    // 补款可能晚于申请。先核当前原单分配及地点，再扣除自己的预占计算余量。
+    const reserved = partnerReservationDemand(snapshot, order.id, assignments.length, assigned);
+    if (ordered.some(row => reserved.get(partnerPoolKey(row)) !== row.quantity))
+      throw new ConflictException("续租原预占与实际分配已变化，请复核原交接");
+    for (const asset of snapshot.assets) if (assigned.has(asset.id)) this.assertAssetDocumentsCoverPeriod(state, asset, newEndAt);
     snapshot.reservations = snapshot.reservations.filter((row) => row.orderId !== order.id);
-    const assigned = new Set(order.allocations.filter((row) => ACTIVE_ASSIGNMENTS.includes(row.status)).map((row) => row.assetId).filter(Boolean));
-    if (snapshot.reservations.some((row) => row.quantity > 0 && overlaps(row.startAt, row.endAt, period.startAt, period.endAt) && row.assetIds?.some((assetId) => assigned.has(assetId)))) {
+    if (snapshot.reservations.some(row => row.quantity > 0 && row.assetIds?.some(id => assigned.has(id)
+      && overlaps(row.startAt, row.endAt, supply?.assetStarts?.get(id) ?? period.startAt, period.endAt)))) {
       throw new ConflictException("本单已分配的资产与后续订单（含准备/周转缓冲）时间冲突，不能续租");
     }
     for (const demand of ordered) {
-      const available = this.availableQuantity(state, snapshot, this.group(state, demand.itemGroupId), demand.locationId, period.startAt, period.endAt, new Set());
-      if (available < demand.quantity) throw new ConflictException("续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间");
+      const group = this.group(inventoryState, demand.itemGroupId);
+      for (const step of partnerDemandSegments(supply, demand, period)) {
+        const available = this.availableQuantity(state, snapshot, group, demand.locationId, step.startAt, step.endAt, new Set());
+        if (available < step.quantity + step.unavailable)
+          throw new ConflictException("续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间");
+      }
     }
+  }
+
+  /** 配送更正仍走原库存、证照、企业及两端地点裁定，不套用自取改期或改变原预占。 */
+  async assertOrderDeliveryAppointmentAvailable(tenantId: string, orderId: string, expectedUpdatedAt: string,
+    quote: RentalQuoteSnapshotV1, tx: TTransaction, collectionAt?: string) {
+    const order = await this.lockedOrder(tenantId, orderId, tx);
+    if (Date.parse(order.updatedAt) !== Date.parse(expectedUpdatedAt)) throw new ConflictException("原订单版本已变化，请重新准备配送更正");
+    await assertDispatchAppointmentMutable(tx, tenantId, this.workspaceOf(tenantId), orderId,
+      collectionAt === undefined ? "outbound" : "collection");
+    const changes = await this.factStore.listOrderChanges(tenantId, orderId, tx);
+    const extensions = await this.factStore.listExtensions(tenantId, orderId, tx);
+    if (collectionAt !== undefined) {
+      const reviews = assertCollectionAppointmentOrder(order, this.workspaceOf(tenantId), quote, changes, extensions.length > 0);
+      const collectionFeeBasis = await readCollectionAppointmentFeeBasis(tx, this.workspaceOf(tenantId), order, reviews);
+      const [cycle] = await tx.$queryRaw<{ present: boolean }[]>(sql`SELECT EXISTS (
+        SELECT 1 FROM rental_cycle_agreements WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${this.workspaceOf(tenantId)} AND "orderId"=${orderId}) AS present`);
+      if (!cycle || cycle.present) throw new ConflictException("周期原单的回收须沿原协议办理，不能以普通配送更正覆盖");
+      await assertCollectionMutable(tx, this.workspaceOf(tenantId), order);
+      const locationId = order.returnLocationId ?? order.fulfillmentLocationId;
+      await this.fulfillmentAdmission(tenantId, [{ locationId, capability: "return" }, { locationId, capability: "delivery" }], tx);
+      return { order, changes, collectionFeeBasis };
+    }
+    assertDeliveryAppointmentOrder(order, this.workspaceOf(tenantId), quote, changes, extensions.length > 0);
+    await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId);
+    for (const row of order.serviceSnapshots ?? []) {
+      if (row.occurrenceId) await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId, row.occurrenceId);
+    }
+    await this.assertOrderFulfillmentAdmission(tenantId, order, tx, true);
+    await this.assertOrderQualification(tenantId, order, "pickup", order.effectiveEndAt ?? order.endAt, tx);
+    await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
+    await this.enterprisePolicies?.assertOrderAction(tenantId, this.workspaceOf(tenantId), order, tx, 0);
+    await this.assertOrderInventoryPeriodAvailable(tenantId, order, order.startAt, order.effectiveEndAt ?? order.endAt, tx, quote);
+    return { order, changes, collectionFeeBasis: undefined };
+  }
+
+  async assertOrderDeliveryAppointmentCapacity(tenantId: string, order: RentalOrder, plan: OrderDeliveryAppointmentPlan, tx: TTransaction) {
+    if (plan.collectionAt !== undefined) {
+      // 回收改约没有新服务份额。已执行的其他服务保留原容量，不借本动作重新预留或确认。
+      if (plan.changedOccurrenceIds.length || (order.serviceSnapshots ?? []).some(row => row.serviceType === "delivery")
+        || requestFingerprint(plan.serviceSnapshots) !== requestFingerprint(order.serviceSnapshots ?? [])
+        || requestFingerprint(plan.deliveryAddressSnapshot ?? null) !== requestFingerprint(order.deliveryAddressSnapshot ?? null))
+        throw new ConflictException("余量回收改约不能更改原地址、服务或服务容量");
+      return;
+    }
+    const changed = new Set(plan.changedOccurrenceIds), before = order.serviceSnapshots ?? [];
+    if (before.some(row => row.requiresCapacity) && !this.serviceCapacities)
+      throw new ServiceUnavailableException("配送服务容量未装配，不能确认更正");
+    if (!this.serviceCapacities) return;
+    const released = before.filter(row => changed.has(row.occurrenceId ?? ""));
+    await this.serviceCapacities.assertServiceChangeForExchange(tenantId, order.id,
+      before.filter(row => !changed.has(row.occurrenceId ?? "")), released, tx);
+    await this.serviceCapacities.assertAvailableForExchange(tenantId, order.id,
+      plan.serviceSnapshots.filter(row => changed.has(row.occurrenceId ?? "")), released, tx);
+  }
+
+  /** 调用者已在本事务核原准备、身份和库存。写入只更正原安排，逐项费用与全部原资金不动。 */
+  async applyOrderDeliveryAppointment(tenantId: string, orderId: string, plan: OrderDeliveryAppointmentPlan,
+    input: DispatchAppointmentConfirmation, operatorId: string, tx: TTransaction, timestamp: string) {
+    const order = await this.lockedOrder(tenantId, orderId, tx);
+    await assertDispatchAppointmentMutable(tx, tenantId, this.workspaceOf(tenantId), orderId,
+      plan.collectionAt === undefined ? "outbound" : "collection");
+    if (!Number.isFinite(Date.parse(timestamp)) || Date.parse(timestamp) <= Date.parse(order.updatedAt)
+      || Date.parse(timestamp) >= Date.parse(plan.expiresAt))
+      throw new ConflictException("配送更正的原版本时点或准备有效期已变化，请重新核对原操作");
+    const versions = (await readDispatchAppointments(tx, { tenantId, workspaceId: this.workspaceOf(tenantId) }, [orderId])).get(orderId);
+    const previousCollectionAt = versions?.at(-1)?.after.collectionAt;
+    if (versions === null || requestFingerprint(deliveryAppointmentSnapshot(order, previousCollectionAt)) !== requestFingerprint(plan.before))
+      throw new ConflictException("原订单或服务已变化，请重新准备并取得客户确认");
+    await this.assertOrderDeliveryAppointmentCapacity(tenantId, order, plan, tx);
+    const beforeSnapshot = deliveryAppointmentSnapshot(this.publicOrder(order), previousCollectionAt);
+    const changed = new Set(plan.changedOccurrenceIds);
+    if (this.serviceCapacities && plan.collectionAt === undefined) {
+      for (const row of (order.serviceSnapshots ?? []).filter(row => row.requiresCapacity && changed.has(row.occurrenceId ?? "")))
+        await this.serviceCapacities.releaseForOccurrence(tenantId, orderId, row.reservationKey, input.reason, timestamp, tx);
+      const moved = plan.serviceSnapshots.filter(row => changed.has(row.occurrenceId ?? ""));
+      await this.serviceCapacities.reserveForOrder(tenantId, { id: order.id, reservations: order.reservations,
+        serviceSnapshots: moved }, deliveryAppointmentRequestKey(plan.changeId), tx, true);
+      await this.serviceCapacities.confirmForOrder(tenantId, orderId, timestamp, tx, true,
+        moved.flatMap(row => row.reservationKey ? [row.reservationKey] : []));
+    }
+    if (plan.collectionAt === undefined) {
+      order.deliveryAddressSnapshot = structuredClone(plan.deliveryAddressSnapshot);
+      order.serviceSnapshots = structuredClone(plan.serviceSnapshots);
+    }
+    order.updatedAt = timestamp;
+    const previous = await this.factStore.listOrderChanges(tenantId, orderId, tx);
+    const change: RentalOrderChange = { id: plan.changeId, tenantId, workspaceId: this.workspaceOf(tenantId), orderId,
+      sequence: (previous.at(-1)?.sequence ?? 0) + 1, type: "delivery_appointment", status: "applied",
+      request: { ...structuredClone(input), type: "delivery_appointment" }, beforeSnapshot,
+      afterSnapshot: deliveryAppointmentSnapshot(this.publicOrder(order), plan.collectionAt ?? previousCollectionAt), diff: { deliveryAppointment: {
+        version: 1, originalQuoteId: plan.originalQuoteId, previousChangeId: plan.previousChangeId,
+        sourceHash: plan.sourceHash, previewHash: plan.hash, changedOccurrenceIds: plan.changedOccurrenceIds,
+        preparedOperationId: input.preparedOperationId, confirmationChannel: "admin_recorded", differenceAmount: 0 } },
+      refundAmount: 0, additionalAmount: 0, depositDelta: 0, preAuthDelta: 0, idempotencyKey: input.operationId,
+      requestedBy: operatorId, appliedBy: operatorId, requestedAt: timestamp, appliedAt: timestamp, createdAt: timestamp };
+    if (plan.collectionAt !== undefined) {
+      // 无新库存或服务写入，仅推进原单 CAS 版本；前批分配、预占和实收原文均保留。
+      await tx.rentalOrder.update({ where: { id: orderId, tenantId, workspaceId: this.workspaceOf(tenantId),
+        updatedAt: new Date(plan.before.updatedAt) }, data: { updatedAt: new Date(timestamp) }, select: { id: true } });
+    } else await this.factStore.saveOrderAggregate(order, [], tx);
+    await this.factStore.insertOrderChange(change, tx);
+    return { order: this.publicOrder(order), change };
+  }
+
+  /** 未领取原单的正式换窗。原报价、原始 endAt、明细原价及所有资金原件不改写。 */
+  async assertOrderRescheduleAvailable(tenantId: string, order: RentalOrder, quote: RentalQuoteSnapshotV1, tx: TTransaction) {
+    const request = quote.request;
+    this.validatePeriod(request.startAt, request.endAt);
+    await this.assertCarrierOrderResourcesMutable(tenantId, order, tx, true);
+    const changes = await this.factStore.listOrderChanges(tenantId, order.id, tx);
+    const extensions = await this.factStore.listExtensions(tenantId, order.id, tx);
+    const identity = (member: RentalOrder["membershipSnapshot"]) => member ? {
+      bookingIdentity: member.bookingIdentity, personalCustomerId: member.personalCustomerId,
+      corporateCustomerId: member.corporateCustomerId, corporateMembershipId: member.corporateMembershipId,
+      enterpriseContractAndPayer: member.enterpriseContractAndPayer, benefitSource: member.benefitSource,
+      personalPlan: member.personalPlan, corporatePlan: member.corporatePlan
+    } : null;
+    if (request.startAt === order.startAt && request.endAt === rentalOrderDueAt(order))
+      throw new ConflictException("新报价未改变原排期，不能记为改期完成");
+    if (request.customerType !== order.customerType || requestFingerprint(identity(quote.membershipSnapshot)) !== requestFingerprint(identity(order.membershipSnapshot)))
+      throw new ConflictException("改期不得变更原预约身份、会员权益或企业付款主体");
+    const lines = (rows: Array<{ itemGroupId?: string; pricingGroupId?: string; quantity: number }>) => rows.map(row =>
+      [row.itemGroupId ?? null, row.pricingGroupId ?? null, row.quantity]).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    if (![RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(order.status)
+      || order.actualRentalStartAt || order.completedAt || order.cancelledAt || order.noShowAt || order.feeReviews?.length
+      || order.allocations.some(row => !["pre_assigned", "locked", "allocated", "released"].includes(row.status))
+      || order.lines.some(row => (row.cancelledQuantity ?? 0) > 0)
+      || !order.reservations.length || order.reservations.some(row => row.releasedQuantity > 0
+        || ![RentalReservationStatus.Confirmed, RentalReservationStatus.Fulfilled].includes(row.status))
+      || extensions.length || changes.some(row => row.type !== "reschedule" || row.status !== "applied")
+      || !["store_pickup_return", "partner_pickup_return", "warehouse_pickup_return"].includes(order.fulfillmentMode)
+      || quote.tenantId !== tenantId || quote.currency !== order.currency || quote.categoryCode !== order.categoryCode
+      || quote.pricingPlanVersion !== order.pricingPlanVersion
+      || request.customerId !== order.customerId || request.fulfillmentLocationId !== order.fulfillmentLocationId
+      || (request.returnLocationId ?? request.fulfillmentLocationId) !== (order.returnLocationId ?? order.fulfillmentLocationId)
+      || request.fulfillmentMode !== order.fulfillmentMode
+      || requestFingerprint(lines(request.lines)) !== requestFingerprint(lines(order.lines))
+      || requestFingerprint(quote.ruleSnapshot) !== requestFingerprint(order.ruleSnapshot)
+      || requestFingerprint(quote.capabilitySnapshot ?? null) !== requestFingerprint(order.capabilitySnapshot ?? null)
+      || requestFingerprint(quote.capabilityRequirementsSnapshot ?? null) !== requestFingerprint(order.capabilityRequirementsSnapshot ?? null)
+      || quote.depositAmount !== order.depositAmount || quote.preAuthAmount !== order.preAuthAmount
+      || (quote.taxRate ?? 0) !== (order.taxRate ?? 0)
+      || quote.serviceAmount !== 0 || order.serviceAmount !== 0 || quote.serviceSnapshots?.length || order.serviceSnapshots?.length
+      || quote.fulfillmentAmount !== 0 || order.fulfillmentAmount !== 0
+      || quote.discountAmount !== 0 || order.discountAmount !== 0 || quote.couponAmount !== 0 || order.couponAmount !== 0
+      || quote.membershipBenefitEvaluations?.length || order.membershipBenefitEvaluations?.length
+      || quote.rentalAmount !== quote.payableAmount || !Number.isFinite(quote.payableAmount) || quote.payableAmount < 0)
+      throw new ConflictException("改期仅支持未领取、原预占完整的自取原单；服务、履约、优惠或保障变化须先走各自原动作");
+    if ((order.payerSubjectCustomerId && order.payerSubjectCustomerId !== order.customerId || order.customerType === "corporate"
+      || order.membershipSnapshot?.enterpriseContractAndPayer) && quote.payableAmount !== order.finalPayableAmount)
+      throw new ConflictException("企业差额改期须先接通原授信增占/核减释放，不能用改期代记企业付款");
+    await this.assertOrderQualification(tenantId, { ...order, startAt: request.startAt }, "extension", request.endAt, tx);
+    await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
+    await this.assertOrderInventoryPeriodAvailable(tenantId, order, request.startAt, request.endAt, tx, quote);
+  }
+
+  async applyOrderReschedule(tenantId: string, orderId: string, quote: RentalQuoteSnapshotV1,
+    input: RescheduleRentalOrderChangeRequest, options: { idempotencyKey: string; requestedBy: string; appliedBy: string }, tx: TTransaction) {
+    const order = await this.lockedOrder(tenantId, orderId, tx);
+    if (!input.customerConfirmed || !input.reason.trim() || input.quoteId !== quote.id || input.expectedUpdatedAt !== order.updatedAt)
+      throw new ConflictException("改期缺少本人确认或原单已变化");
+    await this.assertOrderRescheduleAvailable(tenantId, order, quote, tx);
+    const previous = await this.factStore.listOrderChanges(tenantId, orderId, tx);
+    const [clock] = await tx.$queryRaw<Array<{at:Date}>>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS at`);
+    const at = clock.at.toISOString();
+    if (Date.parse(quote.expiresAt) <= clock.at.getTime() || Date.parse(quote.request.startAt) <= clock.at.getTime())
+      throw new ConflictException("锁后原报价或新预约起点已失效");
+    const beforeSnapshot = { startAt: order.startAt, endAt: order.endAt, effectiveEndAt: rentalOrderDueAt(order),
+      finalPayableAmount: order.finalPayableAmount, updatedAt: order.updatedAt, reservations: structuredClone(order.reservations) };
+    const difference = roundMoney(quote.payableAmount - order.finalPayableAmount), id = randomUUID();
+    this.applyChargeTo(order, { code: `order-change:reschedule:${id}`, name: "原订单改期租金差额", type: "order_change", amount: difference });
+    order.startAt = quote.request.startAt;
+    order.effectiveEndAt = quote.request.endAt;
+    order.updatedAt = at;
+    const afterSnapshot = { startAt: order.startAt, endAt: order.endAt, effectiveEndAt: rentalOrderDueAt(order),
+      finalPayableAmount: order.finalPayableAmount, updatedAt: order.updatedAt };
+    const change: RentalOrderChange = { id, tenantId, workspaceId: this.workspaceOf(tenantId), orderId,
+      sequence: previous.length + 1, type: "reschedule", status: "applied", request: input, beforeSnapshot, afterSnapshot,
+      diff: { quoteId: quote.id, sourceHash: input.sourceHash, agreementId: input.agreementId, proposalId: input.proposalId,
+        differenceAmount: difference, funding: "unchanged", originalQuoteId: order.quoteId },
+      refundAmount: roundMoney(Math.max(0, -difference)), additionalAmount: roundMoney(Math.max(0, difference)),
+      depositDelta: 0, preAuthDelta: 0, idempotencyKey: options.idempotencyKey,
+      requestedBy: options.requestedBy, appliedBy: options.appliedBy, requestedAt: at, appliedAt: at, createdAt: at };
+    await this.factStore.saveOrderAggregate(order, [], tx);
+    await this.factStore.insertOrderChange(change, tx);
+    return { order: this.publicOrder(order), change };
   }
 
   async listOrders(tenantId: string) {
@@ -3096,6 +3766,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         compensationAmount: input.compensationAmount === undefined ? previous.compensationAmount : roundMoney(input.compensationAmount),
         refundStatus: refundAmount > 0 ? "pending_review" : "none"
       };
+      if (previous.serviceType === "delivery" && isLocalDelivery(order.fulfillmentMode) && alreadyExecutedQuantity < totalQuantity)
+        await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId, occurrenceId);
       releaseCapacity = currentStatus === "not_started";
       useCapacity = currentStatus === "in_progress" && alreadyExecutedQuantity === totalQuantity;
       if (currentStatus === "in_progress" && alreadyExecutedQuantity > 0 && alreadyExecutedQuantity < totalQuantity
@@ -3157,11 +3829,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   /**
-   * 已发出的承运包裹仍占用原资源，直到归还检查事务记录仓库实物验收。
+   * 自营装车按当前路线核对，承运包裹沿原里程碑核到仓库实收。
    * 对写操作传入同一个订单事务，确保事件检查与后续状态/库存写入不会被并发发运穿透；
    * 只读预览可省略事务，但真正应用时仍会在写事务中再次检查。
    */
   async assertCarrierOrderResourcesMutable(tenantId: string, order: RentalOrder, tx?: TTransaction, requireTransaction = false): Promise<void> {
+    if (isLocalDelivery(order.fulfillmentMode) && order.status === RentalCoreOrderStatus.ReadyForPickup) {
+      if (!tx && requireTransaction) throw new ConflictException("自营配送订单的资源变更须在原订单事务内核对装车状态");
+      if (tx) await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), order.id);
+      return;
+    }
     if (order.fulfillmentMode !== "carrier_shipping") return;
     if (!tx && requireTransaction) throw new ConflictException("承运寄送订单的资源变更必须在事务内确认发运状态");
     const events = await this.factStore.listCarrierShipmentEventTypes(tenantId, order.id, tx);
@@ -3212,7 +3889,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
           quote.ruleSnapshot.qualification,
           { validThroughAt: input.endAt, minimumValidityFromAt: input.startAt }
         );
-        if (!evaluation.ok) throw new ConflictException(`当前品类要求先通过资质审核：${evaluation.message}`);
+        if (!evaluation.ok) throw new OrderQualificationRefusal(`当前品类要求先通过资质审核：${evaluation.message}`);
       } else {
         // 仅保留给迁移前旧调用方；新会员订单不接受前端声明资质已通过。
         if (!input.qualificationApproved) throw new ConflictException(`当前品类要求先通过资质审核：${quote.ruleSnapshot.qualification.documentTypes.join("、")}`);
@@ -3223,7 +3900,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       }
     }
     this.validatePeriod(input.startAt, input.endAt);
-    const checked = this.computeAvailability(inventoryState, await this.loadInventorySnapshot(tenantId), {
+    const snapshot = await this.partnerInventoryFor(tenantId, await this.loadInventorySnapshot(tenantId), {
+      ...bufferedRentalPeriod(input.startAt, input.endAt, quote.ruleSnapshot), locationId: input.fulfillmentLocationId,
+      returnLocationId: input.returnLocationId, fulfillmentMode: input.fulfillmentMode
+    });
+    const checked = this.computeAvailability(inventoryState, snapshot, {
       locationId: input.fulfillmentLocationId, startAt: input.startAt, endAt: input.endAt,
       lines: input.lines.map((line) => ({ itemGroupId: line.itemGroupId, quantity: line.quantity }))
     });
@@ -3496,6 +4177,17 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     ]);
     const allocationPeriod = bufferedRentalPeriod(order.startAt, order.effectiveEndAt ?? order.endAt, order.ruleSnapshot);
     const blocked = blockedAssets(availability, allocationPeriod);
+    const partner = await this.partnerWindow(tenantId, order.reservations, { ...allocationPeriod,
+      returnLocationId: order.returnLocationId, fulfillmentMode: order.fulfillmentMode }, tx);
+    for (const assetId of partner?.blockedAssets ?? []) blocked.add(assetId);
+    if (partner?.withheld.size) {
+      const stocks = await this.factStore.listStockBalances(tenantId, tx);
+      for (const row of stocks) {
+        const held = partner.withheld.get(partnerPoolKey(row));
+        if (held && row.onHandQuantity - row.maintenanceQuantity - held < poolReservedQuantity(availability, row.itemGroupId,
+          row.locationId, allocationPeriod.startAt, allocationPeriod.endAt)) throw new ConflictException("上游合作供给不足，请复核原预占与配货");
+      }
+    }
     const candidates = new Map<string, { rows: RentalAsset[]; offset: number }>();
     for (const asset of assets) {
       if (asset.status !== RentalAssetStatus.Available || used.has(asset.id) || blocked.has(asset.id)) continue;
@@ -3586,7 +4278,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const targetGroup = this.group(state, to.itemGroupId);
     const targetQuantity = to.quantity * line.quantity;
     await this.factStore.lockInventoryTargets(tenantId, reservation.locationId, [{ itemGroupId: targetGroup.id, inventoryMode: targetGroup.inventoryMode }], tx);
-    const snapshot = await this.loadInventorySnapshot(tenantId, tx);
+    const snapshot = await this.partnerInventoryFor(tenantId, await this.loadInventorySnapshot(tenantId, tx), {
+      ...bufferedRentalPeriod(order.startAt, order.effectiveEndAt ?? order.endAt, order.ruleSnapshot),
+      locationId: reservation.locationId, returnLocationId: order.returnLocationId, fulfillmentMode: order.fulfillmentMode
+    }, tx, [targetGroup.id]);
     // 占用区间到**当前**归还时间为止：续租过的订单要按延长后的时间查可用量，
     // 否则会换进一台在续租那段时间已经被下一张订单占住的资产。
     const available = this.availableQuantity(state, snapshot, targetGroup, reservation.locationId, order.startAt, order.effectiveEndAt ?? order.endAt, new Set());
@@ -3617,6 +4312,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (order.ruleSnapshot.fulfillment.returnInspectionRequired) throw new ConflictException("当前规则要求归还检查；部分归还须走逐批检查流程，不能直接释放资产");
     if (!input.items?.length) throw new BadRequestException("至少选择一个归还分配项");
     if (new Set(input.items.map((item) => item.allocationId)).size !== input.items.length) throw new BadRequestException("归还分配项不能重复");
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, "return", input.items);
     const returnedAllocationIdsBefore = new Set(
       (order.allocations ?? []).filter((allocation) => allocation.status === "returned" || allocation.status === "released").map((allocation) => allocation.id)
     );
@@ -3921,7 +4617,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     overdueCharge = 0,
     tx?: TTransaction,
     operator?: string,
-    earlyReturnRefund?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] },
+    earlyReturnRefund?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis },
     overdueReview?: { maximumAmount?: number; basis: string[]; returnedAt: string }
   ) {
     const state = this.state(tenantId);
@@ -3931,6 +4627,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         ? "承运寄送必须凭客户实际签收时间和签收证据办理领取检查，不能直接起租"
         : "承运寄送必须先登记客户交寄凭证，再由仓库完成实物归还检查；不能直接完成归还或提前释放库存");
     }
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, stage);
     const assetChanges: AssetStatusChange[] = [];
     let returnStockQuarantines: StockQuarantineChange[] = [];
     let returnStockTransfers: StockReturnTransfer[] = [];
@@ -3955,6 +4652,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     } else {
       if (order.ruleSnapshot.fulfillment.returnInspectionRequired) throw new ConflictException("当前规则要求完成归还检查");
       if (order.status !== RentalCoreOrderStatus.Renting) throw new ConflictException("只有租赁中的订单可以归还");
+      if (earlyReturnRefund?.requiresReview && !hasWholeEarlyReturnReduction(order)) {
+        await this.assertFeeReviewPricingBasis(tenantId, order, earlyReturnRefund.pricingBasis, tx, "order.handover");
+      }
       await this.runHook(
         tenantId,
         "return_inspection",
@@ -4002,7 +4702,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     order = order && structuredClone(order);
     returnAllocationIds = returnAllocationIds && [...returnAllocationIds];
     await this.prepareColdWorkspace(tenantId, tx);
-    const state = this.state(tenantId);
+    this.workspaceOf(tenantId);
     if (order && order.tenantId !== tenantId) throw new ForbiddenException("订单不属于当前租户");
     if (order) {
       if (stage === "return") {
@@ -4038,7 +4738,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       return exchangeInspectionTemplates(order, originals, await this.factStore.listOrderChanges(tenantId, order.id, tx)).filter((row) => !stage || row.stage === stage);
     }
     const definition = await this.getWorkspaceCategory(tenantId);
-    const originals = state.inspectionTemplates
+    const originals = this.state(tenantId).inspectionTemplates
       .filter((row) => !stage || row.stage === stage)
       .map((row) => this.inspectionTemplateForRead(definition, row));
     return originals;
@@ -4160,7 +4860,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       overdue?: { amount: number; returnedAt: string; batchId?: string; review?: { maximumAmount?: number; basis: string[] } };
       damage?: { amount: number; detail: string };
       /** 提前归还退款（需求 4.6.8）。`requiresReview` 时只记录不落账，等人工审批。 */
-      earlyReturn?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] };
+      earlyReturn?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis };
       /** SHIP-01：按签收至客户交寄重算的租金差额。 */
       carrierRentalAdjustment?: { amount: number; signedAt: string; handoffAt: string; priceVersion?: string };
     } = {},
@@ -4191,6 +4891,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("承运寄送订单必须在仓库实物验收时整单结算，不能通过部分归还提前释放在途库存");
     }
     const partialReturnItems = template.stage === "return" && input.returnItems?.length ? input.returnItems : undefined;
+    if (template.stage === "return" && !partialReturnItems && charges.earlyReturn?.requiresReview && !hasWholeEarlyReturnReduction(order)) {
+      await this.assertFeeReviewPricingBasis(tenantId, order, charges.earlyReturn.pricingBasis, tx, "order.inspection");
+    }
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, template.stage, partialReturnItems, input.exceptions ?? []);
     const returnableAllocationIds = new Set(
       partialReturnItems?.map((item) => item.allocationId)
         ?? order.allocations.filter((allocation) => template.stage === "pickup"
@@ -4429,14 +5133,14 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   /** 订单的续租记录，按序号升序。订单详情与幂等重放都读它。 */
   async listOrderExtensions(tenantId: string, orderId: string, tx?: TTransaction) {
     await this.prepareColdWorkspace(tenantId, tx);
-    this.state(tenantId);
+    this.workspaceOf(tenantId);
     return this.factStore.listExtensions(tenantId, orderId, tx);
   }
 
   /** 订单变更历史只读；原订单与原报价快照不从这里重写。 */
   async listOrderChanges(tenantId: string, orderId: string, tx?: TTransaction) {
     await this.prepareColdWorkspace(tenantId, tx);
-    this.state(tenantId);
+    this.workspaceOf(tenantId);
     return this.factStore.listOrderChanges(tenantId, orderId, tx);
   }
 
@@ -4462,6 +5166,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!input.customerConfirmed) throw new ConflictException("必须先取得客户确认才能应用订单变更");
     if (!input.reason?.trim()) throw new BadRequestException("订单变更原因不能为空");
     const order = await this.lockedOrder(tenantId, orderId, tx);
+    await this.assertOriginalReschedulePricing(tenantId,order,tx);
     await this.assertCarrierOrderResourcesMutable(tenantId, order, tx, true);
     if (![RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(order.status)) {
       throw new ConflictException("只有取货前的待确认或待领取订单可以部分取消");
@@ -4744,8 +5449,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!input.customerConfirmed) throw new ConflictException("必须先取得客户确认才能应用换货");
     if (!input.reason?.trim()) throw new BadRequestException("换货原因不能为空");
     if (!input.inspectionSnapshot?.customerConfirmed) throw new ConflictException("换货检查必须取得客户确认");
-    const state = await this.factContext(tenantId);
+    const state = await this.factContext(tenantId, false, tx);
     const order = await this.lockedOrder(tenantId, orderId, tx);
+    const pricing=await originalOrderPricing(tx,{tenantId,workspaceId:this.workspaceOf(tenantId)},order);
+    assertOriginalPricingBasis(pricing.basis,priced.exchange?.executionBasis?.reschedulePricingBasis);
     if (order.status !== RentalCoreOrderStatus.Renting) throw new ConflictException("只有租赁中的订单可以办理取货后换货");
     // The extra path is an in-process authority issued only after Core verifies
     // the exact approval/consent/preparation in this transaction. A body flag or
@@ -4769,6 +5476,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!line || !allocation || allocation.orderLineId !== line.id || allocation.status !== "picked_up") {
       throw new ConflictException("所选商品已归还、已换过或不属于当前订单");
     }
+    await assertCollectionMutable(tx, this.workspaceOf(tenantId), order, {
+      allocationId: allocation.id, cancelServiceOccurrenceIds: input.cancelServiceOccurrenceIds
+    });
     const activeQuantity = line.quantity - (line.cancelledQuantity ?? 0);
     if (allocation.quantity !== activeQuantity) throw new ConflictException("本轮只能整行换货，不能拆换部分数量");
     if (exchange.replacementItemGroupId !== input.replacementItemGroupId || exchange.replacementPricingGroupId !== (input.replacementPricingGroupId ?? exchange.replacementPricingGroupId)) throw new ConflictException("换货目标已变化，请重新试算");
@@ -4829,7 +5539,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       locationIds: [order.fulfillmentLocationId, order.returnLocationId].filter((id): id is string => Boolean(id)),
       customerType: order.customerType, startAt: basis.effectiveFrom, endAt: dueAt,
       timeZone: basis.linePricing.segments.at(-1)!.context.timeZone,
-      rentalAmount: roundMoney(order.lines.reduce((sum, row) => sum + (row.id === line.id ? exchange.replacementAmount : row.amount), 0)),
+      rentalAmount: roundMoney(pricing.order.lines.reduce((sum, row) => sum + (row.id === line.id ? exchange.replacementAmount : row.amount), 0)),
       workspaceId: this.resolveWorkspaceId(tenantId)
     };
     const resolvedServices = resolveExchangeServices(services, serviceContext, order.serviceSnapshots ?? [],
@@ -4864,7 +5574,6 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const expectedDifference = roundMoney(exchange.replacementAmount - exchange.originalAmount - membershipDelta - couponDelta - discountDelta + resolvedServices.totalAmount - originalServiceRefund);
     if (roundMoney(priced.differenceAmount) !== expectedDifference) throw new ConflictException("换货差额与当前服务及原净退款不一致");
     await this.factStore.lockInventoryTargets(tenantId, locationId, [{ itemGroupId: replacement.id, inventoryMode: replacement.inventoryMode }], tx);
-    const inventory = await this.loadInventorySnapshot(tenantId, tx);
     const exchangeAt = basis.effectiveFrom;
     if (!Number.isFinite(Date.parse(exchangeAt)) || Date.parse(exchangeAt) < Date.parse(order.startAt)
       || Date.parse(exchangeAt) >= Date.parse(dueAt) || Date.parse(exchangeAt) > Date.now()) {
@@ -4879,6 +5588,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     }
     // 价格与实物资源共同使用锁内重报价的确认时点，不再另取时间造成两段事实错位。
     const period = bufferedRentalPeriod(exchangeAt, dueAt, order.ruleSnapshot);
+    const inventory = await this.partnerInventoryFor(tenantId, await this.loadInventorySnapshot(tenantId, tx), {
+      ...period, locationId, returnLocationId: order.returnLocationId, fulfillmentMode: order.fulfillmentMode
+    }, tx, [replacement.id]);
     const periodStart = period.startAt;
     const periodEnd = period.endAt;
     const activeReservations = inventory.reservations.filter((row) => row.orderId !== order.id);
@@ -4913,7 +5625,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       }
       if (!this.configStore?.listInspectionTemplates) throw new ConflictException("换货领取检查权威读取未装配");
       const currentTemplates = await this.configStore.listInspectionTemplates(tenantId, this.resolveWorkspaceId(tenantId), tx);
-      const definition = basis.categoryPolicySnapshot ?? await this.getWorkspaceCategory(tenantId);
+      const definition = basis.categoryPolicySnapshot ?? await this.getWorkspaceCategoryInTransaction(tenantId,
+        this.workspaceOf(tenantId), basis.categoryCode, tx);
       const currentPickups = currentTemplates.filter(row => row.stage === "pickup" && row.enabled)
         .map(row => snapshotInspectionTemplate(definition, row));
       const byId = (rows: RentalInspectionTemplate[]) => [...rows].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
@@ -4939,7 +5652,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const replacementAllocation: RentalAllocation = { ...allocation, id: replacementAllocationId, itemGroupId: replacement.id, assetId: input.replacementAssetId,
       assetNo: input.replacementAssetId ? inventory.assets.find(asset => asset.id === input.replacementAssetId)?.assetNo : undefined,
       metadata: { source: "manual", protected: true, assignedAt: exchangeAt, exchangeId } };
-    await this.validateAllocationEquipment(tenantId, replacementOrder, [replacementAllocation], tx, operator);
+    await this.assertOrderFulfillmentAdmission(tenantId, replacementOrder, tx);
+    // 本次换入的实物与证照按锁内已核的库存和商品原件判断，避免再查一次或混用进程缓存。
+    await this.checkAllocationEquipment(tenantId, replacementOrder, [replacementAllocation], tx, inventory.assets, operator, state);
     // A replacement is a new handover. Allocation compatibility does not run
     // delivery-only capabilities; the old asset's return inspection cannot stand
     // in for a replacement pickup check. Scope the hook to the replacement only.
@@ -5126,7 +5841,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         `取货后换货退款差额 ${-differenceAmount}`,
         exchange.priceBasis === "original_order_price" ? "按原订单价格重算" : `按换货时价格版本 ${exchange.replacementPriceVersion ?? "unknown"} 重算`,
         "归还结算前需人工审核退款"
-      ], changeId);
+      ], changeId, undefined, feeReviewPricingBasis(pricing, { action: "order.change.post-pickup-exchange",
+        idempotencyKey, requestHash: requestFingerprint({ orderId: order.id, ...input }) }));
     }
     this.applySecurityDeltaTo(order, { deposit: priced.depositDelta, preAuth: priced.preAuthDelta });
     order.updatedAt = at;
@@ -5371,14 +6087,32 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     await this.assertOrderQualification(tenantId, order, "extension", priced.newEndAt, tx);
     await this.assertExtensionMembershipSecurity(tenantId, order, priced.pricingSnapshot, tx);
     const existing = await this.factStore.listExtensions(tenantId, orderId, tx);
-    this.assertExtensionPriceBase(order, existing, priced.pricingSnapshot);
+    // 原单重提会作废旧待付款申请。周期申请已由本人确认，可能已有款项在途，不能由另一入口替换。
+    // 同一订单锁已串行受理和生效；这里只读协议与原操作，不能反向追加协议锁或改写旧收据。
+    const pending = existing.filter(row => row.status === "pending_payment");
+    if (pending.length) {
+      const workspaceId = this.resolveWorkspaceId(tenantId);
+      const [origin] = await tx.$queryRaw<Array<{ protected: boolean }>>(sql`SELECT EXISTS (
+        SELECT 1 FROM rental_order_extensions e WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
+          AND e."orderId"=${orderId} AND e.status='pending_payment' AND (
+            EXISTS (SELECT 1 FROM rental_cycle_agreements a JOIN rental_cycle_revisions v ON v."tenantId"=a."tenantId"
+              AND v."workspaceId"=a."workspaceId" AND v."agreementId"=a.id AND v.action='renew'
+              WHERE a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId" AND a."orderId"=e."orderId"
+                AND (v."operationKey"=e."idempotencyKey" OR v.evidence#>>'{receipt,extensionId}'=e.id))
+            OR EXISTS (SELECT 1 FROM rental_order_idempotency_records r WHERE r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId"
+              AND r."orderId"=e."orderId" AND r.action='recurring.agreement' AND r."idempotencyKey"=e."idempotencyKey")
+          )) AS protected`);
+      if (origin?.protected !== false) throw new ConflictException("周期续约仍待生效，请先按原申请核对收款与保障，不能改期重提");
+    }
+    const pricingOrder=await this.assertExtensionPriceBase(order, existing, priced.pricingSnapshot,priced.executionBasis?.reschedulePricingBasis,tx);
+    if(priced.reschedulePricingBasis)assertOriginalPricingBasis(priced.reschedulePricingBasis,priced.executionBasis?.reschedulePricingBasis);
     const effectiveCount = existing.filter((row) => row.status === "effective").length;
     if (rule.maxTimes !== undefined && effectiveCount >= rule.maxTimes) {
       throw new ConflictException(`本订单的续租次数已达规则上限 ${rule.maxTimes} 次`);
     }
     if (rule.maxTotalDays !== undefined) {
       // 累计延长按**原始** endAt 起算，不是上一次续租后的时间——否则多次小额续租可以绕过上限。
-      const totalDays = Math.ceil((new Date(priced.newEndAt).getTime() - new Date(order.endAt).getTime()) / 86_400_000);
+      const totalDays = Math.ceil((new Date(priced.newEndAt).getTime() - new Date(pricingOrder.endAt).getTime()) / 86_400_000);
       if (totalDays > rule.maxTotalDays) {
         throw new ConflictException(`累计延长 ${totalDays} 天，超过规则上限 ${rule.maxTotalDays} 天`);
       }
@@ -5389,7 +6123,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const sequence = existing.length + 1;
     // 同一订单上更早的待补款申请就此作废：客户改主意重新申请后，旧那条不该继续可补款。
     // 不作废它们，`pending_payment` 就没有任何自然终态，界面会一直给出补款按钮。
-    const superseded = existing.filter((row) => row.status === "pending_payment").map((row) => row.id);
+    const superseded = pending.map((row) => row.id);
     if (superseded.length) await this.factStore.cancelExtensions(tenantId, superseded, tx);
     // 与试算侧同一判据：押金/预授权差额同样要求先补款，否则押金会随续租直接生效而漏收。
     const creditAllowed = await this.extensionCreditAllowed(tenantId, order, priced.settlementMode, tx);
@@ -5493,7 +6227,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (effectiveExtensionRule(order.ruleSnapshot).pricingMode === "original_total" && Date.parse(now()) > Date.parse(from)) throw new ConflictException("补款时已超过原约定归还时间，请先人工处理逾时，不能直接生效原价全租期续租");
     await this.assertOrderQualification(tenantId, order, "extension", extension.newEndAt, tx);
     await this.assertExtensionMembershipSecurity(tenantId, order, extension.pricingSnapshot, tx);
-    this.assertExtensionPriceBase(order, rows, extension.pricingSnapshot);
+    await this.assertExtensionPriceBase(order, rows, extension.pricingSnapshot,extension.executionBasis?.reschedulePricingBasis,tx);
     await this.assertOrderExtensionAvailable(tenantId, order, extension.newEndAt, tx);
     await this.assertExtensionCapabilityExecution(tenantId, order, extension.executionBasis, tx, false);
     const creditAllowed = await this.extensionCreditAllowed(tenantId, order, extension.settlementMode, tx);
@@ -5593,13 +6327,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     order.updatedAt = at;
   }
 
-  private assertExtensionPriceBase(order: RentalOrder, rows: RentalOrderExtension[], snapshot: RentalOrderExtension["pricingSnapshot"]) {
-    if (!snapshot) return; // 旧版待补款记录仍按已经确认的原快照生效。
+  private async assertExtensionPriceBase(order: RentalOrder, rows: RentalOrderExtension[], snapshot: RentalOrderExtension["pricingSnapshot"],
+    basis:RentalOrderReschedulePricingBasis|undefined,tx:TTransaction) {
+    const pricing=await originalOrderPricing(tx,{tenantId:order.tenantId,workspaceId:this.workspaceOf(order.tenantId)},order);
+    assertOriginalPricingBasis(pricing.basis,basis);
+    order=pricing.order;
+    if (!snapshot) return order; // 旧版待补款记录仍按已经确认的原快照生效，但不能绕过改期原件核对。
     const expected = roundMoney(order.payableAmount + rows.filter((row) => row.status === "effective").reduce((sum, row) => sum + row.payableAmount -
       (row.pricingSnapshot?.refundReview?.status === "approved" ? row.pricingSnapshot.refundReview.amount : 0), 0));
     assertOriginalTotalExtensionLedger(order, rows, expected);
     assertCurrentExtensionReductionBasis(snapshot, rows);
     if (expected !== snapshot.previousPayableAmount) throw new ConflictException("已计金额或退款审核状态已变化，请重新试算续租差额");
+    return order;
   }
 
   async reviewExtensionRefund(tenantId: string, orderId: string, extensionId: string, input: { decision: "approved" | "rejected"; reason: string }, operator: string, tx: TTransaction) {
@@ -5612,7 +6351,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const review = snapshot?.refundReview;
     if (!extension || extension.status !== "effective" || !snapshot || review?.status !== "pending") throw new ConflictException("该续租没有待审核退款，或已被后续续租替代");
     if (input.decision === "approved") {
-      this.assertExtensionPriceBase(order, rows, snapshot);
+      await this.assertExtensionPriceBase(order, rows, snapshot,extension.executionBasis?.reschedulePricingBasis,tx);
       if (review.amount > order.finalPayableAmount) throw new ConflictException("原续租核减超过当前应收，须核对已有核减");
     }
     const at = now();
@@ -5628,6 +6367,62 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { order, extension: { ...extension, pricingSnapshot: next } };
   }
 
+  /** 创建与批准都在调用方已持有的订单锁/事务内重读；只验原件，不重定价历史。 */
+  private async assertFeeReviewPricingBasis(tenantId: string, order: RentalOrder,
+    expected: RentalOrderFeeReviewPricingBasis | undefined, tx?: TTransaction,
+    creationAction?: RentalOrderFeeReviewPricingBasis["creationReceipt"]["action"]
+  ): Promise<RentalOrderFeeReviewPricingBasis["creationReceipt"]> {
+    const original = expected?.creationReceipt;
+    if (!tx || !original || !["order.inspection", "order.handover", "order.change.post-pickup-exchange"].includes(original.action)
+      || typeof original.idempotencyKey !== "string" || !original.idempotencyKey || original.idempotencyKey.trim() !== original.idempotencyKey
+      || original.idempotencyKey.length > 191 || typeof original.requestHash !== "string" || !/^[a-f0-9]{64}$/u.test(original.requestHash)
+      || creationAction && original.action !== creationAction) {
+      throw new ConflictException("退款待审缺少原创建收据或已核计价依据，须人工核对，不得补算后批准");
+    }
+    const pricing = await originalOrderPricing(tx, { tenantId, workspaceId: this.workspaceOf(tenantId) }, order);
+    const actual = feeReviewPricingBasis(pricing, original);
+    if (requestFingerprint(actual) !== requestFingerprint(expected)) {
+      throw new ConflictException("退款待审的原报价或改期计价链已变化/缺件，拒绝按当前价格批准旧待办");
+    }
+    return actual.creationReceipt;
+  }
+
+  /** 绑定原动作的精确成功收据，不扫描后续动作复制的待办，不以今天的重算代替原审批原件。 */
+  private async assertFeeReviewCreationReceipt(tenantId: string, order: RentalOrder, review: RentalOrderFeeReview,
+    original: RentalOrderFeeReviewPricingBasis["creationReceipt"], tx: TTransaction
+  ) {
+    const fail = () => new ConflictException("退款待审与原创建成功收据/原变更不一致或缺件，禁止批准；可驳回并核对原件");
+    if ((order.feeReviews ?? []).filter(row => row.id === review.id).length !== 1
+      || (review.sourceId ? original.action !== "order.change.post-pickup-exchange"
+        : original.action !== "order.inspection" && original.action !== "order.handover")) throw fail();
+    const responseOrder = original.action === "order.handover" ? sql`r.response` : sql`r.response->'order'`;
+    const rows = await tx.$queryRaw<Array<{ order: RentalOrder | null; change: RentalOrderChange | null; inspection: RentalInspectionRecord | null }>>(sql`
+      SELECT ${responseOrder} AS "order", r.response->'change' AS change, r.response->'inspection' AS inspection
+      FROM rental_order_idempotency_records r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${this.workspaceOf(tenantId)}
+        AND r."orderId"=${order.id} AND r.action=${original.action} AND r."idempotencyKey"=${original.idempotencyKey}
+        AND r."requestHash"=${original.requestHash} AND r.status='succeeded' LIMIT 2`);
+    const frozen = rows[0]?.order;
+    const copies = frozen && Array.isArray(frozen.feeReviews) ? frozen.feeReviews.filter(row => row && row.id === review.id) : [];
+    if (rows.length !== 1 || !frozen || frozen.id !== order.id || frozen.tenantId !== tenantId
+      || frozen.quoteId !== order.quoteId || frozen.customerId !== order.customerId || frozen.currency !== order.currency
+      || copies.length !== 1 || requestFingerprint(copies[0]) !== requestFingerprint(review)) throw fail();
+    if (!review.sourceId) {
+      if (frozen.status !== RentalCoreOrderStatus.Settling
+        || original.action === "order.inspection" && (rows[0].inspection?.stage !== "return"
+          || rows[0].inspection.orderId !== order.id || rows[0].inspection.tenantId !== tenantId)) throw fail();
+      return;
+    }
+    const changes = (await this.factStore.listOrderChanges(tenantId, order.id, tx)).filter(row => row.id === review.sourceId);
+    const change = changes[0];
+    if (changes.length !== 1 || !change || change.type !== "post_pickup_exchange" || change.status !== "applied"
+      || change.tenantId !== tenantId || change.workspaceId !== this.workspaceOf(tenantId) || change.orderId !== order.id
+      || change.idempotencyKey !== original.idempotencyKey || !change.appliedAt || !change.request.customerConfirmed
+      || change.refundAmount !== review.suggestedAmount || !exchangeBasis(change)
+      || requestFingerprint(change) !== requestFingerprint(rows[0].change)
+      || requestFingerprint({ orderId: order.id, ...change.request }) !== original.requestHash) throw fail();
+    assertOriginalPricingBasis(exchangeBasis(change)?.reschedulePricingBasis, review.pricingBasis?.reschedulePricingBasis);
+  }
+
   /**
    * 往订单挂一张待人工裁定的费用审核单（需求 4.6.10 / 4.6.8）。
    *
@@ -5640,8 +6435,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     suggestedAmount: number | null,
     basis: string[],
     sourceId?: string,
-    maximumAmount?: number
+    maximumAmount?: number,
+    pricingBasis?: RentalOrderFeeReviewPricingBasis
   ) {
+    if (type === "early_return_refund" && !pricingBasis) throw new ConflictException("退款待审缺少已核计价原件，拒绝创建");
     if (suggestedAmount === null) {
       if (type === "overdue" && sourceId === "bundle-return") {
         if (maximumAmount !== undefined && (!Number.isFinite(maximumAmount) || maximumAmount < 0)) throw new BadRequestException("套装逾期费用上限无效");
@@ -5654,7 +6451,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const kept = (order.feeReviews ?? []).filter((row) => !(row.type === type && row.sourceId === sourceId && row.status === "pending"));
     const review: RentalOrderFeeReview = { id: randomUUID(), type, sourceId,
       suggestedAmount: suggestedAmount === null ? null : roundMoney(suggestedAmount),
-      ...(suggestedAmount === null && maximumAmount !== undefined ? { maximumAmount: roundMoney(maximumAmount) } : {}), basis, status: "pending", createdAt: at };
+      ...(suggestedAmount === null && maximumAmount !== undefined ? { maximumAmount: roundMoney(maximumAmount) } : {}),
+      ...(pricingBasis ? { pricingBasis: structuredClone(pricingBasis) } : {}), basis, status: "pending", createdAt: at };
     order.feeReviews = [
       ...kept,
       review
@@ -5707,22 +6505,22 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    */
   private applyEarlyReturnRefundTo(
     order: RentalOrder,
-    refund: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] }
+    refund: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis }
   ) {
     if (hasWholeEarlyReturnReduction(order)) return;
     if (refund.amount === null) {
       if (!refund.requiresReview) throw new ConflictException("退款金额尚待核定，不能自动落账");
-      this.raiseFeeReview(order, "early_return_refund", null, refund.basis, undefined, refund.maximumAmount);
+      this.raiseFeeReview(order, "early_return_refund", null, refund.basis, undefined, refund.maximumAmount, refund.pricingBasis);
       return;
     }
     if (!Number.isFinite(refund.amount) || refund.amount < 0) throw new BadRequestException("退款金额必须为有限的非负数字");
     if (refund.amount <= 0) {
       // 已知零额仍可待人工确认，但它不能授权正额核减。新版未知结果必须显式为null。
-      if (refund.requiresReview) this.raiseFeeReview(order, "early_return_refund", 0, refund.basis);
+      if (refund.requiresReview) this.raiseFeeReview(order, "early_return_refund", 0, refund.basis, undefined, undefined, refund.pricingBasis);
       return;
     }
     if (refund.requiresReview) {
-      this.raiseFeeReview(order, "early_return_refund", refund.amount, refund.basis);
+      this.raiseFeeReview(order, "early_return_refund", refund.amount, refund.basis, undefined, undefined, refund.pricingBasis);
       return;
     }
     const before = order.finalPayableAmount ?? order.payableAmount;
@@ -5730,6 +6528,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       code: `early_return_refund:${order.id}`,
       name: "提前归还退租金",
       type: "early_return_refund",
+      recordedAt: now(),
       amount: -refund.amount,
       sourceVersion: order.ruleVersion,
       detail: `${refund.basis.join("；")}；落账前最终应付 ${before}`
@@ -5788,6 +6587,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     }
     if (input.decision === "approved" && review.type === "early_return_refund" && !review.sourceId
       && hasWholeEarlyReturnReduction(order)) throw new ConflictException("原提前归还来源已经核减，请驳回重复待办并核对原收据");
+    if (input.decision === "approved" && review.type === "early_return_refund") {
+      // 零额批准同样核验；不拿今日规则/报价重算旧建议额或为旧待办补原件。
+      const original = await this.assertFeeReviewPricingBasis(tenantId, order, review.pricingBasis, tx);
+      await this.assertFeeReviewCreationReceipt(tenantId, order, review, original, tx);
+    }
     const unknownAmount = review.suggestedAmount === null;
     const bundleOverdue = review.type === "overdue" && review.sourceId === "bundle-return" && unknownAmount;
     if (bundleOverdue && order.status !== RentalCoreOrderStatus.Settling) throw new ConflictException("套装须整单归还后统一裁定逾期费用");
@@ -5973,7 +6777,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 转入归还地点，并写成有来源的出入库流水；异常隔离随后记在实收地点，避免把尚未
    * 实际收回的库存重新放入原地点可租池。
    *
-   * 出口是人工：`setStockBalance` 可以把维修量降回去（修好或核销后）。
+   * 原归还处置办理恢复或核销。数量清洁还可从关联工单分批验收、按已验份额恢复。
    */
   private async recordReturnDispositions(
     tenantId: string,
@@ -6019,7 +6823,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       if (remaining > 0) dispositionParts.push({ quantity: remaining });
       for (const [partIndex, part] of dispositionParts.entries()) {
         const allocationKey = matching[partIndex]?.allocation.id ?? "fallback";
-        const dedupeKey = `${returnBatchKey}:${reservation.id}:${allocationKey}`;
+        const dedupeKey = returnBatchKey + ":" + dispositionPartKey(reservation.id, allocationKey);
         const itemGroup = state.itemGroups.find((item) => item.id === reservation.itemGroupId);
         const unsafeHighRisk = itemGroup?.attributes?.securityRiskLevel === "high"
           && !order.ruleSnapshot.fulfillment.returnInspectionRequired
@@ -6161,18 +6965,26 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 再把当时成员范围固化，后续修改分组不影响已成立订单。
    */
   /** 只读试算只能走已配置的权威读取器，不能落入旧示例事实/配置初始化。 */
-  async resolvePricingGroupQuotePreview(tenantId: string, input: RentalQuoteRequest): Promise<RentalQuoteRequest> {
+  async resolvePricingGroupQuotePreview(tenantId: string, input: RentalQuoteRequest, waitlist?: BusinessContext): Promise<RentalQuoteRequest> {
     if (!this.configStore.loadWorkspaceSnapshot) throw new ServiceUnavailableException("营销试算缺少持久配置读取器");
-    return this.resolvePricingGroupQuoteInput(tenantId, structuredClone(input), true);
+    if (waitlist && (waitlist.profile.tenantId !== tenantId || waitlist.settings.tenantId !== tenantId
+      || !waitlist.categoryVersionId || waitlist.categoryAdoptionRevision === undefined))
+      throw new ConflictException("候补试算的经营配置依据已变化");
+    return this.resolvePricingGroupQuoteInput(tenantId, structuredClone(input), true, waitlist);
   }
 
   async resolvePricingGroupQuoteRequest(tenantId: string, input: RentalQuoteRequest): Promise<RentalQuoteRequest> {
     return this.resolvePricingGroupQuoteInput(tenantId, input, false);
   }
 
-  private async resolvePricingGroupQuoteInput(tenantId: string, input: RentalQuoteRequest, readOnly: boolean): Promise<RentalQuoteRequest> {
-    const state = await this.factContext(tenantId, readOnly);
-    const snapshot = await this.loadInventorySnapshot(tenantId);
+  private async resolvePricingGroupQuoteInput(tenantId: string, input: RentalQuoteRequest, readOnly: boolean,
+    waitlist?: BusinessContext): Promise<RentalQuoteRequest> {
+    // 一个候补观察的各日期沿用同份已授权目录。每个方案仍在原库存事务内复核报价配置与实际供给。
+    if (waitlist && input.lines.some(line => !line.itemGroupId)) throw new BadRequestException("候补整单缺少实际型号");
+    const state = waitlist ? { itemGroups: waitlist.groups, pricingGroups: waitlist.pricingGroups ?? [],
+      businessSettings: waitlist.settings } : await this.factContext(tenantId, readOnly);
+    const raw = waitlist ? undefined : await this.loadInventorySnapshot(tenantId);
+    const snapshot = raw && await this.partnerInventoryFor(tenantId, raw, { ...input, locationId: input.fulfillmentLocationId });
     type ResolvedLine = RentalQuoteRequest["lines"][number] & { itemGroupId: string };
     const resolved: Array<ResolvedLine | undefined> = new Array(input.lines.length);
     const choices: Array<{
@@ -6203,6 +7015,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         .map((memberId) => this.group(state, memberId))
         .filter((member) => member.status === "enabled")
         .sort((left, right) => {
+          if (!snapshot) return 0;
           const leftAvailable = this.availableQuantity(state, snapshot, left, input.fulfillmentLocationId, input.startAt, input.endAt, new Set());
           const rightAvailable = this.availableQuantity(state, snapshot, right, input.fulfillmentLocationId, input.startAt, input.endAt, new Set());
           return rightAvailable - leftAvailable || left.code.localeCompare(right.code);
@@ -6229,7 +7042,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
           pricingGroupName: choice.pricingGroup.name
         };
         const demand = resolved.filter((row): row is ResolvedLine => Boolean(row));
-        const available = this.computeAvailability(state, snapshot, {
+        const available = !snapshot || this.computeAvailability(state, snapshot, {
           locationId: input.fulfillmentLocationId,
           startAt: input.startAt,
           endAt: input.endAt,
@@ -6243,7 +7056,13 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!assign(0)) {
       throw new ConflictException("所选定价分组在该时段没有可同时承接的产品型号库存");
     }
-    return { ...input, lines: resolved.filter((row): row is ResolvedLine => Boolean(row)) };
+    const lines = resolved.filter((row): row is ResolvedLine => Boolean(row));
+    if (snapshot && raw && snapshot !== raw) {
+      const demand = { locationId: input.fulfillmentLocationId, startAt: input.startAt, endAt: input.endAt, lines };
+      if (!this.computeAvailability(state, snapshot, demand).available && this.computeAvailability(state, raw, demand).available)
+        throw new ConflictException("本次租期或取还范围超出可用的合作供给");
+    }
+    return { ...input, lines };
   }
 
   async approveInspectionException(
@@ -6275,9 +7094,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const checkedAtMs = Date.parse(inspectionAt);
     if (!Number.isFinite(checkedAtMs)) throw new BadRequestException("检查时间无效，不能判定免赔保障");
     const damagedAtMs = waiverReview?.incidentAt ? Date.parse(waiverReview.incidentAt) : checkedAtMs;
-    const rentalStartMs = Date.parse(order.actualRentalStartAt ?? order.startAt);
+    const rentalStartMs = amount > 0 ? inspectionPossessionStart(order, waiverReview?.allocationId) : undefined;
     if (!Number.isFinite(damagedAtMs) || damagedAtMs > checkedAtMs
-      || (amount > 0 && Number.isFinite(rentalStartMs) && damagedAtMs < rentalStartMs)) {
+      || (rentalStartMs !== undefined && (!Number.isFinite(rentalStartMs) || damagedAtMs < rentalStartMs))) {
       throw new BadRequestException("事故时间必须在实际起租至检查之间；既有损伤或归还后损伤须另行核实责任");
     }
     if (waiverReview?.waiverOccurrenceId && !waivers.some((service) => service.occurrenceId === waiverReview.waiverOccurrenceId)) {
@@ -6286,8 +7105,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     // 使用已核实的事故时间，选择结果不得由延迟归还/延迟审核的时间改变。
     const eligibleWaivers = waiverReview?.waiverOccurrenceId
       ? waivers.filter((service) => service.occurrenceId === waiverReview.waiverOccurrenceId) : waivers;
-    const selected = amount > 0 && waiverReview?.waiverDecision === "covered"
-      ? selectDamageWaiver(eligibleWaivers, amount, damagedAtMs, affectedGroupId) : undefined;
+    // 在原订单行锁内读全部检查，既包括同批其他异常也包括分批归还。不能按案件各给一份额度。
+    const covered = amount > 0 && waiverReview?.waiverDecision === "covered";
+    if (covered && eligibleWaivers.some(row => row.workspaceId !== this.workspaceOf(tenantId)))
+      throw new ConflictException("原免赔服务不在当前经营空间，请核对原条款");
+    const selected = covered ? selectDamageWaiver(eligibleWaivers, amount, damagedAtMs, affectedGroupId,
+      await this.factStore.listInspections(tenantId, orderId, tx)) : undefined;
     const waiver = selected?.service;
     if (amount > 0 && waiverReview?.waiverDecision === "covered" && !waiver) {
       throw new ConflictException("没有覆盖该事故时点及异常商品的免赔快照，请核对异常关联资源和条款");
@@ -6334,10 +7157,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     operator: string,
     adjustmentSequence: number,
     tx: TTransaction,
-    waiverCustomerChargeCeiling?: number
+    waiverCustomerChargeCeiling?: number,
+    credit?: import("./postgres-insurance-claim-reduction").ReviewedClaimCredit
   ) {
     const order = await this.lockedOrder(tenantId, orderId, tx);
-    if (order.status !== RentalCoreOrderStatus.Settling) throw new ConflictException("只有待结算订单可以复核异常费用");
+    if (order.status !== RentalCoreOrderStatus.Settling && !(credit && order.status === RentalCoreOrderStatus.Completed))
+      throw new ConflictException("只有待结算订单可以复核异常费用");
+    // 关单后只接受核款事务内同一订单、原检查项的实赔核减。绝不重开订单、增加债务或改已收款。
+    if (credit && (credit.orderId !== orderId || credit.inspectionId !== inspectionId || credit.exceptionIndex !== exceptionIndex
+      || credit.currency !== order.currency || !(credit.amount > 0) || credit.amount !== roundMoney(previousAmount - amount)
+      || credit.amount > order.finalPayableAmount)) throw new ConflictException("实赔核减与原检查、订单应付或币种不一致");
     if (!Number.isFinite(previousAmount) || previousAmount <= 0) throw new ConflictException("当前异常费用没有可复核的正数裁定");
     if (!Number.isFinite(amount) || amount < 0) throw new BadRequestException("复核后的异常费用必须是非负数字");
     previousAmount = roundMoney(previousAmount);
@@ -6370,7 +7199,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("金额复核序号无效或已使用，不能重复写入费用");
     }
     const sequence = adjustmentSequence;
-    const detail = `客户申诉后金额复核：${previousAmount} → ${amount}；复核人：${operator}；${reason.trim()}`;
+    const detail = `${credit ? "合同实赔核减" : "客户申诉后金额复核"}：${previousAmount} → ${amount}；复核人：${operator}；${reason.trim()}`;
     this.applyChargeTo(order, {
       code: `${sourceCode}:adjustment:${sequence}:reversal`,
       name: "检查异常费用复核冲销",
@@ -6491,8 +7320,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   /** 商品组查找表，供公共富化使用。 */
-  private capabilityEquipmentGroups(tenantId: string): Map<string, CapabilityEquipmentGroup> {
-    const state = this.state(tenantId);
+  private capabilityEquipmentGroups(tenantId: string, state = this.state(tenantId)): Map<string, CapabilityEquipmentGroup> {
     return new Map(
       state.itemGroups.map((group) => [
         group.id,
@@ -6577,9 +7405,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { definition: resolved.definition, binding: { categoryVersionId: resolved.categoryVersionId, adoptionRevision: resolved.adoptionRevision }, snapshot: undefined };
   }
   private group<T extends Pick<RentalItemGroup, 'id'>>(state: { itemGroups: T[] }, groupId: string) { const found = state.itemGroups.find((row) => row.id === groupId); if (!found) throw new NotFoundException("标的分组不存在"); return found; }
-  private location(state: TenantRentalState, locationId: string) { const found = state.locations.find((row) => row.id === locationId); if (!found) throw new NotFoundException("履约网点不存在"); return found; }
+  private location(state: Pick<TenantRentalState, "locations">, locationId: string) { const found = state.locations.find((row) => row.id === locationId); if (!found) throw new NotFoundException("履约网点不存在"); return found; }
 
-  private activeLocation(state: TenantRentalState, locationId: string, capability?: RentalFulfillmentLocation["capabilities"][number]) {
+  private activeLocation(state: Pick<TenantRentalState, "locations" | "operators">, locationId: string, capability?: RentalFulfillmentLocation["capabilities"][number]) {
     const location = this.location(state, locationId);
     const operator = location.operatorId ? state.operators.find((row) => row.id === location.operatorId) : undefined;
     if (location.status !== "enabled") throw new ConflictException(`${location.name}已停用`);
@@ -6718,15 +7546,21 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   async validateAllocationEquipment(tenantId: string, order: RentalOrder, allocations: RentalAllocation[], tx: TTransaction, operator?: string) {
     await this.assertOrderFulfillmentAdmission(tenantId, order, tx);
-    const assets = await this.factStore.listAssets(tenantId, tx);
-    const groups = this.capabilityEquipmentGroups(tenantId);
+    const assets = await this.factStore.listAssets(tenantId, tx, allocations.flatMap(row => row.assetId ? [row.assetId] : []));
+    await this.checkAllocationEquipment(tenantId, order, allocations, tx, assets, operator);
+  }
+
+  // 仅供已经核过履约准入的同一事务复用本次分配原件，避免领取时二次读取全空间调拨和退出历史。
+  private async checkAllocationEquipment(tenantId: string, order: RentalOrder, allocations: RentalAllocation[],
+    tx: TTransaction, assets: RentalAsset[], operator?: string, state = this.state(tenantId)) {
+    const groups = this.capabilityEquipmentGroups(tenantId, state);
     const picked = allocations.filter((a) => a.assetId).map((a) => {
       const asset = assets.find((s) => s.id === a.assetId);
       const itemGroupId = a.itemGroupId ?? order.lines.find(line => line.id === a.orderLineId)?.itemGroupId;
       if (!asset || !itemGroupId || asset.itemGroupId !== itemGroupId) throw new ConflictException("实际交付资产缺失或商品归属已变化，不能略过安全检查");
       return asset;
     });
-    for (const asset of picked) this.assertAssetDocumentsCoverPeriod(this.state(tenantId), asset, rentalOrderDueAt(order));
+    for (const asset of picked) this.assertAssetDocumentsCoverPeriod(state, asset, rentalOrderDueAt(order));
     const executionFields = await this.orderCapabilityFields(order, tx);
     const equipment = [...buildCapabilityEquipmentFromAssets(groups, picked, executionFields), ...buildCapabilityEquipment(groups, allocations.filter((a) => !a.assetId).map((a) => ({ itemGroupId: a.itemGroupId!, quantity: a.quantity })), executionFields)];
     await this.runHook(tenantId, "allocation_dispatch", { type: "order", id: order.id }, { ...order, equipment, capabilityExceptions: (order.capabilityExceptions ?? []).map((a) => ({ capability: a.capability, code: a.riskCode, reason: a.reason })) }, tx, operator, this.orderHookInstances(tenantId, order));
@@ -6763,6 +7597,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       this.factStore.listStockBalances(tenantId, tx),
       this.factStore.listAssets(tenantId, tx)
     ]);
+    const supply = await this.partnerWindow(tenantId, order.reservations, { ...period,
+      returnLocationId: order.returnLocationId, fulfillmentMode: order.fulfillmentMode }, tx);
     const demands = new Map<string, { itemGroupId: string; locationId: string; quantity: number }>();
     for (const reservation of order.reservations) {
       if (reservation.status === RentalReservationStatus.Released) continue;
@@ -6785,7 +7621,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         const reserved = group.inventoryMode === RentalInventoryMode.Consumable
           ? otherReservations.reduce((sum, row) => sum + row.quantity, 0)
           : peakReservedQuantity(overlapping, period.startAt, period.endAt);
-        if (!balance || balance.onHandQuantity - balance.maintenanceQuantity - reserved < demand.quantity) {
+        if (!balance || balance.onHandQuantity - balance.maintenanceQuantity - reserved
+          - (supply?.withheld.get(partnerPoolKey(demand)) ?? 0) < demand.quantity) {
           throw new ConflictException(group.inventoryMode === RentalInventoryMode.Consumable
             ? "客户签收时可用耗材库存已被其他订单预留，请先人工协调，不能自动起租"
             : "客户签收时间导致租期/缓冲期与后续数量库存冲突，请先人工协调，不能自动起租");
@@ -6794,12 +7631,14 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       }
       const assignedAssetIds = new Set(order.allocations.filter((row) => row.itemGroupId === demand.itemGroupId && row.assetId
         && ["locked", "allocated"].includes(row.status)).map((row) => row.assetId!));
-      const eligibleAssetIds = assets.filter((asset) => asset.itemGroupId === demand.itemGroupId && asset.locationId === demand.locationId
+      const eligibleAssetIds = assets.filter((asset) => !supply?.blockedAssets.has(asset.id)
+        && asset.itemGroupId === demand.itemGroupId && asset.locationId === demand.locationId
         && [RentalAssetStatus.Available, RentalAssetStatus.Reserved].includes(asset.status)).map((asset) => asset.id);
       if (carrierSerializedCapacityConflict({
         eligibleAssetIds,
         currentOrderAssetIds: [...assignedAssetIds],
-        overlappingReservations: overlapping.map((row) => ({ quantity: row.quantity, assetIds: row.assetIds }))
+        // 保留各次预占的起止。与本单相交的两张订单彼此可以错峰使用同一台设备。
+        overlappingReservations: overlapping
       })) {
         throw new ConflictException("客户签收时间导致已锁定单件资产与后续订单冲突，请先改配或人工协调，不能自动起租");
       }
@@ -6812,13 +7651,20 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const state = this.state(tenantId);
     const active = order.allocations.filter((a) => ["locked", "allocated"].includes(a.status));
     if (tx) for (const r of [...order.reservations].sort((a, b) => `${a.itemGroupId}:${a.locationId}`.localeCompare(`${b.itemGroupId}:${b.locationId}`))) await this.factStore.lockAssetsForAllocation(tenantId, r.itemGroupId, r.locationId, tx);
-    const assets = await this.factStore.listAssets(tenantId, tx);
-    const stock = await this.factStore.listStockBalances(tenantId, tx);
+    const assets = await this.factStore.listAssets(tenantId, tx, active.flatMap(row => row.assetId ? [row.assetId] : []));
+    const stock = active.some(row => !row.assetId) ? await this.factStore.listStockBalances(tenantId, tx) : [];
     const reservations = await this.factStore.activeReservations(tenantId, tx);
     const rentalStartAt = order.actualRentalStartAt ?? order.startAt;
     const rentalDueAt = rentalOrderDueAt(order);
     const period = bufferedRentalPeriod(rentalStartAt, rentalDueAt, order.ruleSnapshot);
     const blocked = blockedAssets(reservations, period);
+    // 早取必须从本次实交前的准备期起核上游授权。承运按原签收时点，恢复待领取仍沿约定期间。
+    const pickupAt = order.status === RentalCoreOrderStatus.ReadyForPickup && !order.actualRentalStartAt ? now() : rentalStartAt;
+    const partnerPeriod = Date.parse(pickupAt) < Date.parse(rentalStartAt)
+      ? bufferedRentalPeriod(pickupAt, rentalDueAt, order.ruleSnapshot) : period;
+    const supply = await this.partnerWindow(tenantId, order.reservations, { ...partnerPeriod,
+      returnLocationId: order.returnLocationId, fulfillmentMode: order.fulfillmentMode }, tx);
+    for (const id of supply?.blockedAssets ?? []) blocked.add(id);
     const demand = new Map<string | undefined, number>();
     for (const row of active) {
       if (!row.assetId) demand.set(row.itemGroupId, (demand.get(row.itemGroupId) ?? 0) + row.quantity);
@@ -6837,17 +7683,19 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       const reserved = group?.inventoryMode === RentalInventoryMode.Consumable
         ? other.reduce((sum, row) => sum + row.quantity, 0)
         : peakReservedQuantity(other, period.startAt, period.endAt);
-      if (!balance || balance.onHandQuantity - balance.maintenanceQuantity - reserved < needed) throw new ConflictException("数量库存不足或存在维护占用，不能交付");
+      if (!balance || balance.onHandQuantity - balance.maintenanceQuantity - reserved
+        - (supply?.withheld.get(partnerPoolKey(balance)) ?? 0) < needed) throw new ConflictException("数量库存、合作授权或维护状态不满足交付要求");
     }
     for (const a of active) {
       if (!a.assetId) continue;
       const asset = assets.find((s) => s.id === a.assetId);
       if (!asset || ![RentalAssetStatus.Available, RentalAssetStatus.Reserved].includes(asset.status) || asset.locationId !== order.fulfillmentLocationId) throw new ConflictException("锁定资产尚未回库、正在维护或不在领取地点，请先改配或处理整备");
+      if (supply?.blockedAssets.has(asset.id)) throw new ConflictException("锁定资产的合作授权未覆盖本次交付");
       if (blocked.has(asset.id))
         throw new ConflictException("锁定车辆存在未解除的人工管控，请先处理管控或经原订单流程改配");
       this.assertAssetDocumentsCoverPeriod(state, asset, rentalDueAt);
     }
-    if (tx) await this.validateAllocationEquipment(tenantId, order, active, tx);
+    if (tx) await this.checkAllocationEquipment(tenantId, order, active, tx, assets);
   }
   private validatePeriod(startAt: string, endAt: string) { const start = new Date(startAt).getTime(); const end = new Date(endAt).getTime(); if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new BadRequestException("租赁起止时间无效"); }
   private assertAssetDocumentsCoverPeriod(state: TenantRentalState, asset: RentalAsset, rentalEndAt: string) {
@@ -6922,63 +7770,83 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { reservations, assets, stocks };
   }
 
-  private reservedQuantity(reservations: ActiveReservationRow[], itemGroupId: string, locationId: string, startAt?: string, endAt?: string) {
-    const rows = reservations.filter((row) => row.itemGroupId === itemGroupId && row.locationId === locationId);
-    return startAt && endAt ? peakReservedQuantity(rows, startAt, endAt) : rows.reduce((sum, row) => sum + row.quantity, 0);
+  async partnerWindow(tenantId: string, pools: readonly PartnerPool[], window: PartnerWindow, tx?: TTransaction, extensionOrderId?: string) {
+    if (!pools.length) return undefined;
+    if (!this.factStore.partnerSupply) throw new ServiceUnavailableException("合作供给复核未装配");
+    const project = await this.factStore.partnerSupply(tenantId, this.resolveWorkspaceId(tenantId), pools, tx, extensionOrderId);
+    return project(window);
   }
 
-  private computeAvailability(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot, input: RentalAvailabilityRequest): RentalAvailabilityResult {
+  private async partnerInventoryFor<T extends RentalAvailabilitySnapshot>(tenantId: string, snapshot: T,
+    window: PartnerWindow & { locationId: string }, tx?: TTransaction, ids?: string[]) {
+    const pools = ids ? ids.map(itemGroupId => ({ locationId: window.locationId, itemGroupId }))
+      : [...snapshot.assets, ...snapshot.stocks].filter(row => row.locationId === window.locationId);
+    const admission = await this.partnerWindow(tenantId, pools, window, tx);
+    return admission ? partnerInventory(snapshot, admission) : snapshot;
+  }
+
+  private computeAvailability(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot,
+    input: RentalAvailabilityRequest, deficits?: WaitlistDeficit[], continuous?: ReadonlyMap<string, number>): RentalAvailabilityResult {
+    // 候补整单已经取得本次报价的全部组成。按型号分桶后仍沿原地点和峰值规则核算，
+    // 同一组件只扫自己的预占。预计归还和实物已回库两种快照不能共用缓存。
+    const pools = new Map<string, RentalAvailabilitySnapshot>();
+    if (continuous && state.itemGroups.length > 1) {
+      for (const group of state.itemGroups) pools.set(group.id, { assets: [], stocks: [], reservations: [] });
+      for (const row of snapshot.assets) pools.get(row.itemGroupId)?.assets.push(row);
+      for (const row of snapshot.stocks) pools.get(row.itemGroupId)?.stocks.push(row);
+      for (const row of snapshot.reservations) pools.get(row.itemGroupId)?.reservations.push(row);
+    }
+    const window = { capacities: new Map<string, number>(), continuous, pools };
+    const capacity = (group: RentalQuoteInventoryBasis["groups"][number]) =>
+      this.availableQuantity(state, snapshot, group, input.locationId, input.startAt, input.endAt, new Set(), window);
     const lines = input.lines.map((line) => {
       if (!Number.isInteger(line.quantity) || line.quantity <= 0) throw new BadRequestException("租赁数量必须是正整数");
       const group = this.group(state, line.itemGroupId);
-      const availableQuantity = this.availableQuantity(state, snapshot, group, input.locationId, input.startAt, input.endAt, new Set());
+      const availableQuantity = capacity(group);
       return {
         itemGroupId: group.id, itemGroupCode: group.code, itemGroupName: group.name, inventoryMode: group.inventoryMode,
         requestedQuantity: line.quantity, availableQuantity, available: availableQuantity >= line.quantity,
         reasons: availableQuantity >= line.quantity ? [] : [`可用 ${availableQuantity}，需求 ${line.quantity}`]
       };
     });
-    const demand = new Map<string, number>();
-    for (const line of input.lines) {
-      const group = this.group(state, line.itemGroupId);
-      const targets = group.inventoryMode === RentalInventoryMode.Bundle
-        ? group.bundleComponents.filter((component) => !component.optional).map((component) => ({ itemGroupId: component.itemGroupId, quantity: component.quantity * line.quantity }))
-        : [{ itemGroupId: group.id, quantity: line.quantity }];
-      for (const target of targets) demand.set(target.itemGroupId, (demand.get(target.itemGroupId) ?? 0) + target.quantity);
-    }
-    for (const [itemGroupId, requested] of demand) {
-      const dependency = this.group(state, itemGroupId);
-      const available = this.availableQuantity(state, snapshot, dependency, input.locationId, input.startAt, input.endAt, new Set());
+    const demand = inventoryPoolDemand(state.itemGroups, input.lines);
+    for (const [itemGroupId, { group: dependency, quantity: requested, indexes }] of demand) {
+      const available = capacity(dependency);
       if (available < requested) {
-        for (const line of lines) {
-          const source = this.group(state, line.itemGroupId);
-          if (source.id === itemGroupId || source.bundleComponents.some((component) => component.itemGroupId === itemGroupId && !component.optional)) {
-            line.available = false;
-            line.reasons.push(`${dependency.name} 合并需求 ${requested}，可用 ${available}`);
-          }
+        deficits?.push({ itemGroupId, missingQuantity: requested - available, indexes,
+          recovery: waitlistRecoveryEvidence(pools.get(itemGroupId) ?? snapshot, snapshot.waitlistHolds?.get(itemGroupId), dependency, input) });
+        for (const index of indexes) {
+          lines[index].available = false;
+          lines[index].reasons.push(`${dependency.name} 合并需求 ${requested}，可用 ${available}`);
         }
       }
     }
     return { available: lines.every((line) => line.available), locationId: input.locationId, startAt: input.startAt, endAt: input.endAt, lines };
   }
 
-  private availableQuantity(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot, group: RentalQuoteInventoryBasis['groups'][number], locationId: string, startAt: string, endAt: string, visited: Set<string>): number {
+  private availableQuantity(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot,
+    group: RentalQuoteInventoryBasis['groups'][number], locationId: string, startAt: string, endAt: string, visited: Set<string>,
+    window?: { capacities: Map<string, number>; continuous?: ReadonlyMap<string, number>; pools: ReadonlyMap<string, RentalAvailabilitySnapshot> }): number {
     if (visited.has(group.id)) throw new BadRequestException("检测到套装组成循环");
     if (group.status !== "enabled") return 0;
-    if (group.inventoryMode === RentalInventoryMode.Serialized) {
-      const total = snapshot.assets.filter((row) => row.itemGroupId === group.id && row.locationId === locationId && ![RentalAssetStatus.Maintenance, RentalAssetStatus.Disabled].includes(row.status)).length;
-      return Math.max(0, total - this.reservedQuantity(snapshot.reservations, group.id, locationId, startAt, endAt));
+    const cached = window?.capacities.get(group.id);
+    if (cached !== undefined) return cached;
+    let available: number;
+    if (group.inventoryMode !== RentalInventoryMode.Bundle) {
+      available = poolAvailableQuantity(window?.pools.get(group.id) ?? snapshot, group, locationId, startAt, endAt);
+      // 整池峰值与逐件连续性必须同时满足，直接相减会重复扣掉已分配预占。
+      if (group.inventoryMode === RentalInventoryMode.Serialized && window?.continuous)
+        available = Math.min(available, window.continuous.get(group.id) ?? 0);
+    } else {
+      const next = new Set(visited); next.add(group.id);
+      const capacities = group.bundleComponents.filter(row => !row.optional).map(component => {
+        const part = this.group(state, component.itemGroupId);
+        return Math.floor(this.availableQuantity(state, snapshot, part, locationId, startAt, endAt, next, window) / component.quantity);
+      });
+      available = capacities.length ? Math.min(...capacities) : 0;
     }
-    if (group.inventoryMode === RentalInventoryMode.Quantity || group.inventoryMode === RentalInventoryMode.Consumable) {
-      const stock = snapshot.stocks.find((row) => row.itemGroupId === group.id && row.locationId === locationId);
-      const reserved = group.inventoryMode === RentalInventoryMode.Consumable
-        ? this.reservedQuantity(snapshot.reservations, group.id, locationId)
-        : this.reservedQuantity(snapshot.reservations, group.id, locationId, startAt, endAt);
-      return Math.max(0, (stock?.onHandQuantity ?? 0) - (stock?.maintenanceQuantity ?? 0) - reserved);
-    }
-    const next = new Set(visited); next.add(group.id);
-    const capacities = group.bundleComponents.filter((row) => !row.optional).map((component) => Math.floor(this.availableQuantity(state, snapshot, this.group(state, component.itemGroupId), locationId, startAt, endAt, next) / component.quantity));
-    return capacities.length ? Math.min(...capacities) : 0;
+    window?.capacities.set(group.id, available);
+    return available;
   }
   private resolveComponents(state: TenantRentalState, rows: SaveRentalItemGroupRequest["bundleComponents"], selfId?: string): RentalBundleComponent[] {
     return (rows ?? []).map((row) => {

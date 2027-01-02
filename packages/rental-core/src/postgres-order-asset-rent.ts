@@ -6,7 +6,7 @@ import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { assetPossession } from "./asset-possession";
 import { shiftedCarrierDueAt } from "./carrier-shipment";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
-import { decodePossessionJson, readCarrierPossessionEvents } from "./postgres-asset-possession";
+import { conflictingReturn, decodePossessionJson, readAssetReturnDispositions, readCarrierPossessionEvents, returnBatchKey } from "./postgres-asset-possession";
 import { pendingAssetRent, previewAssetRent, type AssetRentAllocation, type AssetRentPreview } from "./order-asset-rent";
 import type { RentBasisLine } from "./order-rent-basis";
 
@@ -16,7 +16,7 @@ const inventory = z.object({
   version: z.literal("rental-quote-inventory-1"), tenantId: assetProfileId, workspaceId: assetProfileId,
   groups: z.array(z.object({ id: assetProfileId, tenantId: assetProfileId, inventoryMode: z.string() })).max(1000)
 });
-const receipt = z.object({ batchId: z.string().min(1).max(191), returnedAt: instant, sourceAllocationId: assetProfileId,
+const receipt = z.object({ batchId: returnBatchKey, returnedAt: instant, sourceAllocationId: assetProfileId,
   orderLineId: assetProfileId, quantity: z.literal(1) });
 const meta = z.object({ pickupReceipt: allocationPickupReceiptSchema, returnReceipt: receipt.optional(), exchangeId: assetProfileId.optional() });
 const noReceipts = z.object({ pickupReceipt: z.undefined(), returnReceipt: z.undefined() });
@@ -24,7 +24,6 @@ const rowShape = z.object({ id: assetProfileId, orderLineId: assetProfileId, ass
   assetNo: z.string().max(191).nullable(), quantity: z.number().int().positive(), status: z.string(), metadata: z.unknown(),
   hasMetadata: z.coerce.number().int().min(0).max(1) });
 const exchangeShape = z.object({ id: assetProfileId, orderLineId: assetProfileId, appliedAt: z.date() });
-const dispositionShape = z.object({ id: assetProfileId, allocationId: assetProfileId, receivedAt: z.date() });
 const allocationLimit = 400;
 
 export async function readOrderAssetRent<Tx extends RentalCoreFactTransaction>(
@@ -89,19 +88,9 @@ export async function readOrderAssetRent<Tx extends RentalCoreFactTransaction>(
   const carrierEvents = isCarrier ? await readCarrierPossessionEvents(tx, tenantId, workspaceId, order.id) : [];
   if (!carrierEvents) return result();
 
-  const dispositionIds = roster.data.filter(row => !isCarrier && row.status === "returned" && row.assetId
-    && meta.safeParse(decodePossessionJson(row.metadata)).data?.returnReceipt === undefined).map(row => row.id);
-  const dispositions = dispositionIds.length ? await tx.$queryRaw<unknown[]>(sql`
-    SELECT d.id,a.id AS "allocationId",d."receivedAt"
-    FROM rental_stock_dispositions d JOIN rental_allocations a ON a."orderId"=d."orderId" AND a."assetId"=d."assetId"
-    JOIN rental_reservations r ON r."orderId"=a."orderId" AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=d."itemGroupId"
-      AND r."tenantId"=d."tenantId" AND r."workspaceId"=d."workspaceId"
-      AND d."dedupeKey"=CONCAT(d."returnBatchKey",':',r.id,':',a.id)
-    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."orderId"=${order.id}
-      AND a.id IN (${join(dispositionIds)}) AND a."itemGroupId"=d."itemGroupId" AND d.quantity=1
-      AND d."returnBatchKey" NOT LIKE 'exchange:%' ORDER BY d.id LIMIT ${allocationLimit + 1}`) : [];
-  const receipts = z.array(dispositionShape).max(allocationLimit).safeParse(dispositions);
-  if (!receipts.success) return result();
+  const dispositionIds = roster.data.filter(row => row.status === "returned" && row.assetId).map(row => row.id);
+  const receipts = await readAssetReturnDispositions(tx, tenantId, workspaceId, [order.id], dispositionIds, allocationLimit);
+  if (!receipts) return result();
 
   const assetIds = [...new Set(roster.data.flatMap(row => row.assetId ? [row.assetId] : []))];
   const visible = new Set((await tx.rentalAsset.findMany({
@@ -128,9 +117,9 @@ export async function readOrderAssetRent<Tx extends RentalCoreFactTransaction>(
         || returnReceipt && (returnReceipt.orderLineId !== lineId || row.status !== "returned")) {
         pending = "allocation_unverified"; break;
       }
-      const fallbacks = !returnReceipt && !isCarrier ? receipts.data.filter(item => item.allocationId === row.id) : [];
-      if (fallbacks.length > 1) { pending = "allocation_unverified"; break; }
-      const disposition = fallbacks[0];
+      const original = receipts.get(row.id);
+      if (conflictingReturn(original, returnReceipt)) { pending = "allocation_unverified"; break; }
+      const disposition = !returnReceipt && !isCarrier ? original : undefined;
       const observedReturn = returnReceipt ?? (disposition ? { batchId: disposition.id, returnedAt: disposition.receivedAt.toISOString(),
         sourceAllocationId: row.id, orderLineId: lineId, quantity: 1 as const } : null);
       // Carrier signatures use the original rental start; a later fee window only clips the weighted duration.

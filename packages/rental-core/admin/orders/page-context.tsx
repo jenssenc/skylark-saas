@@ -3,6 +3,7 @@ import { createContext, useContext, type ComponentType, type ReactNode } from "r
 import type { AuthUser, TenantIdentity } from "@rental-os/platform-contracts";
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import type { RentalItemGroupImage } from "@rental-os/rental-core";
+import type { ClaimMaterialReader } from "@rental-os/rental-core/clients/staff";
 import { createRentalOrderApi, type RentalOrderApi } from "./client";
 import type { OrderQuickAction } from "./orderQuickActions";
 
@@ -14,6 +15,7 @@ export interface RentalOrderSession {
   user?: AuthUser;
   currentWorkspaceId?: string;
   hasPermission: (permission: string) => boolean;
+  hasTenantMembershipPermission?: (permission: string) => boolean;
 }
 
 export interface RentalOrderCustomerPreviewProps {
@@ -50,6 +52,8 @@ export interface RentalOrderPageContext {
   getSession: () => RentalOrderSession;
   /** 原委托与换货链使用同一 HTTP 传输，并明确关闭 401 后的请求重放。 */
   requestOriginal: AdminRuntime["request"];
+  /** 原案件材料经当前宿主读取冻结字节，缺此供给时保留材料事实和办理。 */
+  readClaimMaterial?: ClaimMaterialReader;
   references: RentalOrderReferenceJournal;
   components: {
     CustomerPreview: ComponentType<RentalOrderCustomerPreviewProps>;
@@ -82,6 +86,14 @@ export function useRentalOrderContext(): RentalOrderPageContext {
   return context;
 }
 
+// 订单归属和候补按原对象与修订读取。进入时复核，办理后按键失效，避免宿主默认轮询中断编辑。
+export const rentalRecordRead = {
+  refetchInterval: false,
+  refetchOnMount: "always",
+  retry: false,
+  gcTime: 0,
+} as const;
+
 /** 将旧回调固定到打开页面时的实际身份，异步办理的下一步仍须属于同一范围。 */
 export function createRentalOrderPageContext(dependencies: Omit<RentalOrderPageContext, "api">): RentalOrderPageContext {
   const { runtime, session, getSession } = dependencies;
@@ -101,7 +113,13 @@ export function createRentalOrderPageContext(dependencies: Omit<RentalOrderPageC
     return result;
   };
   return { ...dependencies, api: createRentalOrderApi(bindRequest(runtime.request)),
-    requestOriginal: bindRequest(dependencies.requestOriginal) };
+    requestOriginal: bindRequest(dependencies.requestOriginal),
+    readClaimMaterial: dependencies.readClaimMaterial ? async (path, options) => {
+      assertCurrent();
+      const bytes = await dependencies.readClaimMaterial!(path, options);
+      assertCurrent();
+      return bytes;
+    } : undefined };
 }
 
 export function rentalOrderSessionScope(session: RentalOrderSession): string {

@@ -15,6 +15,7 @@ import {
   Store,
 } from "../components/SiteIcon";
 import { useSite } from "../SiteContext";
+import { useAuth } from "../AuthContext";
 import { ProductCard } from "../components/ProductCard";
 import { Breadcrumbs } from "../components/PageHeader";
 import { PageState } from "../components/PageState";
@@ -36,6 +37,7 @@ export function ProductDetailPage() {
     t,
   } = useSite();
   const { productId } = useParams();
+  const { isAuthenticated, session } = useAuth();
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const rawProduct = siteRepository.getProduct(tenant, productId || "");
@@ -131,6 +133,12 @@ export function ProductDetailPage() {
     quantity,
     fulfillment,
   });
+  const waitlistQuery = new URLSearchParams(contextQuery);
+  waitlistQuery.set("section", "waitlist");
+  waitlistQuery.set("view", "new");
+  waitlistQuery.set("item", product.id);
+  waitlistQuery.set("service", product.categoryId);
+  const canSearch = isRemote && (!isAuthenticated || session?.customer.customerType === "personal");
   const related = siteRepository
     .getProducts(tenant)
     .filter(
@@ -283,7 +291,7 @@ export function ProductDetailPage() {
                 <span className="quantity-field">
                   <button
                     type="button"
-                    disabled={!available || quantity <= 1}
+                    disabled={(!available && !canSearch) || quantity <= 1}
                     aria-label={en ? "Decrease quantity" : "减少数量"}
                     onClick={() => setQuantity(quantity - 1)}
                   >
@@ -292,12 +300,12 @@ export function ProductDetailPage() {
                   <input
                     type="number"
                     min={1}
-                    max={product.availableQuantity}
+                    max={canSearch ? 100000 : product.availableQuantity}
                     step={1}
                     required
                     inputMode="numeric"
                     value={quantity || ""}
-                    disabled={!available}
+                    disabled={!available && !canSearch}
                     aria-label={t("rentalQuantity")}
                     onChange={(event) =>
                       setQuantity(Number(event.target.value))
@@ -306,9 +314,8 @@ export function ProductDetailPage() {
                   <button
                     type="button"
                     disabled={
-                      !available ||
-                      (product.availableQuantity !== undefined &&
-                        quantity >= product.availableQuantity)
+                      canSearch ? quantity >= 100000 : !available ||
+                        (product.availableQuantity !== undefined && quantity >= product.availableQuantity)
                     }
                     aria-label={en ? "Increase quantity" : "增加数量"}
                     onClick={() => setQuantity(quantity + 1)}
@@ -368,6 +375,11 @@ export function ProductDetailPage() {
               {en ? "Continue to booking" : "继续预约"}
               <ArrowRight aria-hidden="true" />
             </button>
+            {canSearch && validTerm && Number.isSafeInteger(quantity) && quantity > 0 && quantity <= 100000 && (
+              <Link className="button button-outline button-block" to={href("/account?" + waitlistQuery)}>
+                {en ? "Check alternatives or join the waitlist" : "找替代方案或登记候补"}
+              </Link>
+            )}
             <p className="mock-note">
               {isRemote
                 ? en

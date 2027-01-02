@@ -24,16 +24,23 @@ export const FEE_REVIEW_STATUS_COLORS: Record<RentalOrderFeeReview["status"], st
 /**
  * 状态文字必须把「裁定」和「已经动钱」分开。
  *
- * 批准一笔退款只表示应收已按结论核减、等待实际退款；真正的退款是资金区里另一笔
- * 需要资金权限的操作。写成「已退款」会让运营以为钱已经出去了，从而漏办实际退款。
+ * 认定为零只记录裁定。正额核减后的实际退款需要资金区的独立操作和权限。
  */
-export function feeReviewStatusText(row: Pick<RentalOrderFeeReview, "status" | "type">) {
+export function feeReviewStatusText(row: Pick<RentalOrderFeeReview, "status" | "type" | "decidedAmount">) {
   if (row.status === "pending") return "待裁定";
   if (row.status === "rejected") return "已驳回（不计费/不退款）";
+  if (row.decidedAmount === 0) return "已批准，仅记录零元裁定";
   if (row.type === "refund_due") return "已批准：退款/释放已获认可，待资金区办理";
   return row.type === "early_return_refund" || row.type === "service_refund" || row.type === "carrier_rental_refund"
     ? "已批准：应收已核减，待实际退款"
     : "已批准：已计入应收";
+}
+
+export function feeReviewApprovalHint(type: RentalOrderFeeReview["type"], zero: boolean) {
+  if (zero) return "认定金额为零，批准后仅记录裁定，不产生收款或退款。";
+  if (type === "refund_due") return "批准后由具备资金权限的人员在资金区办理退款或释放。";
+  if (type === "overdue") return "批准后按认定额计入应收，实际收款由资金区单独登记。";
+  return "批准后按认定额核减应收，实际退款由具备资金权限的人员在资金区核对办理。";
 }
 
 /** 未知建议额不补零；原快照上限只约束人工认定，不是建议金额。 */

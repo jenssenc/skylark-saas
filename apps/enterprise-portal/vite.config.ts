@@ -1,10 +1,13 @@
+import { createRequire } from "node:module";
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { platformAdminVite } from "@rental-os/platform-admin/vite";
 import { rentalClientVite } from "../../scripts/rental-client-vite";
-import { loadViteEnvironment, publicEnvironmentDefinitions } from "../../config/environment.cjs";
+// Vite runner 解析公共 TS 构建出口，环境配置仍由 Node 按 CommonJS 加载。
+const { loadViteEnvironment, publicEnvironmentDefinitions } =
+  createRequire(import.meta.url)("../../config/environment.cjs") as typeof import("../../config/environment.cjs");
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 function customerBoundary(): Plugin {
   return { name: "enterprise-no-operator-runtime", enforce: "pre", configureServer(server) {

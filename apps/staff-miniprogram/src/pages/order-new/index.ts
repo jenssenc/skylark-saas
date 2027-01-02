@@ -1,21 +1,23 @@
 import type { CreateRentalOrderRequest, RentalDeliveryAddressDraft, RentalFulfillmentMode, RentalQuoteSnapshotV1 } from "@rental-os/shared";
 import { listItemGroups } from "../../api/context";
 import { createOrder, quoteOrder } from "../../api/orders";
+import { mayDelegate, prepareWaitlistBooking } from "../../api/waitlist";
 import { loadContext, type WorkspaceContext } from "../../core/context";
 import { describeError } from "../../core/errors";
-import { actionKey, releaseActionKey } from "../../core/keys";
+import { actionKey, newKey, pendingActionKey, releaseActionKey } from "../../core/keys";
 import { fulfillmentModeLabel } from "../../core/labels";
 import { formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
-import { can, isSignedIn } from "../../core/session";
+import { can, contextVersion, isSignedIn } from "../../core/session";
 import { themeBehavior } from "../../core/theme-behavior";
 import { requireStaffAction } from "../../core/subscription-access";
 import { todayInZone, zoneLabel, zonedToInstant } from "../../core/time";
-import { ROUTES, buildUrl, confirmDialog, relaunch, toast } from "../../core/ui";
+import { ROUTES, buildUrl, confirmDialog, navigate, relaunch, toast } from "../../core/ui";
 
 Page({
   behaviors: [themeBehavior],
   data: {
+    canWaitlist: false,
     view: loadingState() as ViewState, itemLabel: "物品", customerType: "personal" as "personal" | "corporate", customerTypes: ["个人", "企业"], customerName: "", phone: "",
     groups: [] as Array<{ id: string; name: string }>, groupId: "", groupName: "", quantity: "1",
     locations: [] as Array<{ id: string; name: string; timezone: string }>, locationId: "", locationName: "", timeZone: "Asia/Shanghai", zoneHint: "",
@@ -24,11 +26,16 @@ Page({
     startDate: "", startTime: "09:00", endDate: "", endTime: "18:00", today: "", quoteText: "", depositText: "", quoteNo: "", busy: false, error: ""
   },
   context: undefined as WorkspaceContext | undefined,
+  loadedVersion: 0,
   quote: undefined as RentalQuoteSnapshotV1 | undefined,
   async onShow() {
     if (!isSignedIn()) { relaunch(ROUTES.login); return; }
     if (this.data.view.status !== "ready") { await this.load(); return; }
-    try { await requireStaffAction("order.create"); }
+    try {
+      await requireStaffAction("order.create");
+      if (this.loadedVersion !== contextVersion()) return relaunch(ROUTES.orderNew);
+      this.setData({ canWaitlist: mayDelegate() });
+    }
     catch (error) { this.invalidate(); this.setData({ view: errorState(error) }); }
   },
   async load() {
@@ -36,7 +43,11 @@ Page({
     this.setData({ view: loadingState() });
     try {
       await requireStaffAction("order.create");
+      const version = contextVersion();
       const [context, groups] = await Promise.all([loadContext(), listItemGroups()]);
+      if (version !== contextVersion()) return relaunch(ROUTES.orderNew);
+      this.loadedVersion = version;
+      this.setData({ canWaitlist: mayDelegate() });
       this.context = context;
       const locations = context.locations.filter((row) => row.capabilities.includes("pickup")).map((row) => ({ id: row.id, name: row.name, timezone: row.timezone ?? "Asia/Shanghai" }));
       const selected = locations.find((row) => row.id === context.currentLocationId) ?? locations[0];
@@ -71,6 +82,17 @@ Page({
     const detail = this.data.addrDetail.trim();
     if (!recipient || !phone || !province || !city || !detail) throw new Error("配送订单需填写收货人、电话、地区与详细地址");
     return { deliveryAddressDraft: { recipient, phone, province, city, district: district || undefined, detail } };
+  },
+  onWaitlist() {
+    if (this.data.busy || this.data.customerType !== "personal" || !mayDelegate() || this.loadedVersion !== contextVersion()) return;
+    if (this.quote && pendingActionKey("order.create", this.quote.id)) return toast("请先核对原订单创建结果");
+    try {
+      const { fulfillmentMode, fulfillmentLocationId, startAt, endAt, lines } = this.buildRequest();
+      if (this.data.needsAddress) return toast("配送到本人地址的需求请由客户在本人清单办理");
+      const booking = prepareWaitlistBooking({ fulfillmentMode, fulfillmentLocationId, startAt, endAt, timeZone: this.data.timeZone,
+        lines: lines.map(line => ({ ...line, lineId: newKey("line") })) });
+      navigate(buildUrl(ROUTES.customers, { booking }));
+    } catch (error) { this.setData({ error: describeError(error).message }); }
   },
   async onQuote() {
     if (this.data.busy) return;

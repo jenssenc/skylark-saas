@@ -14,6 +14,7 @@ import { assertMarketingAuthority, assertMarketingOperation, marketingEvent, pre
   legacyMarketingPlanId, prepareLegacyMarketingImport,
   type RentalMarketingAction, type RentalMarketingScope, type RentalMarketingOperationScope } from "./marketing-plan";
 import { RentalIdempotencyRepository } from "./postgres-idempotency";
+import { postgresUtc } from "./postgres-utc";
 import { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { readRentalOriginalReceipt } from "./postgres-business-fence";
 import { executeMarketingCommand, readMarketingRejection } from "./marketing-command";
@@ -231,26 +232,29 @@ export class RentalMarketingPlanRepository<Tx extends RentalBusinessConfiguratio
         const duplicate = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_marketing_plans
           WHERE "tenantId" = ${scope.tenantId} AND "workspaceId" = ${scope.workspaceId} AND code = ${next.code} AND id <> ${next.id}`);
         if (duplicate.length) throw new ConflictException("营销方案编码已存在");
-        const draft = next.draft ? JSON.stringify(next.draft) : null;
+        // Prisma 将字符串参数绑定为 text。新建和改版共用 jsonb 转换，发布清空时仍保留 SQL NULL。
+        const draft = sql`CAST(${next.draft ? JSON.stringify(next.draft) : null} AS JSONB)`;
+        // 方案、快照、事件共用收据的 UTC 时刻，避免无时区列随数据库会话偏移。
+        const recordedAt = postgresUtc(new Date(at));
         if (!current) {
           await tx.$executeRaw(sql`INSERT INTO rental_marketing_plans
             ("tenantId", "workspaceId", id, "categoryCode", code, status, revision, draft, "publishedVersion", "createdAt", "updatedAt")
             VALUES (${scope.tenantId}, ${scope.workspaceId}, ${next.id}, ${scope.categoryCode}, ${next.code}, ${next.status},
-              ${next.revision}, ${draft}, NULL, ${new Date(at)}, ${new Date(at)})`);
+              ${next.revision}, ${draft}, NULL, ${recordedAt}, ${recordedAt})`);
         } else {
           const count = await tx.$executeRaw(sql`UPDATE rental_marketing_plans SET status = ${next.status}, revision = ${next.revision},
-            draft = ${draft}, "publishedVersion" = ${next.published?.version ?? null}, "updatedAt" = ${new Date(at)}
+            draft = ${draft}, "publishedVersion" = ${next.published?.version ?? null}, "updatedAt" = ${recordedAt}
             WHERE "tenantId" = ${scope.tenantId} AND "workspaceId" = ${scope.workspaceId} AND id = ${next.id} AND revision = ${input.expectedRevision}`);
           if (count !== 1) throw new ConflictException("营销方案修订已变化");
         }
         if (action === "publish") await tx.$executeRaw(sql`INSERT INTO rental_marketing_plan_versions
           ("tenantId", "workspaceId", "planId", version, snapshot, "publishedBy", "createdAt")
-          VALUES (${scope.tenantId}, ${scope.workspaceId}, ${next.id}, ${next.published!.version}, CAST(${JSON.stringify(next.published)} AS JSONB), ${actorUserId}, ${new Date(at)})`);
+          VALUES (${scope.tenantId}, ${scope.workspaceId}, ${next.id}, ${next.published!.version}, CAST(${JSON.stringify(next.published)} AS JSONB), ${actorUserId}, ${recordedAt})`);
         const event = marketingEvent(next, action, actorUserId, input);
         await tx.$executeRaw(sql`INSERT INTO rental_marketing_plan_events
           ("tenantId", "workspaceId", id, "planId", revision, action, "publishedVersion", "actorUserId", reason, "createdAt")
           VALUES (${scope.tenantId}, ${scope.workspaceId}, ${event.id}, ${next.id}, ${next.revision}, ${action},
-            ${event.publishedVersion ?? null}, ${actorUserId}, ${event.reason}, ${new Date(at)})`);
+            ${event.publishedVersion ?? null}, ${actorUserId}, ${event.reason}, ${recordedAt})`);
         assertMarketingAuthority(this.identity(), scope, action);
         if (identity !== requestFingerprint(this.identity())) throw new ConflictException("营销提交前身份已变化");
         return { actorUserId, action, operationId: input.operationId, result: next };

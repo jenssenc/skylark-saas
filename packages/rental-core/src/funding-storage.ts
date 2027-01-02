@@ -37,6 +37,11 @@ export interface RentalFundingOrderReference {
 
 /** 原企业应收域处理回款分配与现金核销；分配不冒充现金，缺接点时沿原规则拒绝。 */
 export interface RentalFundingReceivables<TTransaction extends RentalFundingTransaction> {
+  /** 同一批原账同时返回本单核销和结算依据。旧适配器只能证明核销。 */
+  corporateFunding?(
+    tenantId: string, workspaceId: string, orderId: string,
+    order: RentalFundingOrderReference, transaction?: TTransaction
+  ): PromiseLike<{ corporatePaid: number; creditSettlement?: boolean }>;
   corporatePaid(
     tenantId: string, workspaceId: string, orderId: string,
     order: RentalFundingOrderReference, transaction?: TTransaction

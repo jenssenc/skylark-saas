@@ -12,13 +12,17 @@ import styles from "./WorkOrderBoard.module.css";
 
 const lanes = [{ id: "pending", name: "待处理" }, { id: "in_progress", name: "处理中" }, { id: "pending_review", name: "待验收" }, { id: "closed", name: "已结束" }];
 type WorkOrderCard = KanbanCard & { revision: string };
+const boardRevision = (row: RentalWorkOrder) => row.cleaning ? `${row.updatedAt}:${row.cleaning.revision}` : row.updatedAt;
 
-export function WorkOrderBoard({ rows, people, scope, pending, disabled = false, hasFilters = false, onClearFilters, canManage, canReview, statusLabel, typeLabel, actions, onAction, onOpen, onCreate }: {
+export function WorkOrderBoard({ rows, people, scope, pending, disabled = false, hasFilters = false, onClearFilters, canManage, canReview,
+  statusLabel, typeLabel, actions, onAction, onOpen, onCreate, onRestoreCleaning, canCheckProjects }: {
+  canCheckProjects: (row: RentalWorkOrder) => boolean;
   rows: RentalWorkOrder[]; people: RentalWorkOrderAssignee[]; scope: string; pending: boolean; disabled?: boolean; hasFilters?: boolean; onClearFilters?: () => void; canManage: boolean; canReview: boolean;
   statusLabel: (status: string) => string; typeLabel: (type: string) => string;
   actions: (row: RentalWorkOrder) => ReactNode;
   onAction: (row: RentalWorkOrder, action: WorkOrderBoardAction) => Promise<unknown>;
   onOpen: (row: RentalWorkOrder) => void; onCreate: (assignee?: string) => void;
+  onRestoreCleaning?: (row: RentalWorkOrder) => void;
 }) {
   const { t, locale } = useLocale();
   const { message } = App.useApp();
@@ -41,7 +45,7 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
   }, [people, rows, t]);
   const cards = useMemo<WorkOrderCard[]>(() => {
     const positions = new Map(order.map((id, index) => [id, index]));
-    return rows.map(row => ({ id: row.id, title: row.reason || row.workNo, column: workOrderColumn(row.status), assignee: row.assigneeId ?? UNASSIGNED_WORK_ORDER, label: typeLabel(row.type), revision: row.updatedAt }))
+    return rows.map(row => ({ id: row.id, title: row.reason || row.workNo, column: workOrderColumn(row.status), assignee: row.assigneeId ?? UNASSIGNED_WORK_ORDER, label: typeLabel(row.type), revision: boardRevision(row) }))
       .sort((left, right) => (positions.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (positions.get(right.id) ?? Number.MAX_SAFE_INTEGER));
   }, [rows, order, typeLabel]);
   const changeCards = useCallback(async (next: KanbanCard[]) => {
@@ -52,7 +56,7 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
     if (moved.length) {
       const card = moved[0] as WorkOrderCard;
       const row = rows.find(item => item.id === card.id)!;
-      if (card.revision !== row.updatedAt) { message.warning(t("工单已更新，请重新拖动")); return; }
+      if (card.revision !== boardRevision(row)) { message.warning(t("工单已更新，请重新拖动")); return; }
       const action = resolveWorkOrderBoardMove(row, card.column, card.assignee, { manage: canManage, review: canReview });
       if (action.kind === "denied") { message.warning(t(action.reason)); return; }
       if (action.kind !== "reorder") {
@@ -83,6 +87,7 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
         return <div className={classes.cardInner} data-lifted={lifted || undefined}>
           <div className={`${classes.cardTop} ${styles.cardHeader}`}><span className={classes.cardId}>{row.workNo}</span><span className={classes.label}>{typeLabel(row.type)}</span></div>
           <p className={classes.cardTitle}>{row.reason || row.workNo}</p>
+          {row.cleaning && <div className={styles.recordState}>{t("未验")} {row.cleaning.unacceptedQuantity} · {t("已验待恢复")} {row.cleaning.awaitingRestoreQuantity} · {t("已恢复")} {row.cleaning.restoredQuantity}</div>}
           <div className={classes.cardMeta}><span className={classes.metaItem}><UserRound size={13} aria-hidden />{person?.name}</span><span className={classes.metaItem}><Clock3 size={13} aria-hidden />{new Date(row.updatedAt).toLocaleDateString(locale)}</span></div>
           <div className={styles.cardActions} onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
             <span className={styles.recordState}>{statusLabel(row.status)}</span>{actions(row)}
@@ -95,10 +100,14 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
       footer={preview ? <div className={styles.detailActions}>
         <Button onClick={() => afterClose(() => onOpen(preview))}>{t("完整详情与历史")}</Button>
         {canManage && ["pending", "in_progress"].includes(preview.status) && <Button disabled={pending} onClick={() => trigger(preview, { kind: "assign", assigneeId: preview.assigneeId })}>{t("派工")}</Button>}
-        {canManage && ["pending", "in_progress", "pending_review"].includes(preview.status) && <Button danger disabled={pending} onClick={() => trigger(preview, { kind: "cancel" })}>{t("取消工单")}</Button>}
+        {canManage && !preview.cleaning?.awaitingRestoreQuantity && ["pending", "in_progress", "pending_review"].includes(preview.status) && <Button danger disabled={pending} onClick={() => trigger(preview, { kind: "cancel" })}>{t("取消工单")}</Button>}
         {canManage && preview.status === "pending" && <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "start" })}>{t("开始处理")}</Button>}
         {canManage && preview.status === "in_progress" && <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "submit" })}>{t("提交验收")}</Button>}
-        {canReview && preview.status === "pending_review" && <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "review", decision: "approved" })}>{t("验收")}</Button>}
+        {onRestoreCleaning && !!preview.cleaning?.awaitingRestoreQuantity && <Button disabled={pending || disabled}
+          onClick={() => afterClose(() => onRestoreCleaning(preview))}>{t("分批恢复")}</Button>}
+        {canReview && preview.status === "pending_review" && (!preview.preventiveReview || canCheckProjects(preview)) &&
+          <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "review", decision: "approved" })}>
+            {t(preview.preventiveReview ? "核对养护项目" : preview.cleaning ? "分批验收" : "验收")}</Button>}
       </div> : null}>
       {preview && <div className={styles.detail}>
         <DataTableStatus variant="soft" tone={preview.status === "completed" ? "success" : preview.status === "pending_review" ? "warning" : "neutral"}>{statusLabel(preview.status)}</DataTableStatus>
@@ -106,6 +115,11 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
           { key: "type", label: t("类型"), value: typeLabel(preview.type) },
           { key: "assignee", label: t("负责人"), value: preview.assigneeName || t("未派工") },
           { key: "quantity", label: t("数量"), value: preview.quantity },
+          ...(preview.cleaning ? [
+            { key: "unaccepted", label: t("未验"), value: preview.cleaning.unacceptedQuantity },
+            { key: "awaiting", label: t("已验待恢复"), value: preview.cleaning.awaitingRestoreQuantity },
+            { key: "restored", label: t("已恢复"), value: preview.cleaning.restoredQuantity }
+          ] : []),
           { key: "updated", label: t("更新时间"), value: new Date(preview.updatedAt).toLocaleString(locale, { hour12: false }) }
         ]} />
         <section><h4>{t("处理原因")}</h4><p>{preview.reason || "—"}</p></section>

@@ -234,8 +234,13 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
         }
 
         const funding = await this.funding.listEvents(tenantId, workspaceId, orderId, tx, { realOnly: true });
-        const amount = money(funding.rental.balance + funding.rental.pendingExtensionAmount);
-        if (amount <= 0.005) throw new ConflictException("当前订单没有待支付的租金或费用");
+        const amount = money(funding.rental.due);
+        if (!Number.isFinite(amount) || amount <= 0.005) throw new ConflictException("当前订单没有待支付的租金或费用");
+        // 读取页面后可能已有线下入账、续约或冲销。客户端只能收窄确认范围，不能决定渠道扣款额。
+        if ((input.expectedAmount !== undefined || input.expectedCurrency !== undefined)
+          && (input.expectedAmount !== amount || input.expectedCurrency !== order.currency)) {
+          throw new ConflictException("原订单待付金额或币种已变化，请重新核对");
+        }
         // 币种门禁改为"按该收单平台声明的结算币种"判定,取代原先的全局 CNY 硬阻断:
         // 境内支付宝/微信只认 CNY,Stripe 只认其非 CNY 子集,彼此不越界。
         const orderCurrency = String(order.currency).toUpperCase() as RentalCurrency;
@@ -607,7 +612,9 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
       // Corporate allocations settle debt but are not cash on this payment
       // rail; an order-level overpayment cannot authorize refunding that money.
       const cashRefundable = Math.max(0, funding.rental.collected - funding.rental.refunded);
-      const remainingApproved = money(Math.min(Math.max(0, -funding.rental.balance), cashRefundable) - alreadyRequested);
+      const excess = funding.rental.excess;
+      if (excess === undefined || !Number.isFinite(excess) || excess < 0) throw new ConflictException("请先核对原订单和待生效续租的多收金额");
+      const remainingApproved = money(Math.min(excess, cashRefundable) - alreadyRequested);
       const intentAlreadyRequested = money(refundReservations
         .filter((row) => row.paymentIntentId === intentId)
         .reduce((sum, row) => sum + Number(row.amount), 0));
@@ -711,6 +718,19 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
       merchantRefundNo: refund.merchantRefundNo
     }, result.response as JsonRecord, result.status === "failed" ? result.failureReason : undefined);
     return result.response;
+  }
+
+  /** 创建响应丢失时只查原租金支付单。这里既不创建支付，也不请求渠道或续签 JSAPI 参数。 */
+  async readRentalPaymentIntent(tenantId: string, workspaceId: string, orderId: string, originalKey: string) {
+    if (!originalKey || originalKey.length > 191 || originalKey.trim() !== originalKey)
+      throw new BadRequestException("请提供原支付操作编号");
+    const row = await this.prisma.rentalPaymentIntent.findUnique({
+      where: { tenantId_workspaceId_orderId_instrument_idempotencyHash: {
+        tenantId, workspaceId, orderId, instrument: "rental", idempotencyHash: sha256(originalKey)
+      } }
+    });
+    if (!row || row.idempotencyKey !== originalKey) throw new NotFoundException("原支付结果待核，请勿重复付款");
+    return this.toResponse(row);
   }
 
   async getPaymentIntent(tenantId: string, workspaceId: string, orderId: string, intentId: string, jsapiOpenId?: string) {
@@ -2199,7 +2219,7 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
       amount: Number(row.amount),
       currency: row.currency,
       status: row.status === "verified_pending_funding" ? "pending" : row.status as ClientPaymentIntentResponse["status"],
-      checkoutUrl: row.checkoutUrl ?? undefined,
+      checkoutUrl: row.status === "pending" && !row.paidAt && !row.failureReason ? row.checkoutUrl ?? undefined : undefined,
       expiresAt: row.expiresAt.toISOString(),
       paidAt: row.paidAt?.toISOString(),
       message: row.status === "failed"

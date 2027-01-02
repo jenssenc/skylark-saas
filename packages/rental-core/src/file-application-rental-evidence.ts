@@ -1,5 +1,5 @@
 /** Rental企业原凭证与检查附件字节读取，沿原绑定、冻结摘要和读取后复验。实际媒体解码由宿主原检查参加者提供。 */
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, ConflictException, HttpException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { fileStorageLocationHash } from "@rental-os/platform-contracts/file-content-binding";
@@ -109,6 +109,9 @@ export class RentalEvidenceFileStorage {
       if (!after || after.storageKey !== asset.storageKey) throw new ConflictException('读取期间附件已变化');
       if (controller.signal.aborted) throw new ServiceUnavailableException('检查读取已取消');
       return result;
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException('原检查材料暂不可读，请核对原存储配置和冻结凭据');
     } finally { clearTimeout(timeout); signal.removeEventListener('abort', abort); }
   }
 }

@@ -1914,6 +1914,7 @@ input[type="radio"] {
 .reservation-card {
   padding-block: 24px;
   border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
 .reservation-card-top {
   display: flex;
@@ -1974,8 +1975,16 @@ input[type="radio"] {
   display: block;
 }
 .reservation-card-actions {
-  text-align: right;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
   margin-top: 14px;
+}
+.reservation-card-actions p {
+  flex-basis: 100%;
+  margin: 0;
+  text-align: right;
 }
 .reservation-card-actions .button {
   font-size: 12px;
@@ -1994,6 +2003,78 @@ input[type="radio"] {
 }
 .order-section:first-child {
   padding-top: 0;
+}
+.order-fees {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.order-fees .fee-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.order-fees .fee-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.order-fees .fee-item,
+.order-fees .fee-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.order-fees .fee-result {
+  border: none;
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 14px;
+  justify-items: start;
+}
+.order-fees small,
+.order-fees .fee-history {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.order-fees .fee-history summary {
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  padding-block: 6px;
+}
+.order-fees .fee-history h4,
+.order-fees .payment-actions {
+  margin-block: 10px 0;
+}
+.order-fees .fee-history ol {
+  padding-inline-start: 18px;
+  margin: 6px 0;
+}
+.order-fees .fee-history p {
+  margin: 3px 0 10px;
+  white-space: pre-wrap;
+}
+.claim-materials .claim-material {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+.claim-material time {
+  font-size: 14px;
+}
+.claim-material .spec-list {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.claim-material img {
+  width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
 }
 .order-section h2 {
   display: flex;
@@ -3103,6 +3184,7 @@ input[type="radio"] {
     flex-wrap: wrap;
   }
   .reservation-amount {
+    flex-basis: calc(100% - 76px);
     margin-left: 76px;
     text-align: left;
   }

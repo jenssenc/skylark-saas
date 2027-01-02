@@ -160,9 +160,10 @@ export class WorkspaceCapabilityService<TTransaction = unknown> {
    * 刻意只返回 `enabled`：`paused` 与 `disabled` 都有实例行，若这里按"有实例"返回，
    * 暂停的能力仍会参与判定，暂停就成了只改显示的空操作。
    */
-  async enabledInstances(tenantId: string, workspaceId?: string): Promise<WorkspaceCapabilityInstance[]> {
+  async enabledInstances(tenantId: string, workspaceId?: string, tx?: TTransaction): Promise<WorkspaceCapabilityInstance[]> {
     const scope = workspaceId ?? (await this.repository.currentWorkspaceId(tenantId));
-    const instances = await this.repository.listInstances(tenantId, scope);
+    const instances = tx === undefined ? await this.repository.listInstances(tenantId, scope)
+      : await this.repository.listInstancesInTx(tenantId, scope, tx);
     return instances.filter((instance) => instance.status === "enabled");
   }
 
@@ -175,9 +176,10 @@ export class WorkspaceCapabilityService<TTransaction = unknown> {
    */
   async snapshotEnabled(
     tenantId: string,
-    workspaceId?: string
+    workspaceId?: string,
+    tx?: TTransaction
   ): Promise<RentalWorkspaceCapabilitySnapshotEntry[]> {
-    const enabled = await this.enabledInstances(tenantId, workspaceId);
+    const enabled = await this.enabledInstances(tenantId, workspaceId, tx);
     return enabled
       .map((instance) => ({
       code: instance.code,

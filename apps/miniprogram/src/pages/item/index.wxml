@@ -30,6 +30,7 @@
         <view wx:else class="price--pending">参考价以租期报价为准</view>
       </view>
       <view class="muted small mt-8">押金以确认页报价为准 <text class="muted">|</text> {{inventoryLabel}}</view>
+      <button class="btn btn--secondary btn--block mt-16" bindtap="onWaitlist">整单查货与候补</button>
       <view wx:if="{{tags.length}}" class="row row--wrap mt-16">
         <view class="chip chip--soft mt-8" wx:for="{{tags}}" wx:key="*this">{{item}}</view>
       </view>

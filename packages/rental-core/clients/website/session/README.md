@@ -22,6 +22,7 @@ const sessionApi = createRentalWebsiteSessionClient(authedJson);
 | 企业政策、批准、委托、续租、换货与原结果 | [企业工作流 HTTP](<../../../src/http-enterprise-workflows.controller.ts>)及客户 HTTP → 原企业授权与业务服务 | [企业建单](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/useEnterpriseOrderSubmission.ts>)、[续租](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/EnterpriseExtensionApproval.tsx>)、[换货](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/enterprise-exchange-request.ts>) |
 | 本人订单列表、建单与原订单 | 客户 HTTP → 客户应用及原 Core | [订单页](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/pages/OrderPages.tsx>)与真实预约 |
 | 支付能力与支付意图 | 客户 HTTP → 原支付运行及原金额裁定 | 订单页 |
+| 本人费用、确认与异议 | `feeItems` 核对费用与调整历史，`respondToFee` 携带所见版本与原操作号。失联只调用 `feeResponseReceipt` | [本人订单费用](<../../website-ui/components/OrderFees.tsx>) |
 | 地址、优惠券和通知 | 客户 HTTP → 原客户、会员及通知应用 | [账户页](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/pages/AccountPage.tsx>)与真实预约 |
 
 普通客户读取沿本人及正式公开范围。企业请求继续经专用企业关系、角色、空间、付费及字段投影授权。工厂每次调用宿主原请求函数，当前会话及范围由运输与业务服务复验。
@@ -29,6 +30,8 @@ const sessionApi = createRentalWebsiteSessionClient(authedJson);
 ## 参数、原操作与读取寿命
 
 路径、URL 编码、分页默认值、缺值过滤、空查询尾部和原返回类型保持原语义。`enterpriseCommand` 继续消费原协调器提供的企业路径。`enterpriseOrderDelegation` 保留 `cache: "no-store"`。`createOrder` 保留原幂等请求头，`createPaymentIntent` 将同一个原键写入原 body 和兼容请求头。
+
+官网按 `orderFunding` 的整单待收决定是否显示付款。支付创建结果失联时，`paymentIntentReceipt` 使用原创建键只读本人原单。未查到或资金尚未入账时保留原键。续租核款生效沿 `orderExtensions` 与 `activateExtension` 核原申请，押金和预授权独立展示。
 
 企业写入、明确结束及未知结果沿原操作协调器保存和核对原引用。换货请求与结束收据见 [原换货协调器](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/enterprise-exchange-request.ts>)，续租及建单由上述消费者维护当前寿命、Web Lock 和原操作。取消、隐藏、卸载、切换本人或空间后的返回仍按原消费者复验，未知写入结果继续读取原收据。
 

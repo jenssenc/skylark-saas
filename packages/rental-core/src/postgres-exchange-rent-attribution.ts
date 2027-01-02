@@ -16,6 +16,7 @@ import { EXCHANGE_RENT_METHOD, exchangeRentAttributionSchema, signedExchangeShar
   type ConfirmExchangeRentInput, type ConfirmedExchangeRentAttribution, type ExchangeRentAttributionPreview,
   type ExchangeRentReceipt } from "./exchange-rent-attribution";
 import { exchangeRentPeriod } from "./exchange-rent-attribution-source";
+import { exchangeRentDiff } from "./postgres-exchange-rent-diff";
 
 type ReadOrder<Tx> = (tenantId: string, orderId: string, tx: Tx) => Promise<RentalOrder | undefined>;
 type ReadConfirmed<Tx> = (tenantId: string, orderId: string, tx: Tx) => Promise<ConfirmedRent[]>;
@@ -88,7 +89,7 @@ export class RentalExchangeRentAttributionRepository<Tx extends RentalCoreFactTr
       if (!order || order.id !== orderId || order.tenantId !== tenantId) throw new NotFoundException("订单不存在或当前不可读");
       const rows = await tx.$queryRaw<{ id: string; orderLineId: string; appliedAt: Date | null; diff: unknown }[]>(sql`
         SELECT id,(request ->> 'orderLineId') AS "orderLineId","appliedAt",
-          CASE WHEN OCTET_LENGTH(CAST(diff AS TEXT))<=262144 THEN diff ELSE NULL END AS diff
+          ${exchangeRentDiff(sql`diff`)} AS diff
         FROM rental_order_changes WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
           AND id=${exchangeId} AND type='post_pickup_exchange' AND status='applied' LIMIT 1`);
       const change = rows[0];

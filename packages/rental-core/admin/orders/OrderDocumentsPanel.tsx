@@ -51,7 +51,7 @@ export function OrderDocumentsPanel({ order }: {
     }
   }, [selection, document.data]);
   const versions = useQuery({ queryKey: ["rental-core", "order", order.id, "document-versions", type, document.data?.snapshotId, queryScope],
-    queryFn: ({ signal }) => rentalCoreApi.orderDocumentVersions(order.id, type, { signal }), enabled: Boolean(selection && document.data?.snapshotId) });
+    queryFn: ({ signal }) => rentalCoreApi.orderDocumentVersions(order.id, type, { signal }), enabled: Boolean(selection && document.data?.snapshotId), refetchInterval: false });
   const ready = document.data?.snapshotId && document.data.documentType === type && !document.isFetching && !document.error;
   const html = ready ? safeVoucherHtml(document.data!.html) : undefined;
   const download = () => {

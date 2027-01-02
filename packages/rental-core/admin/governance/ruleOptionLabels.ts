@@ -74,4 +74,5 @@ export const notificationEventLabels: Record<string, string> = {
   "return.completed": "已归还",
   "pickup.reminder": "领取提醒",
   "return.reminder": "归还提醒",
+  "waitlist.available": "到货通知",
 };

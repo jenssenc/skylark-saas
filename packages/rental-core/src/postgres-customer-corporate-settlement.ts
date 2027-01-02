@@ -16,7 +16,7 @@ import type {
   ReverseCustomerCorporateCreditPaymentRequest,
   CustomerCorporateCreditPaymentReversalReceipt
 } from "./contracts";
-import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
+import { confirmedCorporateSettlement, hasOriginalCreditEntry } from "./corporate-settlement-basis";
 import { corporateRentCash } from "./corporate-rent-cash";
 import type { CorporateRentCash } from "./confirmed-rent-cash";
 import { readCorporateCreditLedger } from "./postgres-corporate-ledger";
@@ -169,7 +169,7 @@ export class CustomerCorporateSettlementService<TTransaction extends RentalCorpo
     const rows = await this.db(tx).customerCorporateCreditLedger.findMany({
       where: { tenantId: order.tenantId, customerId, orderId: order.id, workspaceId: order.workspaceId }
     });
-    if (rows.some(row => ["reserve", "settle", "adjust"].includes(row.entryType))) return true;
+    if (hasOriginalCreditEntry(rows, order.workspaceId, order.id)) return true;
     if (order.finalPayableAmount.lte(ZERO) || (await this.cashPaid(order, tx)).gte(order.finalPayableAmount.minus(CENT))) return false;
     throw new ConflictException("旧企业订单缺少结算快照及有效占用/付款依据，须核对原账");
   }

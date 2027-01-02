@@ -11,8 +11,11 @@ import { CorePage, CorePageActions, useCoreForm, useCorePageHost, type CoreAdmin
 import type {
   CreateRentalWorkOrderRequest,
   CancelRentalWorkOrderRequest,
+  RentalCleaningAction,
+  RentalCleaningProgress,
   RentalStockDisposition,
   RentalWorkOrder,
+  RentalWorkOrderHistoryEntry,
   RentalWorkOrderType,
   ReviewRentalWorkOrderRequest,
   SubmitRentalWorkOrderRequest
@@ -26,31 +29,16 @@ import {
   SearchField, Segmented, Select, Table, Tabs, useModalDismissal, type DataTableRowAction
 } from "@rental-os/platform-admin/ui";
 import { ClipboardCheck, Columns3, FileText, History, List, Play, UserRoundPen, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useServerFormSync } from "@rental-os/platform-admin/forms";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import type { RentalWorkOrderPageContext } from "./page-context";
-import { rentalWorkOrderLocation } from "./pages";
+import { PREVENTIVE_PAGES, rentalWorkOrderLocation } from "./pages";
+import { WORK_ORDER_STATUS_LABELS, WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
 import { rentalAssetLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { UNASSIGNED_WORK_ORDER } from "./workOrderBoardPolicy";
-import { createManualWorkOrderRecovery } from "./manual-creation";
+import { createCleaningRecovery, createManualWorkOrderRecovery, type CleaningReference } from "./manual-creation";
 import styles from "./WorkOrderBoard.module.css";
-
-const WORK_ORDER_TYPE_LABELS: Record<RentalWorkOrderType, string> = {
-  cleaning: "清洁",
-  restock: "补货/缺件",
-  calibration: "校准",
-  repair: "维修"
-};
-
-const WORK_ORDER_STATUS_LABELS: Record<string, { label: string; tone: "neutral" | "info" | "warning" | "success" | "error" }> = {
-  pending: { label: "待处理", tone: "neutral" },
-  in_progress: { label: "处理中", tone: "info" },
-  pending_review: { label: "待验收", tone: "warning" },
-  completed: { label: "已完成", tone: "success" },
-  rejected: { label: "验收驳回", tone: "error" },
-  cancelled: { label: "已取消", tone: "neutral" }
-};
 
 const DISPOSITION_STATUS_LABELS: Record<string, { label: string; tone: "neutral" | "info" | "warning" | "success" | "error" }> = {
   buffered: { label: "周转缓冲", tone: "info" },
@@ -59,8 +47,31 @@ const DISPOSITION_STATUS_LABELS: Record<string, { label: string; tone: "neutral"
   written_off: { label: "已核销", tone: "neutral" }
 };
 
-type DialogKind = "create" | "assign" | "submit" | "review" | "cancel" | "history" | "detail" | "writeoff";
+type DialogKind = "create" | "assign" | "submit" | "review" | "cancel" | "history" | "detail" | "writeoff" | "cleaningRestore";
 type SubmitFormValues = SubmitRentalWorkOrderRequest & { attachmentsText?: string };
+type ReviewValues = ReviewRentalWorkOrderRequest & { quantity?: string };
+type CleaningValues = { quantity: string; reason: string };
+type WorkOrderOperation =
+  | { kind: "create"; data: CreateRentalWorkOrderRequest; scope: string }
+  | { kind: "assign"; id: string; data: { assigneeId?: string } }
+  | { kind: "start"; id: string }
+  | { kind: "submit"; id: string; data: SubmitRentalWorkOrderRequest }
+  | { kind: "review"; id: string; data: ReviewRentalWorkOrderRequest }
+  | { kind: "cancel"; id: string; data: CancelRentalWorkOrderRequest }
+  | { kind: "restore"; id: string }
+  | { kind: "writeoff"; id: string; reason: string }
+  | { kind: "cleaning"; action: RentalCleaningAction; row: RentalWorkOrder; data: CleaningValues; scope: string }
+  | { kind: "recoverCleaning"; row: RentalWorkOrder; reference: CleaningReference; scope: string };
+
+function CleaningQuantity({ action, progress }: { action: RentalCleaningAction; progress: RentalCleaningProgress }) {
+  const { t, locale } = useLocale();
+  const limit = action === "accept" ? progress.unacceptedQuantity : progress.awaitingRestoreQuantity;
+  return <Form.Item name="quantity" preserve={false} label={t(action === "accept" ? "本次验收数量" : "本次恢复数量")}
+    extra={`${t("最多")} ${limit} ${t("件")} · ${t("缓冲结束")} ${dateTime(progress.bufferUntil, locale)}`}
+    rules={[{ required: true, message: t("请输入本次数量") }, { validator: async (_, value) => {
+      if (value && (!/^[1-9][0-9]*$/u.test(value) || Number(value) > limit)) throw new Error(t("请输入可办理范围内的正整数"));
+    } }]}><Input inputMode="numeric" maxLength={10} /></Form.Item>;
+}
 
 function dateTime(value: string | undefined, locale: "zh-CN" | "en-US") {
   if (!value) return "-";
@@ -81,6 +92,7 @@ export function MaintenanceWorkOrdersPage({
   const canViewOrders = permissions.viewOrders;
   const canRestore = permissions.restore;
   const host = useCorePageHost();
+  const canRestoreCleaning = canReview && canRestore && host.canAccess("rental", [{ resource: "asset", action: "manage" }]);
   const [dialog, setDialog] = useState<DialogKind>();
   const [actionWorkOrder, setActiveWorkOrder] = useState<RentalWorkOrder>();
   const [boardAssignment, setBoardAssignment] = useState<{ workOrderId: string; assigneeId?: string }>();
@@ -105,30 +117,28 @@ export function MaintenanceWorkOrdersPage({
     return () => { activePage.current = false; };
   }, []);
   const [, updateRecovery] = useState(0);
-  const manualRecovery = useMemo(() => {
+  const { manualRecovery, cleaningRecovery } = useMemo(() => {
     let storage: Storage | undefined, locks: LockManager | undefined;
     try { storage = window.localStorage; locks = navigator.locks; } catch { /* 表单须在保存引用前失败。 */ }
     const current = () => activePage.current && Boolean(boardScope)
       && liveScope.current === boardScope && currentScopeKey() === boardScope;
-    return createManualWorkOrderRecovery({ scopeKey: operationScopeKey, storage, locks, api: rentalCoreApi,
+    const context = { scopeKey: operationScopeKey, storage, locks, api: rentalCoreApi,
       assertCurrent: () => { if (!current()) throw new DOMException("当前工单会话已变化", "AbortError"); },
       changed: () => { if (current()) updateRecovery(value => value + 1); }
-    });
+    };
+    return { manualRecovery: createManualWorkOrderRecovery(context), cleaningRecovery: createCleaningRecovery(context) };
   }, [boardScope, currentScopeKey, operationScopeKey, rentalCoreApi]);
   const manualState = manualRecovery.read();
+  const cleaningState = cleaningRecovery.read();
+  const cleaningBlocked = cleaningState.blocked || cleaningState.unavailable || Boolean(cleaningState.pending);
   const manualBlocked = manualState.blocked || manualState.unavailable || Boolean(manualState.pending);
-  useEffect(() => {
-    const changed = (event: StorageEvent) => {
-      if (event.key === null || event.key === manualRecovery.key) updateRecovery(value => value + 1);
-    };
-    window.addEventListener("storage", changed);
-    return () => window.removeEventListener("storage", changed);
-  }, [manualRecovery]);
   const [assignForm] = Form.useForm<{ assigneeId?: string }>();
   const [submitForm] = Form.useForm<SubmitFormValues>();
-  const [reviewForm] = Form.useForm<ReviewRentalWorkOrderRequest>();
+  const [reviewForm] = Form.useForm<ReviewValues>();
+  const decision = Form.useWatch("decision", reviewForm);
   const [cancelForm] = Form.useForm<CancelRentalWorkOrderRequest>();
   const [writeOffForm] = Form.useForm<{ reason: string }>();
+  const [restoreForm] = Form.useForm<CleaningValues>();
   const [writeOffTarget, setWriteOffTarget] = useState<RentalStockDisposition>();
   const dialogSequence = useRef(0);
   function navigateWorkOrder(workOrderId?: string, history = false) {
@@ -183,6 +193,25 @@ export function MaintenanceWorkOrdersPage({
   const assets = useQuery({ queryKey: ["rental-core", "work-order-assets", boardScope],
     queryFn: ({ signal }) => rentalCoreApi.assets({ signal }), enabled: dialog === "create" && createSource === "asset" });
   const activeWorkOrder = workOrderId ? workOrders.data?.find(row => row.id === workOrderId) : actionWorkOrder;
+  const cleaningByDisposition = new Map((workOrders.data ?? []).flatMap(row =>
+    row.dispositionId && row.cleaning ? [[row.dispositionId, row] as const] : []));
+  const workOrderDispositions = (dispositions.data ?? []).filter(row => (row.status === "buffered" || row.status === "blocked")
+    && !cleaningByDisposition.get(row.id)?.cleaning?.revision && !row.restoredQuantity);
+  const cleaningTarget = actionWorkOrder?.cleaning;
+  const [bufferClock, setBufferClock] = useState(Date.now);
+  useEffect(() => {
+    if (dialog !== "cleaningRestore" || !cleaningTarget) return;
+    const delay = Date.parse(cleaningTarget.bufferUntil) - Date.now();
+    if (delay > 0) {
+      const timer = window.setTimeout(() => setBufferClock(Date.now()), Math.min(2147483647, delay + 1));
+      return () => window.clearTimeout(timer);
+    }
+  }, [dialog, cleaningTarget, bufferClock]);
+  const buffered = Boolean(cleaningTarget && Date.parse(cleaningTarget.bufferUntil) > Date.now());
+  const cleaningStale = Boolean(cleaningTarget && (workOrders.isFetching || workOrders.isError
+    || workOrders.data?.find(row => row.id === actionWorkOrder?.id) !== actionWorkOrder));
+  const cleaningLive = useRef({ actionWorkOrder, dialog, cleaningStale, canReview, canRestoreCleaning });
+  cleaningLive.current = { actionWorkOrder, dialog, cleaningStale, canReview, canRestoreCleaning };
   const [costTarget, setCostTarget] = useState<RentalWorkOrder>();
   const canReadCost = host.canAccess("rental", [{ resource: "asset.cost", action: "view" }]);
   const currentCostOrder = workOrderId && !workOrders.isFetching && !workOrders.isError && activeWorkOrder?.status === "completed" ? activeWorkOrder : undefined;
@@ -202,11 +231,12 @@ export function MaintenanceWorkOrdersPage({
     createFormMounted ? createForm.getFieldValue("dispositionId") : undefined
   ]);
   const selectedDispositionId = Form.useWatch("dispositionId", createForm);
-  const selectedDisposition = (dispositions.data ?? []).find((row) => row.id === selectedDispositionId);
+  const selectedDisposition = workOrderDispositions.find(row => row.id === selectedDispositionId);
   const selectedAssetId = Form.useWatch("assetId", createForm);
   const creatableAssets = assets.isError ? [] : (assets.data ?? []).filter(row => ["available", "maintenance"].includes(row.status));
   const selectedAsset = creatableAssets.find(row => row.id === selectedAssetId);
-  const createReady = createSource === "asset" ? Boolean(selectedAsset) && !assets.isFetching && !assets.isError : Boolean(selectedDisposition) && !dispositions.isError;
+  const createReady = createSource === "asset" ? Boolean(selectedAsset) && !assets.isFetching && !assets.isError
+    : Boolean(selectedDisposition) && !dispositions.isError && !dispositions.isFetching && !workOrders.isError && !workOrders.isFetching;
   const assigneeLocationId = dialog === "create"
     ? createSource === "asset" ? selectedAsset?.locationId : selectedDisposition?.locationId
     : dialog === "assign"
@@ -225,11 +255,15 @@ export function MaintenanceWorkOrdersPage({
     enabled: (dialog === "create" || dialog === "assign") && Boolean(assigneeLocationId),
   });
   const history = useQuery({ queryKey: ["rental-core", "work-order-history", boardScope, activeWorkOrder?.id], queryFn: ({ signal }) => rentalCoreApi.workOrderHistory(activeWorkOrder!.id, { signal }), enabled: Boolean(workOrderId && detailTab === "history" && activeWorkOrder) });
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["rental-core", "stock-dispositions"] }),
       queryClient.invalidateQueries({ queryKey: ["rental-core", "work-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "workbench-todos"] }),
       queryClient.invalidateQueries({ queryKey: ["rental-core", "stocks"] }),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "stock-ledger"] }),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "utilization"] }),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "waitlist"] }),
       queryClient.invalidateQueries({ queryKey: ["rental-core", "assets"] }),
       queryClient.invalidateQueries({ queryKey: ["rental-core", "work-order-assets"] }),
       // 工单流转与库存恢复会改变详情和原履历；这些查询有独立键，不能只刷新列表。
@@ -239,13 +273,35 @@ export function MaintenanceWorkOrdersPage({
       queryClient.invalidateQueries({ queryKey: ["rental-core", "asset-work-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["rental-core", "asset-schedule"] })
     ]);
-  };
+  }, [queryClient]);
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (!activePage.current || currentScopeKey() !== boardScope) return;
+      if (event.key === null || event.key === manualRecovery.key || event.key === cleaningRecovery.key) updateRecovery(value => value + 1);
+      if (event.key === cleaningRecovery.key && event.newValue === null) void refresh();
+    };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, [manualRecovery.key, cleaningRecovery.key, boardScope, currentScopeKey, refresh]);
 
   const run = useMutation({
     retry: false,
-    mutationFn: async (input: { kind: "create"; data: CreateRentalWorkOrderRequest; scope: string } | { kind: "assign"; id: string; data: { assigneeId?: string } } | { kind: "start"; id: string } | { kind: "submit"; id: string; data: SubmitRentalWorkOrderRequest } | { kind: "review"; id: string; data: ReviewRentalWorkOrderRequest } | { kind: "cancel"; id: string; data: CancelRentalWorkOrderRequest } | { kind: "restore"; id: string } | { kind: "writeoff"; id: string; reason: string }) => {
-      if (input.kind === "create" && (input.scope !== boardScope || currentScopeKey() !== input.scope))
+    mutationFn: async (input: WorkOrderOperation) => {
+      if ("scope" in input && (input.scope !== boardScope || currentScopeKey() !== input.scope))
         throw new DOMException("当前工单表单已失效", "AbortError");
+      if (input.kind === "recoverCleaning") return cleaningRecovery.recover(input.row, input.reference);
+      if (input.kind === "cleaning") {
+        const { action, row, data } = input;
+        if (!row.cleaning) throw new Error(t("清洁进度已变化，请重新打开工单"));
+        const expectedTarget = validationTarget.current;
+        return cleaningRecovery.execute(row, action, { expectedRevision: row.cleaning.revision,
+          expectedSubmittedAt: row.submittedAt, quantity: Number(data.quantity), reason: data.reason.trim() }, () => {
+          const live = cleaningLive.current;
+          if (validationTarget.current !== expectedTarget || live.actionWorkOrder !== row || live.cleaningStale
+            || (action === "accept" ? live.dialog !== "review" || !live.canReview : live.dialog !== "cleaningRestore" || !live.canRestoreCleaning))
+            throw new DOMException("Aborted", "AbortError");
+        });
+      }
       if (input.kind === "create") return input.data.assetId ? manualRecovery.create(input.data) : rentalCoreApi.createWorkOrder(input.data);
       if (input.kind === "assign") return rentalCoreApi.assignWorkOrder(input.id, input.data);
       if (input.kind === "start") return rentalCoreApi.startWorkOrder(input.id);
@@ -256,16 +312,17 @@ export function MaintenanceWorkOrdersPage({
       return rentalCoreApi.restoreStockDisposition(input.id);
     },
     onSuccess: async (_result, input) => {
-      if (input.kind === "create" && input.scope !== boardScope) return;
+      if ("scope" in input && input.scope !== boardScope) return;
       if (!activePage.current || liveScope.current !== boardScope || currentScopeKey() !== boardScope) return;
       await refresh();
       if (!activePage.current || liveScope.current !== boardScope || currentScopeKey() !== boardScope) return;
+      message.success(t("操作已完成"));
+      if (input.kind === "recoverCleaning" && actionWorkOrder?.id !== input.row.id) return;
       if (dialog) actionDialog.dismiss();
       else clearAction();
-       message.success(t("操作已完成"));
     },
     onError: async (error: Error, input) => {
-      if (input.kind === "create" && input.scope !== boardScope) return;
+      if ("scope" in input && input.scope !== boardScope) return;
       if (!activePage.current || liveScope.current !== boardScope || currentScopeKey() !== boardScope) return;
       // 冲突或未知应答只触发原事实重读；保留当前输入及独立创建的原操作引用。
       await refresh();
@@ -329,31 +386,50 @@ export function MaintenanceWorkOrdersPage({
       } });
     }
   });
+  const reviewDisabled = cleaningStale || Boolean(cleaningTarget && (cleaningState.pending || decision === "approved" && cleaningBlocked));
+  const restoreDisabled = cleaningStale || cleaningBlocked || buffered || !canRestoreCleaning;
   const reviewEditor = useCoreForm({
     form: reviewForm, permissions: [{ resource: "maintenance", action: "review" }],
-    disabled: dialog !== "review" || run.isPending,
+    disabled: dialog !== "review" || run.isPending || reviewDisabled,
     onSave: data => {
-      if (!activeWorkOrder) throw new Error("Operation unavailable");
-      return run.mutateAsync({ kind: "review", id: activeWorkOrder.id, data });
+      if (!actionWorkOrder || actionWorkOrder.id !== activeWorkOrder?.id) throw new Error("Operation unavailable");
+      if (actionWorkOrder.cleaning && data.decision === "approved") {
+        if (!data.quantity) throw new Error(t("请输入本次数量"));
+        return run.mutateAsync({ kind: "cleaning", action: "accept", row: actionWorkOrder, scope: boardScope,
+          data: { quantity: data.quantity, reason: data.reason } });
+      }
+      return run.mutateAsync({ kind: "review", id: actionWorkOrder.id, data: { decision: data.decision, reason: data.reason } });
     }
   });
+  const restoreEditor = useCoreForm({
+    form: restoreForm, permissions: [{ resource: "maintenance", action: "review" }, { resource: "asset", action: "manage" }],
+    disabled: dialog !== "cleaningRestore" || run.isPending || restoreDisabled,
+    onSave: data => {
+      if (!actionWorkOrder?.cleaning || actionWorkOrder.id !== activeWorkOrder?.id) throw new Error(t("清洁进度已变化，请重新打开工单"));
+      return run.mutateAsync({ kind: "cleaning", action: "restore", row: actionWorkOrder, scope: boardScope, data });
+    }
+  });
+  const cancelDisabled = cleaningStale || Boolean(cleaningTarget && (cleaningTarget.awaitingRestoreQuantity
+    || cleaningState.pending?.workOrderId === actionWorkOrder?.id));
   const cancelEditor = useCoreForm({
     form: cancelForm, permissions: [{ resource: "maintenance", action: "manage" }],
-    disabled: dialog !== "cancel" || run.isPending,
+    disabled: dialog !== "cancel" || run.isPending || cancelDisabled,
     onSave: data => {
       if (!activeWorkOrder) throw new Error("Operation unavailable");
       return run.mutateAsync({ kind: "cancel", id: activeWorkOrder.id, data });
     }
   });
+  const writeOffStale = Boolean(writeOffTarget && (dispositions.isFetching || dispositions.isError
+    || dispositions.data?.find(row => row.id === writeOffTarget.id) !== writeOffTarget));
   const writeOffEditor = useCoreForm({
-    form: writeOffForm, disabled: dialog !== "writeoff" || run.isPending || !canRestore,
+    form: writeOffForm, disabled: dialog !== "writeoff" || run.isPending || !canRestore || writeOffStale,
     onSave: ({ reason }) => {
       if (!writeOffTarget) throw new Error("Operation unavailable");
       return run.mutateAsync({ kind: "writeoff", id: writeOffTarget.id, reason });
     }
   });
   const saving = run.isPending || createEditor.busy || assignEditor.busy || submitEditor.busy
-    || reviewEditor.busy || cancelEditor.busy || writeOffEditor.busy;
+    || reviewEditor.busy || cancelEditor.busy || writeOffEditor.busy || restoreEditor.busy;
 
   // 字段校验可以晚于弹窗关闭或目标切换；只向原弹窗的同一次提交交付校验结果。
   function confirmEditor<Values>(form: FormInstance<Values>, submit: (values: Values) => Promise<unknown>) {
@@ -399,7 +475,7 @@ export function MaintenanceWorkOrdersPage({
   async function handleBoardAction(row: RentalWorkOrder, action: WorkOrderBoardAction) {
     if (currentScopeKey() !== boardScope) return;
     const current = workOrders.data?.find(item => item.id === row.id);
-    if (run.isPending || !current || current.updatedAt !== row.updatedAt) {
+    if (run.isPending || !current || current.updatedAt !== row.updatedAt || current.cleaning?.revision !== row.cleaning?.revision) {
       message.warning(t("工单已更新，请重新拖动"));
       return;
     }
@@ -407,16 +483,22 @@ export function MaintenanceWorkOrdersPage({
       message.warning(t("当前账号无权执行此操作"));
       return;
     }
+    if (action.kind === "cancel" && current.cleaning?.awaitingRestoreQuantity) {
+      message.warning(t("仍有已验收未恢复的清洁数量，请先核对并恢复后再取消剩余工单"));
+      return;
+    }
     if (action.kind === "start") return run.mutateAsync({ kind: "start", id: row.id });
     if (action.kind === "review") {
-      openDialog("review", row, { reviewDecision: action.decision });
+      if (current.preventiveReview) {
+        if (canCheckProjects(current)) checkProjects(current);
+        else message.warning(t("当前账号无权执行此操作"));
+      } else openDialog("review", current, { reviewDecision: action.decision });
       return;
     }
     openDialog(action.kind, row);
     if (action.kind === "assign") setBoardAssignment({ workOrderId: row.id, assigneeId: action.assigneeId });
   }
 
-  const workOrderDispositions = (dispositions.data ?? []).filter((row) => row.status === "buffered" || row.status === "blocked");
   const availableForRestore = (row: RentalStockDisposition) => row.status === "buffered" && Date.parse(row.bufferUntil) <= Date.now();
   const openWriteOff = (row: RentalStockDisposition) => {
     openDialog("writeoff");
@@ -431,16 +513,17 @@ export function MaintenanceWorkOrdersPage({
   useEffect(() => {
     if (!actionDialog.visible) return;
     if (dialog === "submit") submitForm.resetFields();
+    else if (dialog === "cleaningRestore") restoreForm.resetFields();
     else if (dialog === "cancel") cancelForm.resetFields();
     else if (dialog === "writeoff") writeOffForm.resetFields();
     else if (dialog === "review") {
       reviewForm.resetFields();
-      if (pendingReviewDecision.current) {
-        reviewForm.setFieldsValue({ decision: pendingReviewDecision.current });
+      if (pendingReviewDecision.current || cleaningTarget) {
+        reviewForm.setFieldsValue({ decision: pendingReviewDecision.current ?? "approved" });
         pendingReviewDecision.current = undefined;
       }
     }
-  }, [dialog, actionDialog.visible, submitForm, cancelForm, writeOffForm, reviewForm]);
+  }, [dialog, actionDialog.visible, submitForm, cancelForm, writeOffForm, reviewForm, restoreForm, cleaningTarget]);
   const assignFormMounted = dialog === "assign" && actionDialog.visible
     && !assignmentCandidates.isLoading && !assignmentCandidates.error;
   useServerFormSync(assignForm, dialog === "assign" ? activeWorkOrder : undefined, () => {
@@ -466,17 +549,51 @@ export function MaintenanceWorkOrdersPage({
     confirmLoading: saving, onCancel: actionDialog.dismiss, afterClose: actionDialog.afterClose, destroyOnHidden: true,
     closable: !saving, keyboard: !saving, maskClosable: !saving, cancelButtonProps: { disabled: saving },
   };
+  const cleaningSummary = (progress: RentalCleaningProgress) =>
+    `${t("未验")} ${progress.unacceptedQuantity} · ${t("已验待恢复")} ${progress.awaitingRestoreQuantity} · ${t("已恢复")} ${progress.restoredQuantity}`;
+  const showCleaningRestore = (row: RentalWorkOrder) => canRestoreCleaning && Boolean(row.cleaning?.awaitingRestoreQuantity);
+  const canCancel = (row: RentalWorkOrder) => canManage && !row.cleaning?.awaitingRestoreQuantity
+    && ["pending", "in_progress", "pending_review"].includes(row.status);
+  const pendingCleaning = cleaningState.pending;
+  const pendingOrder = pendingCleaning && !workOrders.isError && !workOrders.isFetching
+    ? workOrders.data?.find(row => row.id === pendingCleaning.workOrderId) : undefined;
+  const cleaningNotice = run.isPending ? null : pendingCleaning ? <Alert type="warning" showIcon title={t("清洁分批结果尚未确认，请核对原操作")}
+    description={pendingOrder && `${t(pendingCleaning.action === "accept" ? "分批验收" : "分批恢复")} · ${pendingOrder.workNo}`}
+    action={pendingOrder && <ActionButton intent="review" label={t("核对原操作")} disabled={saving || cleaningState.unavailable
+      || !canReview || pendingCleaning.action === "restore" && !canRestoreCleaning}
+      onAction={() => run.mutateAsync({ kind: "recoverCleaning", row: pendingOrder, reference: pendingCleaning, scope: boardScope })} />} />
+    : cleaningBlocked && cleaningTarget ? <Alert type="warning" showIcon title={t("当前浏览器无法安全保存养护操作，请恢复浏览器存储后重试")} /> : null;
+  const cleaningDialog = dialog === "cleaningRestore" || (dialog === "review" || dialog === "cancel") && Boolean(cleaningTarget);
+  const cleaningWarning = cleaningNotice ?? (cleaningStale && !workOrders.isFetching
+    ? <Alert type="warning" showIcon title={t("清洁进度已变化，请重新打开工单")} /> : null);
+  const canReadPlan = () => currentScopeKey() === boardScope && host.canAccess("rental", PREVENTIVE_PAGES.plans.permissions)
+    && (host.canAccess("rental", [{ resource: "asset", action: "view" }]) || host.canAccess("rental", [{ resource: "asset", action: "manage" }]));
+  const canCheckProjects = (row: RentalWorkOrder) => (row.preventiveReview ?? !!row.assetId) && !row.orderId && !row.dispositionId
+    && (!!row.assetId || host.canAccess("rental", [{ resource: "asset.batch", action: "view" }])
+      || host.canAccess("rental", [{ resource: "asset.batch", action: "manage" }]))
+    && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
+  const canCheckMaterials = (row: RentalWorkOrder) => canCheckProjects(row) || !!(row.assetId || row.dispositionId)
+    && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
+  function checkProjects(row: RentalWorkOrder, materials = false) {
+    if (!activePage.current || !(materials ? canCheckMaterials(row) : canCheckProjects(row)) || saving || workOrders.isError || workOrders.isFetching
+      || !workOrders.data?.includes(row)) return;
+    const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PREVENTIVE_PAGES.work.id, params: { workId: row.id } });
+    host.navigate(path + "?" + new URLSearchParams({ locationId: row.locationId, ...(materials && { action: "materials" }) }));
+  }
   function rowActions(row: RentalWorkOrder) {
     const actions: DataTableRowAction[] = [];
     if (canManage && ["pending", "in_progress"].includes(row.status)) actions.push({ id: "assign", label: t("派工"), icon: UserRoundPen, onSelect: () => openDialog("assign", row) });
     if (canManage && row.status === "pending") actions.push({ id: "start", label: t("开始处理"), icon: Play, onSelect: () => run.mutate({ kind: "start", id: row.id }) });
     if (canManage && row.status === "in_progress") actions.push({ id: "submit", label: t("提交验收"), icon: ClipboardCheck, onSelect: () => openDialog("submit", row) });
-    if (canReview && row.status === "pending_review") actions.push({ id: "review", label: t("验收"), icon: ClipboardCheck, onSelect: () => openDialog("review", row) });
-    const primary = actions.find(action => ["start", "submit", "review"].includes(action.id));
+    if (canReview && row.status === "pending_review" && !row.preventiveReview) actions.push({ id: "review", label: t(row.cleaning ? "分批验收" : "验收"), icon: ClipboardCheck, onSelect: () => openDialog("review", row) });
+    if (canCheckProjects(row)) actions.push({ id: "preventive-work", label: t("核对养护项目"), icon: ClipboardCheck, onSelect: () => checkProjects(row) });
+    if (showCleaningRestore(row)) actions.push({ id: "cleaningRestore", label: t("分批恢复"), icon: ClipboardCheck, onSelect: () => openDialog("cleaningRestore", row) });
+    const primary = actions.find(action => ["start", "submit", "review", "cleaningRestore"].includes(action.id)
+      || row.status === "pending_review" && row.preventiveReview && action.id === "preventive-work");
     if (primary) actions.push({ id: "detail", label: t("详情"), icon: FileText, onSelect: () => openDialog("detail", row) });
     actions.push({ id: "history", label: t("历史"), icon: History, onSelect: () => openDialog("history", row) });
-    if (canManage && ["pending", "in_progress", "pending_review"].includes(row.status)) actions.push({ id: "cancel", label: t("取消"), icon: X, danger: true, onSelect: () => openDialog("cancel", row) });
-    actions.forEach(action => { action.disabled = run.isPending || Boolean(dialog) || workOrders.isError; });
+    if (canCancel(row)) actions.push({ id: "cancel", label: t("取消"), icon: X, danger: true, onSelect: () => openDialog("cancel", row) });
+    actions.forEach(action => { action.disabled = run.isPending || Boolean(dialog) || workOrders.isError || workOrders.isFetching; });
     return <DataTableRowActions primary={primary} actions={actions} details={() => openDialog("detail", row)} detailLabel={t("详情")} detailAccessibleLabel={`${row.workNo} · ${t("详情")}`} menuLabel={`${row.workNo} · ${t("更多操作")}`} />;
   }
 
@@ -496,8 +613,22 @@ export function MaintenanceWorkOrdersPage({
     open: () => openDialog("create")
   });
   const detailActions: CoreAdminPageAction<Record<string, unknown>>[] = [];
-  const detailDisabled = run.isPending || Boolean(dialog) || workOrders.isError;
+  const detailDisabled = run.isPending || Boolean(dialog) || workOrders.isError || workOrders.isFetching;
+  if (host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.plans.id)) && canReadPlan()) listActions.push({
+    id: "preventive", kind: "open", slot: "tools", label: t("预防性养护"), disabled: detailDisabled,
+    open: () => {
+      if (activePage.current && canReadPlan()) host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PREVENTIVE_PAGES.plans.id }));
+    }
+  });
   if (activeWorkOrder) {
+    if (canCheckMaterials(activeWorkOrder)) detailActions.push({
+      id: "preventive-materials", kind: "open", slot: "tools", label: t("用料与外协"), disabled: detailDisabled,
+      open: () => checkProjects(activeWorkOrder, true)
+    });
+    if (canCheckProjects(activeWorkOrder)) detailActions.push({
+      id: "preventive-work", kind: "open", slot: "tools", label: t("核对养护项目"), disabled: detailDisabled,
+      open: () => checkProjects(activeWorkOrder)
+    });
     if (canManage && ["pending", "in_progress"].includes(activeWorkOrder.status)) detailActions.push({
       id: "assign", kind: "open", slot: "tools", label: t("派工"), disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "manage" }], open: () => openDialog("assign", activeWorkOrder)
@@ -512,11 +643,16 @@ export function MaintenanceWorkOrdersPage({
       id: "submit", kind: "open", label: t("提交验收"), emphasis: "primary", disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "manage" }], open: () => openDialog("submit", activeWorkOrder)
     });
-    if (canReview && activeWorkOrder.status === "pending_review") detailActions.push({
-      id: "review", kind: "open", label: t("验收"), emphasis: "primary", disabled: detailDisabled,
+    if (canReview && activeWorkOrder.status === "pending_review" && !activeWorkOrder.preventiveReview) detailActions.push({
+      id: "review", kind: "open", label: t(activeWorkOrder.cleaning ? "分批验收" : "验收"), emphasis: "primary", disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "review" }], open: () => openDialog("review", activeWorkOrder)
     });
-    if (canManage && ["pending", "in_progress", "pending_review"].includes(activeWorkOrder.status)) detailActions.push({
+    if (showCleaningRestore(activeWorkOrder)) detailActions.push({
+      id: "cleaningRestore", kind: "open", label: t("分批恢复"), disabled: detailDisabled,
+      permissions: [{ resource: "maintenance", action: "review" }, { resource: "asset", action: "manage" }],
+      open: () => openDialog("cleaningRestore", activeWorkOrder)
+    });
+    if (canCancel(activeWorkOrder)) detailActions.push({
       id: "cancel", kind: "open", slot: "tools", label: t("取消工单"), danger: true, disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "manage" }], open: () => openDialog("cancel", activeWorkOrder)
     });
@@ -529,7 +665,8 @@ export function MaintenanceWorkOrdersPage({
       assertTarget={order => { assertCostRead(); if (order !== currentCostOrder) throw new DOMException("Aborted", "AbortError"); }}
       canWrite={action => host.canAccess("rental", [{ resource: "asset.cost", action: action === "save" || action === "submit" ? "manage" : "confirm" }])} />}
     {!workOrderId && <>
-    <CorePage description={t("异常隔离须完成养护并通过验收后才能恢复库存。")} actions={listActions}>
+    <CorePage description={t("清洁可分批验收，缓冲结束后按已验数量恢复库存。")} actions={listActions}>
+      {cleaningState.pending && !cleaningDialog && cleaningNotice}
       {manualState.pending && dialog !== "create" && recoveryNotice}
       {assetFilter !== undefined && <Alert type="info" showIcon title={t("当前仅查看所选资产的养护记录")}
         action={<Button disabled={saving || Boolean(dialog)} onClick={clearAssetFilter}>{t("查看全部资产")}</Button>} />}
@@ -543,22 +680,34 @@ export function MaintenanceWorkOrdersPage({
     </CorePage>
       <ContentTransition value={`${mainView}:${workView}`}>
       <div hidden={mainView!=="dispositions"}><QueryState loading={dispositions.isLoading} error={dispositions.error} onRetry={() => dispositions.refetch({ throwOnError: true })}><ListSection>
-        <Table<RentalStockDisposition> rowKey="id" onRefresh={() => dispositions.refetch()} loading={dispositions.isLoading} refreshing={dispositions.isFetching} dataSource={filteredDispositions} pagination={{ pageSize: 8 }} scroll={{ x: 1050 }} locale={{ emptyText: <Empty scene="empty" compact description={t("暂无归还处置记录")} /> }} columns={[
+        <Table<RentalStockDisposition> rowKey="id" onRefresh={() => Promise.all([dispositions.refetch(), workOrders.refetch()])}
+          loading={dispositions.isLoading} refreshing={dispositions.isFetching || workOrders.isFetching} dataSource={filteredDispositions}
+          pagination={{ pageSize: 8 }} scroll={{ x: cleaningByDisposition.size ? 1330 : 1050 }}
+          locale={{ emptyText: <Empty scene="empty" compact description={t("暂无归还处置记录")} /> }} columns={[
           { title: t("状态"), width: 110, render: (_, row) => { const status = DISPOSITION_STATUS_LABELS[row.status] ?? { label: row.status, tone: "neutral" as const }; return <DataTableStatus variant="soft" tone={status.tone}>{t(status.label)}</DataTableStatus>; } },
           { title: t("商品/资产"), render: (_, row) => <DataTableText primary={row.itemGroupId} secondary={row.assetId && `${t("资产")}：${row.assetId}`} /> },
-          { title: t("数量"), dataIndex: "quantity", width: 80, align: "right" },
+          { title: t("数量"), align: "right", width: cleaningByDisposition.size ? 250 : 80, render: (_, row) => {
+            const progress = cleaningByDisposition.get(row.id)?.cleaning;
+            return progress ? <DataTableText primary={String(row.quantity)} secondary={cleaningSummary(progress)} /> : row.quantity;
+          } },
           { title: t("接收时间"), dataIndex: "receivedAt", width: 180, render: (value: string) => dateCell(value, locale) },
           { title: t("缓冲结束"), dataIndex: "bufferUntil", width: 180, render: (value: string) => dateCell(value, locale) },
           { title: t("阻断原因"), dataIndex: "blockReason", minWidth: 240, render: (value) => value || "—" },
           { title: t("操作"), fixed: "right", width: 190, render: (_, row) => {
             const related = workOrders.isError ? [] : (workOrders.data ?? []).filter(item => item.dispositionId === row.id);
+            const cleaning = cleaningByDisposition.get(row.id);
+            const busy = saving || workOrders.isError || workOrders.isFetching || dispositions.isFetching;
             return <Space size={0} wrap>
             {!!related.length && <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => {
               if (related.length === 1) openDialog("detail", related[0]);
               else { clearFilters(); setResourceFilter(row.id); setMainView("work"); setWorkView("list"); }
             }}>{t("查看关联工单")}</Button>}
-            {row.status === "buffered" && canRestore && <Button type="link" disabled={!availableForRestore(row)} loading={run.isPending} onClick={() => run.mutate({ kind: "restore", id: row.id })}>{availableForRestore(row) ? t("恢复可用") : t("缓冲中")}</Button>}
-            {row.status === "blocked" && !row.assetId && canRestore && <Button type="link" danger loading={run.isPending} onClick={() => openWriteOff(row)}>{t("核销库存")}</Button>}
+            {cleaning && showCleaningRestore(cleaning) && <Button type="link" disabled={busy || row.restoredQuantity !== cleaning.cleaning?.restoredQuantity}
+              onClick={() => openDialog("cleaningRestore", cleaning)}>{t("分批恢复")}</Button>}
+            {row.status === "buffered" && canRestore && !cleaning && <Button type="link" disabled={busy || !availableForRestore(row)} loading={run.isPending} onClick={() => run.mutate({ kind: "restore", id: row.id })}>{availableForRestore(row) ? t("恢复可用") : t("缓冲中")}</Button>}
+            {row.status === "blocked" && !row.assetId && canRestore && (!cleaning || cleaning.status === "cancelled") &&
+              <Button type="link" danger disabled={busy || Boolean(cleaning && (row.restoredQuantity !== cleaning.cleaning?.restoredQuantity
+                || cleaning.id === cleaningState.pending?.workOrderId))} loading={run.isPending} onClick={() => openWriteOff(row)}>{t("核销库存")}</Button>}
             {!related.length && (row.status !== "buffered" && row.status !== "blocked" || row.status === "blocked" && row.assetId) ? "—" : null}
           </Space>; } }
         ]} />
@@ -579,7 +728,19 @@ export function MaintenanceWorkOrdersPage({
         {hasFilters&&<Button data-list-filter-reset onClick={clearFilters}>{t("清除筛选")}</Button>}
       </>}>
 
-        {workView==="board"?<WorkOrderBoard key={boardScope} scope={boardScope} rows={filteredWorkOrders} people={assignees.data ?? []} pending={run.isPending} disabled={Boolean(dialog) || workOrders.isError} hasFilters={hasFilters} onClearFilters={clearFilters} canManage={canManage} canReview={canReview} statusLabel={value=>t(WORK_ORDER_STATUS_LABELS[value]?.label??value)} typeLabel={value=>t(WORK_ORDER_TYPE_LABELS[value as RentalWorkOrderType]??value)} actions={rowActions} onAction={handleBoardAction} onOpen={row=>openDialog("detail",row)} onCreate={assigneeId => openDialog("create", undefined, { assigneeId })}/>:<Table<RentalWorkOrder> exportConfig={{ filename: t("养护工单"), fields: [{ label: t("工单号"), value: row => row.workNo }, { label: t("类型"), value: row => t(WORK_ORDER_TYPE_LABELS[row.type] ?? row.type) }, { label: t("状态"), value: row => t(WORK_ORDER_STATUS_LABELS[row.status]?.label ?? row.status) }, { label: t("数量"), value: row => row.quantity }, { label: t("更新时间"), value: row => row.updatedAt }] }} rowKey="id" onRefresh={() => workOrders.refetch()} loading={workOrders.isLoading} refreshing={workOrders.isFetching} dataSource={filteredWorkOrders} pagination={{ pageSize: 8 }} scroll={{ x: 1280 }} locale={{ emptyText: <Empty scene={hasFilters ? "search" : "empty"} compact description={t("暂无匹配的养护工单")} /> }} columns={[
+        {workView === "board" ? <WorkOrderBoard key={boardScope} scope={boardScope} rows={filteredWorkOrders} people={assignees.data ?? []}
+          pending={run.isPending} disabled={Boolean(dialog) || workOrders.isError} hasFilters={hasFilters} onClearFilters={clearFilters}
+          canManage={canManage} canReview={canReview} canCheckProjects={canCheckProjects} statusLabel={value => t(WORK_ORDER_STATUS_LABELS[value]?.label ?? value)}
+          typeLabel={value => t(WORK_ORDER_TYPE_LABELS[value as RentalWorkOrderType] ?? value)} actions={rowActions} onAction={handleBoardAction}
+          onOpen={row => openDialog("detail", row)} onCreate={assigneeId => openDialog("create", undefined, { assigneeId })}
+          onRestoreCleaning={canRestoreCleaning ? row => openDialog("cleaningRestore", row) : undefined} />
+        : <Table<RentalWorkOrder> exportConfig={{ filename: t("养护工单"), fields: [
+          { label: t("工单号"), value: row => row.workNo }, { label: t("类型"), value: row => t(WORK_ORDER_TYPE_LABELS[row.type] ?? row.type) },
+          { label: t("状态"), value: row => t(WORK_ORDER_STATUS_LABELS[row.status]?.label ?? row.status) },
+          { label: t("数量"), value: row => row.quantity }, { label: t("更新时间"), value: row => row.updatedAt }
+        ] }} rowKey="id" onRefresh={() => workOrders.refetch()} loading={workOrders.isLoading} refreshing={workOrders.isFetching}
+          dataSource={filteredWorkOrders} pagination={{ pageSize: 8 }} scroll={{ x: 1280 }}
+          locale={{ emptyText: <Empty scene={hasFilters ? "search" : "empty"} compact description={t("暂无匹配的养护工单")} /> }} columns={[
           { title: t("工单号"), dataIndex: "workNo", width: 190, render: (value: string) => <span className={styles.identifier}>{value}</span> },
           {
             title: t("来源订单"),
@@ -598,7 +759,8 @@ export function MaintenanceWorkOrdersPage({
           },
           { title: t("类型"), dataIndex: "type", width: 110, render: (value: RentalWorkOrderType) => t(WORK_ORDER_TYPE_LABELS[value] ?? value) },
           { title: t("状态"), dataIndex: "status", width: 110, render: (value) => { const status = WORK_ORDER_STATUS_LABELS[value] ?? { label: value, tone: "neutral" as const }; return <DataTableStatus variant="soft" tone={status.tone}>{t(status.label)}</DataTableStatus>; } },
-          { title: t("原因"), dataIndex: "reason", minWidth: 240 },
+          { title: t("原因"), minWidth: 240, render: (_, row) => row.cleaning
+            ? <DataTableText primary={row.reason} secondary={cleaningSummary(row.cleaning)} /> : row.reason },
           { title: t("处理人"), render: (_, row) => row.assigneeName || row.assigneeId || t("未派工") },
           { title: t("更新时间"), dataIndex: "updatedAt", width: 180, render: (value: string) => dateCell(value, locale) },
           { title: t("操作"), fixed: "right", render: (_, row) => rowActions(row) }
@@ -608,7 +770,7 @@ export function MaintenanceWorkOrdersPage({
 
     </>}
     {workOrderId && <QueryState loading={workOrders.isLoading} error={workOrders.error} onRetry={() => workOrders.refetch({ throwOnError: true })} transitionKey={`${boardScope}:${workOrderId}`}><RecordDetailLayout title={activeWorkOrder?.workNo ?? t("养护工单详情")} onBack={() => navigateWorkOrder()}
-      header={<CorePage title={activeWorkOrder?.workNo} actions={detailActions}>{null}</CorePage>}
+      header={<CorePage title={activeWorkOrder?.workNo} actions={detailActions}>{cleaningState.pending && !cleaningDialog && cleaningNotice}</CorePage>}
       status={activeWorkOrder && <DataTableStatus variant="soft" tone={activeWorkOrder.status === "completed" ? "success" : activeWorkOrder.status === "pending_review" ? "warning" : "neutral"}>{t(WORK_ORDER_STATUS_LABELS[activeWorkOrder.status]?.label ?? activeWorkOrder.status)}</DataTableStatus>}
       facts={activeWorkOrder ? [
         { key: "type", label: "类型", value: t(WORK_ORDER_TYPE_LABELS[activeWorkOrder.type]) },
@@ -621,6 +783,12 @@ export function MaintenanceWorkOrdersPage({
           const next = new URLSearchParams(previous); if (key === "history") next.set("tab", key); else next.delete("tab"); return next;
         })} items={[
           { key: "detail", label: t("处理与验收"), children: <RecordDetailStack>
+            {activeWorkOrder.cleaning && <ListSection title={t("清洁验收与恢复")}><RecordFacts items={[
+              { key: "pending", label: t("未验"), value: activeWorkOrder.cleaning.unacceptedQuantity },
+              { key: "awaiting", label: t("已验待恢复"), value: activeWorkOrder.cleaning.awaitingRestoreQuantity },
+              { key: "restored", label: t("已恢复"), value: activeWorkOrder.cleaning.restoredQuantity },
+              { key: "buffer", label: t("缓冲结束"), value: dateTime(activeWorkOrder.cleaning.bufferUntil, locale) }
+            ]} /></ListSection>}
             {activeWorkOrder.assetControl && <Alert type="info" showIcon title={t("人工管控关联工单")}
               description={t("未来管控从开始时点办理。验收完成后仍须解除原管控，预计结束不会自动恢复可租；其他限制继续保留。")}
               action={canViewControls && activeWorkOrder.assetId ? <Button onClick={() => openAssetControl(activeWorkOrder.assetControl!.id, activeWorkOrder.assetId!)}>{t("查看原管控")}</Button> : undefined} />}
@@ -655,7 +823,17 @@ export function MaintenanceWorkOrdersPage({
               { key: "evidence", label: "证据引用", value: activeWorkOrder.attachments?.length ? activeWorkOrder.attachments.join('、') : "—", wide: true }
             ]} /></RecordDisclosure>
           </RecordDetailStack> },
-          { key: "history", label: t("工单历史"), children: <QueryState loading={history.isLoading} error={history.error} onRetry={() => history.refetch({ throwOnError: true })}><ListSection><Table rowKey="id" size="small" loading={history.isLoading} refreshing={history.isFetching} onRefresh={() => history.refetch()} dataSource={history.data ?? []} pagination={false} locale={{ emptyText: t("暂无操作记录") }} columns={[{ title: t("时间"), dataIndex: "createdAt", width: 180, render: (value: string) => dateTime(value, locale) }, { title: t("动作"), dataIndex: "action", render: (value) => value.replace("rental.work_order.", "") }, { title: t("操作人"), dataIndex: "operator", width: 110 }, { title: t("说明"), dataIndex: "detail" }]} /></ListSection></QueryState> }
+          { key: "history", label: t("工单历史"), children: <QueryState loading={history.isLoading} error={history.error} onRetry={() => history.refetch({ throwOnError: true })}>
+            <ListSection><Table<RentalWorkOrderHistoryEntry> rowKey="id" size="small" loading={history.isLoading} refreshing={history.isFetching}
+              onRefresh={() => history.refetch()} dataSource={history.data ?? []} pagination={false} scroll={{ x: "max-content" }}
+              locale={{ emptyText: t("暂无操作记录") }} columns={[
+                { title: t("时间"), dataIndex: "createdAt", width: 180, render: (value: string) => dateTime(value, locale) },
+                { title: t("动作"), dataIndex: "action", render: (value: string) => value === "rental.work_order.cleaning_accept" ? t("分批验收")
+                  : value === "rental.work_order.cleaning_restore" ? t("分批恢复") : value.replace("rental.work_order.", "") },
+                { title: t("操作人"), dataIndex: "operator", width: 110 },
+                { title: t("说明"), render: (_, row) => row.cleaning ? <DataTableText primary={row.detail}
+                  secondary={`${t("本次数量")} ${row.cleaning.quantity} · ${t("累计验收")} ${row.cleaning.acceptedQuantity} · ${t("已恢复")} ${row.cleaning.restoredQuantity}`} /> : row.detail }
+              ]} /></ListSection></QueryState> }
         ]} />}
     </RecordDetailLayout></QueryState>}
     <Modal {...modalProps} title={t("新建养护工单")} open={dialog === "create" && actionDialog.visible} okText={t("新建工单")} okButtonProps={{ disabled: !createReady || assignmentCandidates.isError || createSource === "asset" && (manualBlocked || recoverCreation.isPending) }} onConfirm={() => confirmEditor(createForm, createEditor.submit)}>
@@ -679,7 +857,13 @@ export function MaintenanceWorkOrdersPage({
       </Form>
       </QueryState>
     </Modal>
-    <Modal {...modalProps} title={t("核销异常库存")} open={dialog === "writeoff" && actionDialog.visible} okText={t("确认核销")} okButtonProps={{ danger: true }} onConfirm={() => confirmEditor(writeOffForm, writeOffEditor.submit)}>
+    <Modal {...modalProps} title={t("核销异常库存")} open={dialog === "writeoff" && actionDialog.visible} okText={t("确认核销")}
+      okButtonProps={{ danger: true, disabled: writeOffStale }} onConfirm={() => confirmEditor(writeOffForm, writeOffEditor.submit)}>
+      {writeOffStale && !dispositions.isFetching && <Alert type="warning" showIcon title={t("归还处置已变动，请核对后再核销")} />}
+      {writeOffTarget && <RecordFacts items={[
+        { key: "quantity", label: t("本次核销数量"), value: writeOffTarget.quantity - writeOffTarget.restoredQuantity },
+        { key: "restored", label: t("已恢复"), value: writeOffTarget.restoredQuantity }
+      ]} />}
       <Alert type="warning" showIcon title={t("核销后该数量将从在手库存中扣除，且不能恢复；请确认商品已无法修复。")} style={{ marginBottom: 16 }} />
       <Form form={writeOffForm} layout="vertical" disabled={saving} {...writeOffEditor.formProps}>
         <Form.Item name="reason" label={t("核销原因")} rules={[{ required: true, whitespace: true, message: t("请填写核销原因") }, { max: 500, message: t("核销原因不能超过 500 个字符") }]}>
@@ -700,20 +884,54 @@ export function MaintenanceWorkOrdersPage({
         <Form.Item name="attachmentsText" label={t("证据附件引用")}><Input.TextArea rows={3} placeholder={t("填写文件服务返回的附件引用，每行一个；不填写本地路径")} /></Form.Item>
       </Form>
     </Modal>
-    <Modal {...modalProps} title={`${t("验收工单")}：${activeWorkOrder?.workNo ?? ""}`} open={dialog === "review" && actionDialog.visible} okText={t("确认验收")} onConfirm={() => confirmEditor(reviewForm, reviewEditor.submit)}>
+    <Modal {...modalProps} title={`${t("验收工单")}：${activeWorkOrder?.workNo ?? ""}`} open={dialog === "review" && actionDialog.visible}
+      okText={t("确认验收")} okButtonProps={{ disabled: reviewDisabled }}
+      onConfirm={() => confirmEditor(reviewForm, reviewEditor.submit)}>
       <Descriptions size="small" column={1} style={{ marginBottom: 16 }} items={[{ key: "reason", label: t("处理原因"), children: activeWorkOrder?.reason }, { key: "result", label: t("处理结果"), children: activeWorkOrder?.result || t("尚未提交") }]} />
-      <Form form={reviewForm} layout="vertical" disabled={saving} {...reviewEditor.formProps}>
+      {cleaningTarget && cleaningWarning}
+      {activeWorkOrder && canCheckProjects(activeWorkOrder) && <Alert type="info" title={t("预防养护请按本次提交逐项验收。")}
+        action={<Button disabled={saving || workOrders.isFetching || workOrders.isError || !workOrders.data?.includes(activeWorkOrder)}
+          onClick={() => checkProjects(activeWorkOrder)}>{t("核对养护项目")}</Button>} />}
+      <Form form={reviewForm} layout="vertical" disabled={saving || cleaningStale || Boolean(cleaningTarget && cleaningState.pending)} {...reviewEditor.formProps}>
         {activeWorkOrder?.assetControl && <Alert type="info" showIcon title={t("人工管控关联工单")}
           description={t("验收完成后仍须解除原管控，其他限制继续保留。")} />}
         {independentWorkOrder && <Alert type="info" showIcon title={t("独立养护的库存恢复")}
           description={t("验收通过后复核当前库存；其他有效工单、归还隔离、订单占用或其他来源的限制仍会保留。工单完成不代表已恢复可租。")} />}
-        <Form.Item name="decision" label={t("验收结论")} rules={[{ required: true }]}><Select options={[{ value: "approved", label: t(independentWorkOrder || activeWorkOrder?.assetControl ? "通过验收" : "通过并进入周转缓冲") }, { value: "rejected", label: t("驳回，继续隔离") }]} /></Form.Item>
-        <Form.Item name="reason" label={t("验收说明")} rules={[{ required: true, message: t("请填写验收说明") }]}><Input.TextArea rows={3} placeholder={t("填写通过或驳回的依据")} /></Form.Item>
+        {cleaningTarget && <Typography.Paragraph>{cleaningSummary(cleaningTarget)}</Typography.Paragraph>}
+        <Form.Item name="decision" label={t("验收结论")} rules={[{ required: true }]}><Select options={[
+          { value: "approved", label: t(cleaningTarget ? "按本次数量验收" : independentWorkOrder || activeWorkOrder?.assetControl ? "通过验收" : "通过并进入周转缓冲") },
+          { value: "rejected", label: t(cleaningTarget?.revision ? "退回未验部分继续处理" : "驳回，继续隔离") }
+        ]} /></Form.Item>
+        {cleaningTarget && decision === "approved" && <CleaningQuantity action="accept" progress={cleaningTarget} />}
+        <Form.Item name="reason" label={t("验收说明")} rules={[{ required: true, whitespace: true, message: t("请填写验收说明") }]}><Input.TextArea rows={3} maxLength={500} placeholder={t("填写通过或驳回的依据")} /></Form.Item>
       </Form>
     </Modal>
-    <Modal {...modalProps} title={`${t("取消工单")}：${activeWorkOrder?.workNo ?? ""}`} open={dialog === "cancel" && actionDialog.visible} okText={t("确认取消")} onConfirm={() => confirmEditor(cancelForm, cancelEditor.submit)}>
-      <Form form={cancelForm} layout="vertical" disabled={saving} {...cancelEditor.formProps}>
-        <Alert type="warning" showIcon title={t("取消不会恢复库存")} description={t("取消只结束当前工单；关联资源会继续保持异常隔离，后续必须重新建立并通过养护验收。")} style={{ marginBottom: 16 }} />
+    <Modal {...modalProps} title={`${t("分批恢复")} · ${actionWorkOrder?.workNo ?? ""}`} open={dialog === "cleaningRestore" && actionDialog.visible}
+      okText={t("确认恢复")} okButtonProps={{ disabled: restoreDisabled }}
+      onConfirm={() => confirmEditor(restoreForm, restoreEditor.submit)}>
+      {cleaningWarning}
+      {buffered && <Alert type="info" showIcon title={t("归还后周转缓冲尚未结束，暂不能恢复可租")} />}
+      <Form form={restoreForm} layout="vertical" disabled={saving || cleaningStale || cleaningBlocked || !canRestoreCleaning} {...restoreEditor.formProps}>
+        {cleaningTarget && <>
+          <Typography.Paragraph>{cleaningSummary(cleaningTarget)}</Typography.Paragraph>
+          <RecordFacts items={[
+            { key: "group", label: t("商品"), value: actionWorkOrder?.itemGroupId },
+            { key: "location", label: t("履约地点"), value: actionWorkOrder?.locationId }
+          ]} />
+          <CleaningQuantity action="restore" progress={cleaningTarget} />
+        </>}
+        <Form.Item name="reason" label={t("恢复依据")} rules={[{ required: true, whitespace: true, message: t("请填写本次恢复依据") }]}>
+          <Input.TextArea rows={3} maxLength={500} />
+        </Form.Item>
+      </Form>
+    </Modal>
+    <Modal {...modalProps} title={`${t("取消工单")}：${activeWorkOrder?.workNo ?? ""}`} open={dialog === "cancel" && actionDialog.visible}
+      okText={t("确认取消")} okButtonProps={{ disabled: cancelDisabled }} onConfirm={() => confirmEditor(cancelForm, cancelEditor.submit)}>
+      {cleaningTarget && <><Typography.Paragraph>{cleaningSummary(cleaningTarget)}</Typography.Paragraph>{cleaningWarning}</>}
+      <Form form={cancelForm} layout="vertical" disabled={saving || cancelDisabled} {...cancelEditor.formProps}>
+        <Alert type="warning" showIcon title={t("取消不会恢复库存")} description={t(cleaningTarget?.revision
+          ? "已恢复数量保留，未验数量继续隔离。确认无法修复后可在原归还处置核销剩余数量。"
+          : "取消只结束当前工单；关联资源会继续保持异常隔离，后续必须重新建立并通过养护验收。")} style={{ marginBottom: 16 }} />
         <Form.Item name="reason" label={t("取消原因")} rules={[{ required: true, message: t("请填写取消原因") }]}><Input.TextArea rows={3} /></Form.Item>
       </Form>
     </Modal>

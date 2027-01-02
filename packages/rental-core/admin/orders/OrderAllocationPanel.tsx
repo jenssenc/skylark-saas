@@ -126,6 +126,7 @@ export function OrderAllocationPanel({ order }: { order: RentalOrder }) {
   }>();
   const groups = useQuery({
     queryKey: ["rental-core", "groups", queryScope],
+    refetchInterval: false,
     queryFn: ({ signal }) => rentalCoreApi.itemGroups({ signal }),
   });
   const candidates = useQuery({

@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useOrderEditor } from "../orders/useOrderEditor";
 import { useRentalGovernanceContext } from "./page-context";
 /** Template configuration and delivery observation use the original versioned APIs. Sending and provider checks require an explicit action. */
-import type { RentalNotificationSendLogV1, RentalNotificationTemplateV1, SaveRentalNotificationTemplateRequest, SendRentalNotificationRequest, TenantRentalBusinessSettings } from "@rental-os/rental-core";
+import type { RentalNotificationSendLogV1, RentalNotificationTemplateV1, SaveRentalNotificationTemplateRequest, SendRentalNotificationRequest } from "@rental-os/rental-core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Col, Row, Space } from "antd";
 import { FileText, Pencil, Plus, Send, Trash2 } from "lucide-react";
@@ -14,11 +14,15 @@ import { QueryState } from "@rental-os/platform-admin/ui";
 import { useModalDismissal } from "@rental-os/platform-admin/ui";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { notificationChannelLabels, notificationEventLabels } from "./ruleOptionLabels";
-import type { GovernancePermissions } from "./shared";
+import type { GovernanceTabContext } from "./shared";
+import { canSetWaitlistPolicy, WaitlistPolicyForm } from "./WaitlistPolicyForm";
 import { notificationVariableRows, notificationVariableSchema, type NotificationVariableRow } from "./notificationTemplateForm";
 import styles from "./GovernanceForms.module.css";
 
 type TemplateForm = Omit<SaveRentalNotificationTemplateRequest, "variableSchema"> & { variableDefinitions: NotificationVariableRow[] };
+const availabilityEvent = "waitlist.available";
+const availabilityVariables = { items: "商品与数量", period: "租期", observedAt: "观察时间", expiresAt: "有效期至", entry: "本人候补入口" };
+const batchDelivery = (log: RentalNotificationSendLogV1) => log.eventCode === availabilityEvent || log.businessObjectType === "waitlist";
 const deliveryLabels: Record<RentalNotificationSendLogV1["status"], string> = {
   draft: "未发送草稿",
   sent: "服务商已受理", delivered: "已送达", delivery_pending: "等待回执", delivery_failed: "投递失败",
@@ -29,8 +33,8 @@ const deliveryTone = (status: RentalNotificationSendLogV1["status"]) => status =
   : status === "sent" || status === "delivery_pending" ? "info" : status === "simulated" ? "neutral"
     : status === "queued" || status === "delivery_uncertain" ? "warning" : "error";
 
-export function NotificationsTab({ permissions, settings }: { permissions: GovernancePermissions; settings: TenantRentalBusinessSettings }) {
-  const { api: rentalCoreApi, scopeKey } = useRentalGovernanceContext();
+export function NotificationsTab({ permissions, settings, saveTab, saving }: Omit<GovernanceTabContext, "category">) {
+  const { api: rentalCoreApi, scopeKey, session } = useRentalGovernanceContext();
 
   const { message } = App.useApp();
   const { t, locale } = useLocale();
@@ -45,6 +49,9 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
   const templateDialog = useModalDismissal(Boolean(templateEditor), () => { setTemplateEditor(undefined); templateForm.resetFields(); });
   const sendDialog = useModalDismissal(Boolean(sendTemplate), () => { setSendTemplate(undefined); sendForm.resetFields(); });
   const templateChannel = Form.useWatch("channel", templateForm);
+  const availability = Form.useWatch("eventCode", templateForm) === availabilityEvent;
+  const templateStatus = Form.useWatch("status", templateForm);
+  const liveReminder = availability && templateStatus === "enabled";
   const eventLabel = (code: string) => t(notificationEventLabels[code] ?? code);
   const channelLabel = (code: string) => t(notificationChannelLabels[code] ?? code);
   const templates = useQuery({ queryKey: ["rental-core", "notification-templates", scopeKey], queryFn: rentalCoreApi.notificationTemplates, enabled: canManage });
@@ -79,30 +86,38 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
     onSave: values => saveTemplate.mutateAsync(values), disabled: !canManage || saveTemplate.isPending });
   const notificationSendEditor = useOrderEditor({ form: sendForm,
     identity: sendDialog.visible && sendTemplate ? JSON.stringify([scopeKey, sendTemplate.id, sendTemplate.version]) : undefined,
-    onSave: values => sendNotification.mutateAsync(values), disabled: !canManage || sendNotification.isPending });
+    onSave: values => sendNotification.mutateAsync(values), disabled: !canManage || sendNotification.isPending || sendTemplate?.eventCode === availabilityEvent });
   const templatePending = saveTemplate.isPending || templateEditorForm.busy;
   const sendPending = sendNotification.isPending || notificationSendEditor.busy;
 
   const saveTemplateForm = useMemo(() => ({ ...templateForm, validateFields: templateEditorForm.validate }), [templateForm, templateEditorForm.key]);
-  function openTemplate(row?: RentalNotificationTemplateV1) {
+  function openTemplate(row?: RentalNotificationTemplateV1, reminder = false) {
     templateForm.resetFields();
     const { variableSchema, ...existing } = row ?? { variableSchema: {} };
-    templateForm.setFieldsValue(row ? { ...existing, variableDefinitions: notificationVariableRows(variableSchema) } : {
+    templateForm.setFieldsValue(row ? { ...existing, variableDefinitions: notificationVariableRows(variableSchema) } : reminder ? {
+      eventCode: availabilityEvent, channel: "sms", status: "enabled", name: t("到货通知"), title: t("到货通知"),
+      body: t("截至 {{observedAt}}，{{items}} 在 {{period}} 有可选方案。请于 {{expiresAt}} 前查看 {{entry}}，库存以确认下单时为准。"),
+      variableDefinitions: Object.entries(availabilityVariables).map(([name, label]) => ({ name, definition: { label: t(label), required: true } }))
+    } : {
       eventCode: settings.notifications.enabledEvents[0] ?? "order.created", channel: settings.notifications.editableChannels[0] ?? "app_push",
       name: "", title: "", body: "", status: "enabled", variableDefinitions: notificationVariableRows({ customerName: { label: "客户名称", required: true }, orderNo: { label: "订单号", required: true } }),
     });
     setTemplateEditor(row ?? ({} as RentalNotificationTemplateV1));
   }
   function openSend(row: RentalNotificationTemplateV1) {
+    if (row.eventCode === availabilityEvent) return;
     sendForm.resetFields();
     sendForm.setFieldsValue({ templateId: row.id, recipient: "", variables: Object.fromEntries(Object.keys(row.variableSchema).map(key => [key, ""])) });
     setSendTemplate(row);
   }
   if (!canManage) return <Alert type="warning" showIcon title={t("当前没有通知配置权限")} />;
   return <>
-    <Tabs className="uxd-section-tabs" aria-label={t("通知管理")} items={[
+    <Tabs className="uxd-section-tabs" aria-label={t("通知管理")} destroyOnHidden={false} items={[
       { key: "templates", label: t("模板配置"), children: <QueryState loading={templates.isLoading} error={templates.error} onRetry={() => templates.refetch({ throwOnError: true })}>
         <ListSection controls={<><ListFilters filter={templateFilter} placeholder="模板名称、标题或事件" statusLabel="全部渠道" options={Object.keys(notificationChannelLabels).map(value => ({ value, label: channelLabel(value) }))} />
+          {settings.notifications.enabledEvents.includes(availabilityEvent) && settings.notifications.editableChannels.includes("sms")
+            && templates.isSuccess && !templates.data.some(row => row.eventCode === availabilityEvent && row.channel === "sms" && row.status === "enabled")
+            && <Button onClick={() => openTemplate(undefined, true)}>{t("配置到货短信")}</Button>}
           <Button type="primary" icon={<Plus size={16} />} onClick={() => openTemplate()}>{t("新增模板")}</Button></>}>
           <Table<RentalNotificationTemplateV1> rowKey="id" onRefresh={() => templates.refetch()} loading={templates.isLoading} refreshing={templates.isFetching}
             dataSource={templateFilter.rows} pagination={templateFilter.pagination} emptyScene={templateFilter.keyword || templateFilter.status ? "search" : "empty"} columns={[
@@ -112,7 +127,7 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
               { title: t("状态"), dataIndex: "status", render: value => <DataTableStatus variant="soft" tone={value === "enabled" ? "success" : "neutral"}>{t(value === "enabled" ? "已启用" : "已停用")}</DataTableStatus> },
               { title: t("操作"), render: (_, row) => <DataTableRowActions details={() => openTemplate(row)} detailLabel={t("编辑模板")} detailAccessibleLabel={`${row.name} · ${t("编辑模板")}`}
                 menuLabel={`${row.name} · ${t("更多操作")}`} primary={{ id: "edit", label: t("编辑模板"), icon: Pencil, onSelect: () => openTemplate(row) }}
-                actions={[{ id: "send", label: t("测试发送"), icon: Send, disabled: row.status !== "enabled", onSelect: () => openSend(row) }]} /> },
+                actions={row.eventCode === availabilityEvent ? [] : [{ id: "send", label: t("测试发送"), icon: Send, disabled: row.status !== "enabled", onSelect: () => openSend(row) }]} /> },
             ]} />
         </ListSection>
       </QueryState> },
@@ -129,11 +144,13 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
               { title: t("操作"), render: (_, row) => <Space>
                 <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => setDeliveryTarget(row)}>{t("投递详情")}</Button>
                 {row.channel === "sms" && ["sent", "delivery_pending", "delivery_uncertain"].includes(row.status) && <ActionButton variant="secondary" label={t("查询回执")} disabled={queryNotificationDelivery.isPending} onAction={() => queryNotificationDelivery.mutateAsync(row.id)} />}
-                {row.channel === "sms" && ["queued", "failed", "delivery_failed"].includes(row.status) && <ActionButton variant="secondary" label={t("重试")} disabled={retryNotification.isPending} onAction={() => retryNotification.mutateAsync(row.id)} />}
+                {!batchDelivery(row) && row.channel === "sms" && ["queued", "failed", "delivery_failed"].includes(row.status) && <ActionButton variant="secondary" label={t("重试")} disabled={retryNotification.isPending} onAction={() => retryNotification.mutateAsync(row.id)} />}
               </Space> },
             ]} />
         </ListSection>
       </QueryState> },
+      ...(canSetWaitlistPolicy(session) ? [{ key: "waitlist", label: t("候补提醒规则"),
+        children: <WaitlistPolicyForm key={scopeKey} settings={settings} saveTab={saveTab} saving={saving} /> }] : [])
     ]} />
     <Modal presentation="side" title={templateEditor?.id ? t("编辑通知模板") : t("新增通知模板")} width={720} open={templateDialog.visible} onCancel={() => templateEditorForm.dismiss(templateDialog.dismiss)} afterClose={templateDialog.afterClose} destroyOnHidden
       closable={!templatePending} keyboard={!templatePending} mask={{ closable: !templatePending }}
@@ -146,6 +163,8 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
           if (changed.variableDefinitions) void templateForm.validateFields([["variableDefinitions"]]).catch(() => undefined);
         }}>
         <Form.Item name="id" hidden><Input /></Form.Item>
+        {availability && <Alert type="info" title={t("到货提醒仅由候补批次发送。启用短信时请核对服务商模板编码和五个正文变量。")}
+          description={Object.keys(availabilityVariables).map(name => "{{" + name + "}}").join(" · ")} />}
         <SettingsWorkspace sections={[
           { key: "profile", label: t("模板资料"), content: <FormSection title={t("模板资料")}>
             <Form.Item name="name" label={t("模板名称")} rules={[{ required: true }]}><Input /></Form.Item>
@@ -157,12 +176,24 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
           </FormSection> },
           { key: "content", label: t("通知内容"), content: <FormSection title={t("通知内容")} description={t("标题和正文中的变量须在“模板变量”中登记。保存会生成新版本，历史投递仍保留原版本。")}>
             <Form.Item name="title" label={t("标题")} rules={[{ required: true }]}><Input /></Form.Item>
-            <Form.Item name="body" label={t("正文")} rules={[{ required: true }]}><Input.TextArea rows={6} /></Form.Item>
-            <Form.Item name="providerTemplateCode" label={t("短信服务商模板编码")} extra={t("仅短信渠道使用；填写阿里云模板编码或腾讯云模板 ID。其他渠道留空。")} hidden={templateChannel !== "sms"}><Input placeholder="SMS_123456789" /></Form.Item>
+            <Form.Item name="body" label={t("正文")} dependencies={["eventCode", "channel", "status"]} rules={[{ required: true }, {
+              validator: async (_, body?: string) => {
+                if (!liveReminder || templateChannel !== "sms") return;
+                const missing = Object.keys(availabilityVariables).filter(name => !body?.includes("{{" + name + "}}"));
+                if (missing.length) throw new Error(t("正文缺少到货变量") + " · " + missing.join(", "));
+              }
+            }]}><Input.TextArea rows={6} /></Form.Item>
+            <Form.Item name="providerTemplateCode" label={t("短信服务商模板编码")} extra={t("仅短信渠道使用；填写阿里云模板编码或腾讯云模板 ID。其他渠道留空。")}
+              rules={[{ required: liveReminder && templateChannel === "sms", whitespace: true }]} hidden={templateChannel !== "sms"}><Input placeholder="SMS_123456789" /></Form.Item>
           </FormSection> },
           { key: "variables", label: t("模板变量"), content: <FormSection title={t("模板变量")} description={t("保留变量名称、显示名称和必填设置；标题与正文通过 {{变量名}} 引用。")}>
             <Form.List name="variableDefinitions" rules={[{ validator: async (_rule, rows: NotificationVariableRow[] = []) => {
-              try { notificationVariableSchema(rows); } catch (error) { throw new Error(t((error as Error).message)); }
+              try {
+                const schema = notificationVariableSchema(rows);
+                if (liveReminder && templateChannel === "sms" && (Object.keys(availabilityVariables).some(name => !schema[name])
+                  || rows.some(row => row.definition.required && !Object.hasOwn(availabilityVariables, row.name))))
+                  throw new Error("请登记全部到货变量，其他变量不能设为必填");
+              } catch (error) { throw new Error(t((error as Error).message)); }
             } }]}>
               {(fields, { add, remove }, { errors }) => <div className={styles.stack}>
                 {fields.map(({ key, name }) => <div key={key} className={styles.variableRow}>
@@ -205,6 +236,7 @@ export function NotificationsTab({ permissions, settings }: { permissions: Gover
           { key: "version", label: "模板版本", value: `v${deliveryTarget.templateVersion}` }, { key: "provider", label: "提供商", value: deliveryTarget.provider === "simulation" ? t("模拟") : deliveryTarget.provider },
           { key: "created", label: "时间", value: new Date(deliveryTarget.createdAt).toLocaleString(locale), wide: true },
           { key: "receipt", label: "外部回执", value: deliveryTarget.providerMessageId, wide: true },
+          ...(batchDelivery(deliveryTarget) ? [{ key: "opportunity", label: t("机会编号"), value: deliveryTarget.businessObjectId, wide: true }] : []),
         ]} />
         {deliveryTarget.errorMessage && <Alert type="error" showIcon title={t("失败原因")} description={deliveryTarget.errorMessage} />}
         <ListSection title={t("投递内容")}><strong>{deliveryTarget.renderedTitle || t("无标题")}</strong><p className={styles.messageBody}>{deliveryTarget.renderedBody || "—"}</p></ListSection>

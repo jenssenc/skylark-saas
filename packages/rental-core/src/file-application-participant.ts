@@ -1,6 +1,6 @@
 /** 原员工上传接入公共文件应用的真实参加者。仅接五组固定业务场景，沿原Auth主体锁、ALS、地点/阶段与文件ACL复验。
  * 原StaffController继续裁定路由、观察原键和检查绑定；其他普通/历史文件由原兼容入口处理。 */
-import { BadRequestException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
@@ -13,6 +13,8 @@ import { getRequestIdentity, runWithRequestIdentity, type RequestIdentity } from
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import type { RentalFileBusinessAccessService } from "./file-business-access";
 import { assertRentalBusinessTenantAccessAfterLock, hasRentalBusinessTenantFence } from "./postgres-business-fence";
+import { isInspectionClaimUpload } from "./inspection-claim-materials-binding";
+import type { ClaimUploadBinding, ClaimUploadMode } from "./inspection-claim-materials-upload";
 
 /** 宿主为同一事务提供原会话的主体锁和复验。 */
 export interface RentalFileWorkspaceAuthority {
@@ -47,11 +49,13 @@ export class RentalFileApplicationParticipant {
 
   constructor(private readonly prisma: Pick<PrismaClient, "$transaction">,
     private readonly auth: RentalFileWorkspaceAuthority,
-    private readonly fileAccess: Pick<RentalFileBusinessAccessService, "assertRead">) {
+    private readonly fileAccess: Pick<RentalFileBusinessAccessService, "assertRead">
+      & Partial<Pick<RentalFileBusinessAccessService, "claimUploadSource">>) {
     this.authorities = STAFF_FILE_SCENES.map(row => ({
       binding: { businessModule: "rental-core", businessType: row.type, uploadScene: row.scene },
       authorityKey: tenantId => this.authorityKey(this.staffIdentity(tenantId)),
       isTenantSharedBinding: () => false,
+      prepareUpload: context => this.prepareUpload(context),
       assertUpload: (context, tx) => this.assertUpload(context, tx),
       assertAsset: (context, tx) => this.assertAsset(context, tx)
     }));
@@ -139,24 +143,47 @@ export class RentalFileApplicationParticipant {
       await assertRentalBusinessTenantAccessAfterLock(database, actor.tenantId);
       const evidence = await this.uploadMetadata(database, actor, context);
       await this.assertBusinessScope(database, actor, context.request.businessType, context.request.businessId,
-        context.request.uploadScene, evidence.metadata, !evidence.original);
+        context.request.uploadScene, evidence.metadata, !evidence.original, evidence.resultOnly ? "read" : "write");
     });
   }
 
-  private async uploadMetadata(tx: Prisma.TransactionClient, actor: StaffIdentity, context: FileUploadAuthorityContext<FileStorageOwner>) {
+  private prepareUpload(context: FileUploadAuthorityContext<FileStorageOwner>) {
+    if (!isInspectionClaimUpload(context.request)) return Promise.resolve(context.request);
+    return this.withStaff(context.tenantId, undefined, async (tx, actor) => {
+      this.assertOwner(actor, context.request, context.owner, true);
+      if (!this.fileAccess.claimUploadSource) throw new ServiceUnavailableException("案件补件上传授权未配置");
+      // 控制器只知道订单当前阶段地点。先核原号的不可变描述，再由案件原来源还原实际地点。
+      const evidence = await this.uploadMetadata(tx, actor, context, false);
+      const source = await this.fileAccess.claimUploadSource(context.tenantId, context.request, evidence.resultOnly ? "read" : "write", tx);
+      if (!source) throw new ForbiddenException("原案件补件来源不可核对");
+      if (evidence.original && evidence.metadata?.handoverLocationId !== source.handoverLocationId)
+        throw new ConflictException("原上传与案件实际地点不一致");
+      return { ...context.request, metadata: { ...context.request.metadata, ...source } };
+    });
+  }
+
+  private async uploadMetadata(tx: Prisma.TransactionClient, actor: StaffIdentity, context: FileUploadAuthorityContext<FileStorageOwner>,
+    validateLocation = true) {
     // 原回执的阶段/批次从同一原键绑定读取，不拿本次payload改写历史证据。
     const session = await tx.fileUploadSession.findFirst({ where: { tenantId: actor.tenantId,
       idempotencyKey: context.request.idempotencyKey.trim() } });
     const asset = session && await tx.fileAsset.findFirst({ where: { id: session.fileAssetId, tenantId: actor.tenantId } });
-    if (!asset) return { metadata: context.request.metadata, original: false };
+    if (!asset) return { metadata: context.request.metadata, original: false, resultOnly: false };
     const request = context.request;
     const metadata = this.metadataRecord(asset.metadata);
+    if (isInspectionClaimUpload(asset) || isInspectionClaimUpload(request)) {
+      const expected = this.metadataRecord(request.metadata);
+      if (!isInspectionClaimUpload(asset) || !isInspectionClaimUpload(request)
+        || metadata?.handoverStage !== expected?.handoverStage || metadata?.handoverBatchId !== expected?.handoverBatchId
+        || validateLocation && metadata?.handoverLocationId !== expected?.handoverLocationId)
+        throw new ConflictException("原上传号已绑定不同案件来源或地点");
+    }
     if (asset.businessModule !== request.businessModule.trim() || asset.businessType !== request.businessType.trim() || asset.businessId !== request.businessId.trim()
       || asset.uploadScene !== request.uploadScene.trim() || asset.fileName !== request.fileName.trim() || asset.mimeType !== request.mimeType.trim().toLowerCase()
       || asset.sizeBytes !== request.sizeBytes || asset.uploadedBy !== actor.userId
       || metadata?.workspaceId && metadata.workspaceId !== actor.workspaceId)
       throw new ForbiddenException("员工原上传的文件描述、上传者或空间绑定已变化");
-    return { metadata, original: true };
+    return { metadata, original: true, resultOnly: asset.status === "active" || !!frozenFileContentHash(asset) };
   }
 
   private assertAsset(context: FileAssetAuthorityContext<FileStorageOwner>, tx?: Prisma.TransactionClient): Promise<void> {
@@ -171,7 +198,7 @@ export class RentalFileApplicationParticipant {
       // 原冻结/完成回执仅归档已派发结果；新占用及读取凭据仍复核当前 Core。
       if (!resultOnly) await assertRentalBusinessTenantAccessAfterLock(database, actor.tenantId);
       await this.assertBusinessScope(database, actor, context.asset.businessType, context.asset.businessId ?? "",
-        context.asset.uploadScene, metadata);
+        context.asset.uploadScene, metadata, false, context.operation === "complete" && !resultOnly ? "write" : "read");
       if (context.operation === "download") await this.fileAccess.assertRead(context.tenantId, context.asset, false, database);
     }, resultOnly);
   }
@@ -191,8 +218,13 @@ export class RentalFileApplicationParticipant {
     });
   }
 
-  async assertDispatch() {
-    await this.transaction(tx => assertRentalBusinessTenantAccessAfterLock(tx, this.staffIdentity().tenantId));
+  async assertDispatch(binding?: ClaimUploadBinding) {
+    await this.transaction(async tx => {
+      const actor = this.staffIdentity();
+      await assertRentalBusinessTenantAccessAfterLock(tx, actor.tenantId);
+      if (binding && isInspectionClaimUpload(binding)) await this.assertBusinessScope(tx, actor, binding.businessType,
+        binding.businessId ?? "", binding.uploadScene, this.metadataRecord(binding.metadata), false, "write");
+    });
   }
 
   private metadataRecord(value: unknown): Record<string, unknown> | undefined {
@@ -200,7 +232,16 @@ export class RentalFileApplicationParticipant {
   }
 
   private async assertBusinessScope(tx: Prisma.TransactionClient, actor: StaffIdentity, businessType: string,
-    businessId: string, scene: string, metadata: Record<string, unknown> | undefined, validateNewEvidence = false) {
+    businessId: string, scene: string, metadata: Record<string, unknown> | undefined, validateNewEvidence = false,
+    claimMode: ClaimUploadMode = "read") {
+    const binding = { businessType, businessId, uploadScene: scene, metadata };
+    if (isInspectionClaimUpload(binding)) {
+      if (!this.fileAccess.claimUploadSource) throw new ServiceUnavailableException("案件补件上传授权未配置");
+      const source = await this.fileAccess.claimUploadSource(actor.tenantId, binding, claimMode, tx);
+      if (!source || metadata?.handoverLocationId !== source.handoverLocationId)
+        throw new ForbiddenException("补件上传与原案件实际地点不一致");
+      return;
+    }
     const locationIds = actor.locationScope.mode === "selected" ? actor.locationScope.locationIds : undefined;
     if (businessType === "rental_work_order") {
       const row = await tx.rentalWorkOrder.findFirst({ where: { id: businessId, tenantId: actor.tenantId,
@@ -229,11 +270,21 @@ export class RentalFileApplicationParticipant {
 /** 仅为原员工文件的外部 PUT 接运输前检查；公共冻结算法及其原结果恢复保持单源。 */
 export class RentalStaffFileStorageApplication<Owner extends FileStorageOwner>
   extends FileStorageApplication<Owner, Prisma.TransactionClient> {
-  private readonly completions: AsyncLocalStorage<{ resultOnly: boolean }>;
+  private readonly completions: AsyncLocalStorage<{ resultOnly: boolean; asset?: ClaimUploadBinding }>;
   constructor(participants: FileStorageApplicationParticipants<Prisma.TransactionClient>,
     private readonly rental: RentalFileApplicationParticipant) {
-    const completions = new AsyncLocalStorage<{ resultOnly: boolean }>();
-    super({ ...participants, transaction: work => rental.transaction(work, completions.getStore()?.resultOnly === true) }, rental.authorities);
+    const completions = new AsyncLocalStorage<{ resultOnly: boolean; asset?: ClaimUploadBinding }>();
+    // 完成流程已经读出原文件，冻结派发复权复用该快照，普通上传沿原查询次数。
+    const authorities = rental.authorities.map<FileStorageAuthority<Owner, Prisma.TransactionClient>>(authority => ({
+      ...authority,
+      assertAsset(context, tx) {
+        const completion = completions.getStore();
+        if (completion && context.operation === "complete" && isInspectionClaimUpload(context.asset))
+          completion.asset = structuredClone(context.asset);
+        return authority.assertAsset(context, tx);
+      }
+    }));
+    super({ ...participants, transaction: work => rental.transaction(work, completions.getStore()?.resultOnly === true) }, authorities);
     this.completions = completions;
     this.readSession = (tenantId, sessionId) => participants.store.fileUploadSession.findFirst({ where: { id: sessionId, tenantId } });
   }
@@ -248,7 +299,7 @@ export class RentalStaffFileStorageApplication<Owner extends FileStorageOwner>
 
   protected override async objectRequest(url: string, init: RequestInit) {
     if (init.method === "PUT") {
-      await this.rental.assertDispatch();
+      await this.rental.assertDispatch(this.completions.getStore()?.asset);
       // 唯一PUT开始后，公共完成事务只收口原冻结结果；失应答也不会另派发。
       const completion = this.completions.getStore();
       if (completion) completion.resultOnly = true;

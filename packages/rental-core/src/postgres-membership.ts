@@ -42,6 +42,7 @@ import type { RentalMembershipStorage, RentalMembershipParticipants } from "./me
 import { hashPassword } from "@rental-os/platform-server/password";
 import type { CustomerProfileUpdateData } from "./postgres-customer-master";
 import { evaluateRentalQualification, type RentalQualificationAction, type RentalQualificationCheckWindow } from "./qualification";
+import { OrderQualificationRefusal } from "./order-qualification-refusal";
 import { getRequestDataScope, getRequestIdentity, getRequestLocationIds, getRequestUserId, getRequestWorkspaceId } from "@rental-os/platform-server/request-identity";
 import { lockActiveCategoryBinding } from "./postgres-category-write";
 import { assertOtherEnterpriseAdministrator } from "./enterprise-administrator-continuity";
@@ -1283,7 +1284,11 @@ export class MembershipService {
     }
     if (!rule.required) return { ok: true as const };
     const result = evaluateRentalQualification(current.qualifications, rule, window);
-    if (!result.ok) throw new ConflictException(`${this.qualificationActionLabel(action)}资格校验未通过：${result.message}`);
+    if (!result.ok) {
+      const message = `${this.qualificationActionLabel(action)}资格校验未通过：${result.message}`;
+      if (action === "submit") throw new OrderQualificationRefusal(message);
+      throw new ConflictException(message);
+    }
     return { ok: true as const, qualificationType: result.qualificationType };
   }
 

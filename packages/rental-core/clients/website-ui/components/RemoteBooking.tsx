@@ -5,6 +5,7 @@ import { Loader as LoadingOutlined } from "./SiteIcon";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
 import { useToast } from "./Toast";
+import { orderPath } from "./PersonalWorkspace";
 import { captureEnterpriseHostSession, sessionApi } from "../data/authClient";
 import { useEnterpriseOrderSubmission } from "./useEnterpriseOrderSubmission";
 import { rentalDays } from "../data/siteRepository";
@@ -321,9 +322,10 @@ function ManualRemoteBooking({
   const originalQuote = retainedQuoteState(personalScope);
   quoteIntentRef.current = quoteIntent;
   const identity = JSON.stringify([hostIdentity, enterprise, paymentMode]);
-  const enterpriseOrder = useEnterpriseOrderSubmission((id) =>
-    navigate(href(`/orders/${encodeURIComponent(id)}`)),
-  );
+  const openOriginalOrder = (id: string) => {
+    if (host?.current()) navigate(href(orderPath(id, host.workspaceCode)));
+  };
+  const enterpriseOrder = useEnterpriseOrderSubmission(openOriginalOrder);
   const [delegationConsent, setDelegationConsent] = useState<{
     quoteId: string;
     checked: boolean;
@@ -949,10 +951,11 @@ function ManualRemoteBooking({
         { quoteId: quote.id },
         `order-${quote.id}`,
       );
+      if (!host.current() || quoteScopeRef.current !== quoteScope) return;
       const order = (res.order ?? res) as { id?: string };
       if (order?.id) {
         toast.success(t("orderSubmitted"));
-        navigate(href(`/orders/${order.id}`));
+        openOriginalOrder(order.id);
       } else {
         setError(t("orderFailed"));
         toast.error(t("orderFailed"));
@@ -1260,6 +1263,16 @@ function ManualRemoteBooking({
         />
       )}
       {!enterprise && quoteTimes && (
+        personalSelection && host && !quoteModeRef.current && <Link className="button button-outline"
+          to={href("/account?" + new URLSearchParams({ section: "waitlist", view: "new", service: host.workspaceCode }))}
+          state={{ waitlistBooking: { identity: host.identity,
+            itemGroupId: product.id, quantity, startAt: quoteTimes.startAt, endAt: quoteTimes.endAt,
+            fulfillmentMode: personalSelection.fulfillmentMode, fulfillmentLocationId: personalSelection.fulfillmentLocationId,
+            returnLocationId: personalSelection.returnLocationId, deliveryAddressId: personalSelection.deliveryAddressId } }}>
+          {language === "en" ? "Find alternatives or join the waitlist" : "查找替代方案或登记候补"}
+        </Link>
+      )}
+      {!enterprise && quoteTimes && (
         <p>
           {language === "en" ? "Reservation draft times" : "预约草稿时间"} (
           {quoteTimes.timeZone})：
@@ -1472,9 +1485,7 @@ function ManualRemoteBooking({
             english={language === "en"}
             externalBlocked={enterpriseOrder.blocked || delegationClosed}
             onDelegate={delegateOrder}
-            onOrder={(id) =>
-              navigate(href(`/orders/${encodeURIComponent(id)}`))
-            }
+            onOrder={openOriginalOrder}
             onNewQuote={() => {
               setQuote(null);
               void getQuote();

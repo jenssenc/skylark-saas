@@ -1,0 +1,12 @@
+.exit-panel { min-width: 0; overflow-wrap: anywhere; word-break: break-word; padding-bottom: calc(48rpx + env(safe-area-inset-bottom)); }
+.exit-panel .exit-note { font-size: var(--font-secondary); line-height: 1.6; margin: 12rpx 0; }
+.exit-panel .notice { margin-bottom: 16rpx; word-break: break-all; }
+.exit-panel .exit-heading, .exit-panel .exit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 16rpx; margin: 12rpx 0; }
+.exit-panel .exit-heading { justify-content: space-between; }
+.exit-panel .subtitle { min-width: 0; }
+.exit-panel .exit-actions > .btn, .exit-panel .exit-actions > picker { flex: 1 1 auto; min-width: 0; }
+.exit-panel .btn { font-size: var(--font-body); height: auto; min-height: 80rpx; padding: 12rpx 22rpx; line-height: 1.4; }
+.exit-panel .exit-input { width: 100%; box-sizing: border-box; min-height: 80rpx; margin: 12rpx 0 20rpx; padding: 18rpx; border: 1rpx solid var(--line); border-radius: var(--radius-sm); color: var(--text); }
+.exit-panel .exit-line { border-top: 1rpx solid var(--line); margin-top: 16rpx; padding-top: 16rpx; font-size: var(--font-secondary); line-height: 1.6; word-break: break-all; }
+.exit-panel label { display: block; }
+.exit-panel .kv__label { max-width: 40%; }

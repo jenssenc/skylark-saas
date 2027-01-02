@@ -199,8 +199,9 @@ export function buildRentalWorkbenchTodos(
     const approvedExtensionRefund = extensions.find((row) => row.status === "effective" && row.pricingSnapshot?.refundReview?.status === "approved");
     const approvedServiceRefund = (order.serviceSnapshots ?? []).some((row) => row.refundStatus === "approved_pending_refund");
     const hasRefundCharge = (order.chargeLines ?? []).some((row) => ["early_return_refund", "order_change"].includes(row.type) && Number(row.amount) < 0);
-    const rentalBalance = fundingByOrderId[order.id]?.rental.balance ?? 0;
-    if (rentalBalance < -0.005 && (approvedExtensionRefund || approvedServiceRefund || hasRefundCharge || order.status === "settling" || order.status === "completed")) {
+    const rental = fundingByOrderId[order.id]?.rental;
+    const excess = rental?.excess ?? (rental?.pendingExtensionAmount === 0 ? -rental.balance : undefined);
+    if (excess !== undefined && excess > 0.005 && (approvedExtensionRefund || approvedServiceRefund || hasRefundCharge || order.status === "settling" || order.status === "completed")) {
       add(items, {
         id: `refund:${order.id}`,
         type: "refund",
@@ -211,7 +212,7 @@ export function buildRentalWorkbenchTodos(
         href: orderHref,
         orderId: order.id,
         orderNo: order.orderNo,
-        amount: Math.abs(rentalBalance),
+        amount: excess,
         createdAt: order.updatedAt ?? order.createdAt
       });
     }

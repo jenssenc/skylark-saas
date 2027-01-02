@@ -39,6 +39,8 @@
     <view class="card menu">
       <view class="cell" hover-class="btn-hover" bindtap="onOrders"><view class="cell__icon"><ui-icon name="orders" size="40" color="text"></ui-icon></view><view class="cell__body"><view class="cell__title">我的订单</view></view><ui-icon name="chevron-right" size="30" color="muted"></ui-icon></view>
       <view class="cell" hover-class="btn-hover" bindtap="onFavorites"><view class="cell__icon"><ui-icon name="heart" size="40" color="text"></ui-icon></view><view class="cell__body"><view class="cell__title">我的收藏</view></view><text wx:if="{{favoriteCount}}" class="cell__extra">{{favoriteCount}}</text><ui-icon name="chevron-right" size="30" color="muted"></ui-icon></view>
+      <view wx:if="{{personal}}" class="cell" hover-class="btn-hover" bindtap="onWaitlist"><view class="cell__icon"><ui-icon name="box" size="40" color="text"></ui-icon></view><view class="cell__body"><view class="cell__title">我的候补</view><view class="cell__desc">整单找货、到货提醒与员工委托</view></view><ui-icon name="chevron-right" size="30" color="muted"></ui-icon></view>
+      <view wx:if="{{personal}}" class="cell" hover-class="btn-hover" bindtap="onCycles"><view class="cell__icon"><ui-icon name="orders" size="40" color="text"></ui-icon></view><view class="cell__body"><view class="cell__title">周期协议</view><view class="cell__desc">原账期、本人确认与原单收退记录</view></view><ui-icon name="chevron-right" size="30" color="muted"></ui-icon></view>
       <view class="cell" hover-class="btn-hover" bindtap="onCoupons"><view class="cell__icon"><ui-icon name="ticket" size="40" color="text"></ui-icon></view><view class="cell__body"><view class="cell__title">优惠券</view></view><ui-icon name="chevron-right" size="30" color="muted"></ui-icon></view>
     </view>
   </view>

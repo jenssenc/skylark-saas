@@ -1,36 +1,28 @@
 import { useQuery } from "@tanstack/react-query";
 import type { RentalOrder, RentBasisGroup, RentBasisLine } from "@rental-os/rental-core";
-import { RENTAL_REVENUE_VIEW } from "@rental-os/rental-core";
+import { RENTAL_REVENUE_VIEW, RentalInventoryMode } from "@rental-os/rental-core";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
-import { useRentalOrderContext } from "./page-context";
+import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import styles from "./OrderDetail.module.css";
-import { OrderRentConfirmationPanel } from "./OrderRentConfirmationPanel";
+import { lotRentIssue, OrderRentConfirmationPanel } from "./OrderRentConfirmationPanel";
+import { pendingAttribution, RentAssetShares } from "./RentAssetShares";
+import { accountingIssues } from "../catalog/asset-accounting-messages";
 import { OrderRentCashPanel } from "./OrderRentCashPanel";
 import { OrderExchangeRentAdjustmentsPanel } from "./OrderExchangeRentAdjustmentsPanel";
 import { OrderExtensionRentAttributionPanel } from "./OrderExtensionRentAttributionPanel";
-
-const pendingAttribution: Record<string, string> = {
-  line_unlinked: "原订单行关联待核",
-  net_unresolved: "原行净租金待核",
-  resource_unmapped: "原资源缺少可核对的单件归属",
-  fulfillment_pending: "实际履约区间尚未结束",
-  term_unverified: "原费用期间待核",
-  allocation_unverified: "原分配、换货或交接记录待核",
-  asset_scope_unavailable: "当前无法核齐参与资产的授权范围"
-};
 
 export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;
 }) {
   const { api, session } = useRentalOrderContext();
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
   const allowed = session.hasPermission("rental-os:order:view") && session.hasPermission(RENTAL_REVENUE_VIEW);
   const query = useQuery({
     queryKey: ["rental-core", "order", order.id, "original-rent-basis", scopeKey, order.updatedAt],
-    enabled: allowed, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: allowed,
     queryFn: async ({ signal }) => {
       const result = await api.orderRentBasis(order.id, { signal });
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
@@ -41,7 +33,21 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
     }
   });
   if (!allowed) return null;
-  const basis = query.isFetching || query.isError ? undefined : query.data;
+  // 同一订单修订复读时保留编辑器，复读期间暂停预览与确认。失败或切换范围时撤下原依据。
+  const basis = query.isSuccess && !query.isPlaceholderData && query.fetchStatus !== "paused" ? query.data : undefined;
+  const lines = new Map(basis?.groups.flatMap(group => group.lines.map(line => [line.quoteLine, line] as const)));
+  const pendingReason = (quoteLine: number, reason: string) => {
+    if (reason === "resource_unmapped") {
+      const line = lines.get(quoteLine);
+      const original = line?.originalOrderLineId && order.lines.find(row => row.id === line.originalOrderLineId);
+      if (!line || !original || original.itemGroupId !== line.itemGroupId) return t("原订单行关联待核");
+      if (original.inventoryMode === RentalInventoryMode.Bundle)
+        return t(lotRentIssue(order, line) ?? "套装按原报价行计租一次。请逐项核对归还的组成件和经营批次。");
+      if (original.inventoryMode === RentalInventoryMode.Quantity)
+        return t(lotRentIssue(order, line) ?? "数量履约按已归还分配项核对经营批次。确认结果见原租金分摊。");
+    }
+    return t(pendingAttribution[reason] ?? accountingIssues[reason as keyof typeof accountingIssues] ?? "待归集");
+  };
   const money = (amount: number | null) => amount === null
     ? t("待归集") : <OrderMoney value={amount} currency={basis?.currency} />;
 
@@ -66,14 +72,8 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
               expandedRowRender: line => {
                 const attribution = basis.assetAttributions?.find(item => item.quoteLine === line.quoteLine);
                 if (!attribution) return null;
-                if (attribution.status === "pending") return <p role="status">{t(pendingAttribution[attribution.reason] ?? "待归集")}</p>;
-                return <Table rowKey="assetId" dataSource={attribution.assets} pagination={false} scroll={{ x: 450 }} columns={[
-                  { title: t("资产编号"), render: (_, share) => share.assetNo ?? share.assetId },
-                  { title: t("计租内实际持有小时"), render: (_, share) =>
-                    new Intl.NumberFormat(locale, { maximumFractionDigits: 6 }).format(share.weightMillis / 3_600_000) },
-                  { title: t("净租金试算"), render: (_, share) => money(share.amount) },
-                  { title: t("舍入尾差"), render: (_, share) => share.roundingCent ? money(0.01) : "—" }
-                ]} />;
+                if (attribution.status === "pending") return <p role="status">{pendingReason(line.quoteLine, attribution.reason)}</p>;
+                return <RentAssetShares record={attribution} currency={basis.currency} preview />;
               }
             }} columns={[
               { title: t("报价行"), dataIndex: "quoteLine" },
@@ -93,10 +93,10 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
       </> : basis && <p role="status">{t(basis.status === "source_missing"
         ? "原报价或减免记录缺失，净租金依据待核。" : "原报价费用与减免依据无法核对。")}</p>}
     </QueryState>
-    <OrderRentConfirmationPanel key={scopeKey + order.id} orderId={order.id} scopeKey={scopeKey} basis={basis}
+    <OrderRentConfirmationPanel key={JSON.stringify([scopeKey, order.id, order.updatedAt])} order={order} scopeKey={scopeKey} basis={basis} checkingBasis={query.isFetching}
       refreshBasis={() => query.refetch()} />
     <OrderExchangeRentAdjustmentsPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
     <OrderExtensionRentAttributionPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
-    <OrderRentCashPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
+    <OrderRentCashPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} pendingReason={pendingReason} />
   </ListSection>;
 }

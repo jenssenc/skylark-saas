@@ -28,8 +28,8 @@ const originalMatches = (result: EnterpriseExtensionOriginalResult, id: string) 
   && result.original.retryable === false && result.approval.state === "consumed" && result.original.state === "observed"
   && Boolean(result.approval.extensionId) && result.original.extensionId === result.approval.extensionId;
 const stateLabel = (state: string, english: boolean) => (english
-  ? { pending: "Awaiting approval", approved: "Approved, not submitted", rejected: "Rejected", withdrawn: "Withdrawn", expired: "Expired", consumed: "Submitted to Core", closed: "Original submission sealed", pending_payment: "Awaiting payment, not effective", effective: "Effective", cancelled: "Cancelled" }
-  : { pending: "待审批", approved: "已批准，未提交", rejected: "已拒绝", withdrawn: "已撤回", expired: "已失效", consumed: "已提交至Core", closed: "原提交已封闭", pending_payment: "待补款，尚未延期", effective: "已生效", cancelled: "已取消" })[state] ?? state;
+  ? { pending: "Awaiting approval", approved: "Approved, not submitted", rejected: "Rejected", withdrawn: "Withdrawn", expired: "Expired", consumed: "Submitted to Core", closed: "Original submission sealed", pending_payment: "Awaiting activation", effective: "Effective", cancelled: "Cancelled" }
+  : { pending: "待审批", approved: "已批准，未提交", rejected: "已拒绝", withdrawn: "已撤回", expired: "已失效", consumed: "已提交至Core", closed: "原提交已封闭", pending_payment: "待生效，尚未延期", effective: "已生效", cancelled: "已取消" })[state] ?? state;
 
 function ExtensionDecision({ row, reviewMode, english, operation, closureOperation, refresh, unavailable }: {
   row: EnterpriseExtensionApprovalView; reviewMode: boolean; english: boolean; operation: Operation; closureOperation: Operation; refresh: () => Promise<void>; unavailable: boolean;

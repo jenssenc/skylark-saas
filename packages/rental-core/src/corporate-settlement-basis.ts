@@ -9,6 +9,13 @@ type CorporateOrderBasis = {
   currency?: string;
 };
 
+/** 无结算快照的历史单只能沿本单原账辨认，不能读企业现在的账期代替。 */
+export function hasOriginalCreditEntry(rows: readonly { entryType: string; orderId: string | null; workspaceId: string | null }[],
+  workspaceId: string, orderId: string) {
+  return rows.some(row => row.workspaceId === workspaceId && row.orderId === orderId
+    && ["reserve", "settle", "adjust"].includes(row.entryType));
+}
+
 /** Original confirmed settlement only; never fills historical gaps from the current credit configuration. */
 export function confirmedCorporateSettlement(order: CorporateOrderBasis): RentalMembershipSnapshot["settlement"] {
   const membership = order.membershipSnapshot as Record<string, unknown> | null | undefined;

@@ -1,6 +1,7 @@
 /** Rental 订单及直接配货、资金、检查和单据请求复用宿主唯一 HTTP，业务裁定与原键沿服务端契约。 */
 import type {
   AdjustRentalInspectionExceptionRequest,
+  AssetAccounting,
   BookingMemberOption,
   CustomerMembershipBookingOption,
   CustomerProfileAddress,
@@ -65,6 +66,7 @@ import type {
   UpdateRentalServiceOccurrenceRequest
 } from "@rental-os/rental-core";
 import type { FileDownloadUrlSummary, FileUploadSessionSummary } from "@rental-os/platform-contracts";
+import type { CreateFileUploadSessionRequest, FileAssetSummary } from "@rental-os/platform-contracts/files";
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import { createRentalWorkOrderApi } from "../work-orders/client";
 
@@ -77,6 +79,7 @@ function readOptions(options?: ReadOptions): ReadOptions | undefined {
 
 export function createRentalOrderApi(request: AdminRuntime["request"]) {
   const { workOrders, stockDispositions } = createRentalWorkOrderApi(request);
+  const paymentProof = (businessId: string) => ({ businessModule: "rental-core", businessType: "rental_order", businessId, uploadScene: "offline-payment-proof" });
   return {
     workOrders,
     stockDispositions,
@@ -96,6 +99,7 @@ export function createRentalOrderApi(request: AdminRuntime["request"]) {
       ...readOptions(options), params: { customerId }
     }),
     createQuote: (data: RentalQuoteRequest) => request<RentalQuoteSnapshotV1>("/rental/v1/quotes", { method: "post", data }),
+    quoteDetail: (id: string, options?: ReadOptions) => request<RentalQuoteSnapshotV1>(`/rental/v1/quotes/${encodeURIComponent(id)}`, readOptions(options)),
     createOrder: (data: CreateRentalOrderRequest) => request<RentalOrder>("/rental/v1/orders", { method: "post", data }),
     itemGroups: (options?: ReadOptions) => request<RentalItemGroup[]>("/rental/v1/item-groups", readOptions(options)),
     pricingGroups: (options?: ReadOptions) => request<RentalPricingGroup[]>("/rental/v1/pricing-groups", readOptions(options)),
@@ -131,16 +135,31 @@ orderPage: (params: RentalOrderListQuery = {}, options?: ReadOptions) => request
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/extension-attributions/${encodeURIComponent(extensionId)}/preview`, readOptions(options)),
     confirmedOriginalRentCash: (id: string, options?: ReadOptions) => request<ConfirmedRentCash>(
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/cash`, readOptions(options)),
-    carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(`/rental/v1/orders/${id}/carrier-shipment/events`, readOptions(options)),
+    orderAssetAccounting: (id: string, options?: ReadOptions) => request<AssetAccounting>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/accounting?includeCash=true`, readOptions(options)),
+    carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`, readOptions(options)),
+    carrierShipmentEventOriginal: (id: string, operationId: string) => request<RentalCarrierShipmentEvent[]>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`,
+      { params: { operationId }, retryAuthentication: false }),
     createCarrierShipmentEvent: (id: string, data: CreateRentalCarrierShipmentEventRequest, idempotencyKey: string) => request<RentalCarrierShipmentEvent>(
-    `/rental/v1/orders/${id}/carrier-shipment/events`, { method: "post", data, headers: { "Idempotency-Key": idempotencyKey } }
+    `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`,
+    { method: "post", data, retryAuthentication: false, headers: { "Idempotency-Key": idempotencyKey } }
   ),
     createCarrierEvidenceUploadSession: (id: string, data: { fileName: string; mimeType: string; sizeBytes: number; idempotencyKey: string }) =>
-    request<FileUploadSessionSummary>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions`, { method: "post", data }),
+    request<FileUploadSessionSummary>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions`, { method: "post", data, retryAuthentication: false }),
     completeCarrierEvidenceUpload: (id: string, sessionId: string) =>
-    request<{ id: string; mimeType: string }>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions/${sessionId}/complete`, { method: "post", data: {} }),
+    request<{ id: string; mimeType: string }>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions/${sessionId}/complete`,
+      { method: "post", data: {}, retryAuthentication: false }),
     carrierEvidenceDownloadUrl: (id: string, fileAssetId: string, options?: ReadOptions) => request<FileDownloadUrlSummary>(`/files/rental-orders/${id}/carrier-evidence/${fileAssetId}/download-url`, readOptions(options)),
     revealOrderDeliveryAddress: (id: string, options?: ReadOptions) => request<RentalDeliveryAddressSnapshot>(`/rental/v1/orders/${id}/delivery-address/reveal`, readOptions(options)),
+    offlinePaymentProofs: (id: string, options?: ReadOptions) => request<FileAssetSummary[]>("/files", {
+      ...readOptions(options), params: { ...paymentProof(id), status: "active", limit: 200 }
+    }),
+    createOfflinePaymentProof: (id: string, file: Pick<CreateFileUploadSessionRequest, "fileName" | "mimeType" | "sizeBytes" | "idempotencyKey">) =>
+      request<FileUploadSessionSummary>("/files/upload-sessions", { method: "post", data: { ...file, ...paymentProof(id) }, retryAuthentication: false }),
+    completeOfflinePaymentProof: (sessionId: string, checksum: string) => request<FileAssetSummary>(
+      "/files/upload-sessions/" + encodeURIComponent(sessionId) + "/complete", { method: "post", data: { checksum }, retryAuthentication: false }),
     fundingEvents: (id: string, options?: ReadOptions) => request<RentalFundingBalance>(`/rental/v1/orders/${id}/funding-events`, readOptions(options)),
     initiateFunding: (id: string, data: InitiateRentalFundingRequest) => request<RentalFundingEvent>(`/rental/v1/orders/${id}/funding-events/initiate`, { method: "post", data }),
     appendFunding: (id: string, data: RentalFundingAmountRequest) => request<RentalFundingEvent>(`/rental/v1/orders/${id}/funding-events/append`, { method: "post", data }),

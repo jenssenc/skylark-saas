@@ -1,5 +1,6 @@
 /** Extension approval authorizes one original Core preview. The applicant's explicit
  * submission consumes it in the extension transaction; payment/effectiveness stay in Core. */
+import { postgresUtc } from "./postgres-utc";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -110,12 +111,12 @@ export class EnterpriseExtensionApprovalService {
       const basis = await this.policies.revalidateOrderExpense(context.tenantId, context.workspaceId, order, tx);
       if (!basis || basis.approvalMode !== "per_order") throw new ForbiddenException("仅已配置逐单企业付费的本人订单可申请变更批准");
       await this.policies.assertQuoteAmount(context.tenantId, order.membershipSnapshot.corporateCustomerId!, order.membershipSnapshot.corporateMembershipId!, prepared.priced, tx);
-      const active = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM enterprise_extension_approvals WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND "orderId"=${order.id} AND state IN ('pending','approved') AND "expiresAt">LOCALTIMESTAMP(3) FOR UPDATE`;
+      const active = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM enterprise_extension_approvals WHERE "tenantId"=${context.tenantId} AND "workspaceId"=${context.workspaceId} AND "orderId"=${order.id} AND state IN ('pending','approved') AND "expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') FOR UPDATE`;
       if (active.length) throw new ConflictException("原订单已有待处理续租批准，请读取或撤回原申请");
       const minutes = await this.policies.approvalLifetime(context.tenantId, order.membershipSnapshot.corporateCustomerId!, order.membershipSnapshot.corporateMembershipId!, tx);
       const expiresAt = new Date(Date.now() + minutes * 60000), id = randomUUID();
       const fingerprint = requestFingerprint({ orderId: order.id, extension, expectedOrderUpdatedAt: order.updatedAt });
-      await tx.$executeRaw`INSERT INTO enterprise_extension_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","orderId","expectedOrderUpdatedAt","requestFingerprint","previewFingerprint",request,preview,basis,reason,"expiresAt") VALUES (${context.tenantId}, ${id}, ${order.membershipSnapshot.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${order.id}, ${order.updatedAt}, ${fingerprint}, ${requestFingerprint(prepared.priced)}, CAST(${JSON.stringify(extension)} AS JSONB), CAST(${JSON.stringify(prepared.priced)} AS JSONB), CAST(${JSON.stringify(basis)} AS JSONB), ${input.reason.trim()}, ${expiresAt})`;
+      await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_extension_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","orderId","expectedOrderUpdatedAt","requestFingerprint","previewFingerprint",request,preview,basis,reason,"expiresAt") VALUES (${context.tenantId}, ${id}, ${order.membershipSnapshot.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${order.id}, ${order.updatedAt}, ${fingerprint}, ${requestFingerprint(prepared.priced)}, CAST(${JSON.stringify(extension)} AS JSONB), CAST(${JSON.stringify(prepared.priced)} AS JSONB), CAST(${JSON.stringify(basis)} AS JSONB), ${input.reason.trim()}, ${postgresUtc(expiresAt)})`);
       return { id, state: "pending", revision: 1, expiresAt: expiresAt.toISOString() };
     }, tx => this.commands.customer(context, tx), "shared", tx => this.core.lockOrderForUpdate(context.tenantId, input.orderId, tx));
   }
@@ -201,7 +202,7 @@ export class EnterpriseExtensionApprovalService {
           await this.current(row, context.tenantId, tx);
           const member = await tx.customerCorporateMembership.findFirst({ where: { tenantId: context.tenantId, id: reviewer.membershipId }, select: { updatedAt: true } });
           if (!member) throw new ForbiddenException("当前审批人关系不可用");
-          await tx.$executeRaw`UPDATE enterprise_extension_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${member.updatedAt} WHERE "tenantId"=${context.tenantId} AND id=${id}`;
+          await tx.$executeRaw(prismaRuntime.sql`UPDATE enterprise_extension_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${postgresUtc(member.updatedAt)} WHERE "tenantId"=${context.tenantId} AND id=${id}`);
         }
       }
       const state = input.decision === "approve" ? "approved" : input.decision === "reject" ? "rejected" : "withdrawn";

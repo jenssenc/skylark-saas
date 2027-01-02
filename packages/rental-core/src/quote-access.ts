@@ -20,7 +20,9 @@ export function currentQuoteSource(tenantId: string, contacts: RentalQuoteAccess
     actor: { kind: identity.audience === 'client' ? 'customer' : 'user', id: identity.userId }, audience: identity.audience };
 }
 
-export function assertQuoteReadAccess(quote: RentalQuoteSnapshotV1, contacts: RentalQuoteAccessContext): void {
+// 列表沿原报价的完整来源、请求和服务地点逐笔验权，无需读取证件、收件人或计价明细。
+export function assertQuoteReadAccess(quote: Pick<RentalQuoteSnapshotV1, "tenantId" | "sourceSnapshot" | "request" | "serviceSnapshots">,
+  contacts: RentalQuoteAccessContext): void {
   const identity = contacts.getRequestIdentity();
   if (!identity?.userId || identity.isSaasAdmin || identity.tenantId !== quote.tenantId || !identity.workspaceId) {
     throw new ForbiddenException('报价访问身份未就绪');

@@ -59,6 +59,7 @@ export interface RentalIntegrationFoundationDependencies<Revision extends FileKn
   customerOperations: FileAccessDependencies[3];
   funding: PaymentDependencies[2] & DocumentDependencies[1] & StaffPaymentDependencies[1];
   fileAuthority: NonNullable<RentalFileStorageParticipants<Revision>["auth"]>;
+  claimMaterialEntitlement?: NonNullable<FileAccessDependencies[4]>;
   fileCleanupAuthority: NonNullable<RentalFileStorageParticipants<Revision>["cleanupAuthority"]>;
   readInspectionMedia: RentalFileStorageParticipants<Revision>["readInspectionMedia"];
   failureEvents?: NonNullable<PaymentDependencies[4]>;
@@ -148,7 +149,8 @@ export function createRentalIntegrationFoundation<Revision extends FileKnowledge
   const notifications = new TenantIntegrationRuntimeService(database, integrations);
   const email = new TenantEmailRuntimeService(integrations);
   const wechatTransport = new WechatMiniProgramAdapter();
-  const fileAccess = new RentalFileBusinessAccessService(database, input.coreFacts, input.businessFacts, input.customerOperations);
+  const fileAccess = new RentalFileBusinessAccessService(database, input.coreFacts, input.businessFacts, input.customerOperations,
+    input.claimMaterialEntitlement, integrations);
   const inspectionObjectReader = new TenantInspectionObjectReader(database, integrations);
   const files = new RentalFileStorageApplication<Revision>(database, integrations, {
     ...input.knowledge, operationLog, fileAccess, auth: input.fileAuthority, cleanupAuthority: input.fileCleanupAuthority, inspectionObjectReader,

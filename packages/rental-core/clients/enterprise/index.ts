@@ -16,6 +16,8 @@ export {
   type OriginalMemberWorkflowReference,
 } from "./original-workflow-operation";
 export { readAdministratorTransferMaterial, type TransferReviewMaterial } from "./administrator-transfer-review";
+export { readEnterpriseCycleBills } from "../recurring-rental";
+export type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "../../src/recurring-rental";
 export { enterpriseActionLabel } from "./enterprise-action-labels";
 export {
   createEnterpriseEvidenceUploadClient,

@@ -13,6 +13,12 @@ export const ACTIVE_ASSIGNMENTS = [
 ];
 export const lockedAssignment = (a: RentalAllocation) =>
   ["locked", "allocated", "picked_up"].includes(a.status);
+
+/** 预占、在租的单件按原时段扣量。检查、维护和停用须等原库存实际放行。 */
+export function isRentalCapacityStatus(status: RentalAssetStatus) {
+  return status === RentalAssetStatus.Available || status === RentalAssetStatus.Reserved || status === RentalAssetStatus.Rented;
+}
+
 export interface AssignmentOccupancy {
   orderId: string;
   assetId: string;
@@ -22,25 +28,47 @@ export interface AssignmentOccupancy {
   returnLocationId?: string;
   locationId?: string;
 }
+/** 候补尚无订单号和自己的占用，使用同一取还、周转及前后单衔接规则。 */
 export function allocationConflict(
-  order: RentalOrder,
+  order: Pick<RentalOrder, "startAt" | "endAt" | "effectiveEndAt" | "ruleSnapshot" | "fulfillmentLocationId"
+    | "returnLocationId" | "allocations"> & { id?: string },
   asset: { id: string; status: RentalAssetStatus; locationId: string },
   rows: AssignmentOccupancy[],
   clock = Date.now(),
 ): string | undefined {
-  if (
-    ![
-      RentalAssetStatus.Available,
-      RentalAssetStatus.Reserved,
-      RentalAssetStatus.Rented,
-    ].includes(asset.status)
-  )
-    return "资产停用、检查或维护中";
+  if (!isRentalCapacityStatus(asset.status)) return "资产停用、检查或维护中";
   const period = bufferedRentalPeriod(
     order.startAt,
     order.effectiveEndAt ?? order.endAt,
     order.ruleSnapshot,
   );
+  const window = checkAssignmentWindow(order, asset, rows, period);
+  if (typeof window === "string") return window;
+  if (
+    asset.status === RentalAssetStatus.Rented &&
+    (!window.previous ||
+      window.previous.status !== "picked_up" ||
+      window.previousEnd <= clock)
+  )
+    return "在租资产缺少可确认的前序归还排期";
+  if (
+    asset.status === RentalAssetStatus.Reserved &&
+    !window.assigned &&
+    !order.allocations.some(
+      (a) => a.assetId === asset.id && ACTIVE_ASSIGNMENTS.includes(a.status),
+    )
+  )
+    return "资产存在未释放的历史占用";
+  return undefined;
+}
+
+/** 装车可早于原领取准备。传入已计入缓冲的实际占用窗，复用相邻订单的两端地点裁定。 */
+export function checkAssignmentWindow(
+  order: { id?: string; fulfillmentLocationId: string; returnLocationId?: string | null },
+  asset: { id: string; locationId: string },
+  rows: AssignmentOccupancy[],
+  period: { startAt: string; endAt: string },
+) {
   const start = Date.parse(period.startAt),
     end = Date.parse(period.endAt);
   let previous: AssignmentOccupancy | undefined, next: AssignmentOccupancy | undefined;
@@ -77,22 +105,7 @@ export function allocationConflict(
     next.locationId !== (order.returnLocationId ?? order.fulfillmentLocationId)
   )
     return "本单归还地点会影响后续订单交付，须先处理后单";
-  if (
-    asset.status === RentalAssetStatus.Rented &&
-    (!previous ||
-      previous.status !== "picked_up" ||
-      previousEnd <= clock)
-  )
-    return "在租资产缺少可确认的前序归还排期";
-  if (
-    asset.status === RentalAssetStatus.Reserved &&
-    !assigned &&
-    !order.allocations.some(
-      (a) => a.assetId === asset.id && ACTIVE_ASSIGNMENTS.includes(a.status),
-    )
-  )
-    return "资产存在未释放的历史占用";
-  return undefined;
+  return { previous, previousEnd, assigned };
 }
 
 export function allocationComplete(order: RentalOrder, lockedOnly = false) {

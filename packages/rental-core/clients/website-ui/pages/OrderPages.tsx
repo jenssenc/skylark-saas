@@ -1,17 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
-  safeDocumentHref,
+  RENTAL_FULFILLMENT_MODES,
   type ClientOrderView,
-  type ClientPaymentIntentResponse,
+  type MyOrderIndex,
 } from "@rental-os/shared";
 import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
 import { MemberLayout } from "../components/MemberLayout";
+import { orderLoginPath, orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
+import { validId } from "../waitlist/entry";
+import { OrderProgress } from "../waitlist/OrderProgress";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
+import { OrderPayment } from "./OrderPayment";
+import { allocationStatusLabel, orderStatusLabel } from "../i18n";
+import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { useAuth } from "../AuthContext";
-import { sessionApi } from "../data/authClient";
+import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { siteRepository } from "../data/siteRepository";
 import { knownMoney } from "../data/money";
 import { Img } from "../components/Img";
@@ -19,6 +25,9 @@ import { customerOrderFacts } from "../features/ai-native/customer-order-facts";
 import { ClientTaskWorkbench } from "../features/ai-native/ClientTaskWorkbench";
 import { EnterpriseExtensionApproval } from "../components/EnterpriseExtensionApproval";
 import { EnterpriseExchangeProgress } from "../components/EnterpriseExchangeProgress";
+import { ClaimMaterials } from "../components/ClaimMaterials";
+import { OrderFees } from "../components/OrderFees";
+import { OrderDispatchProgress } from "../components/OrderDispatchProgress";
 import { EnterpriseExchangeRequest } from "../components/EnterpriseExchangeRequest";
 import { ClientRegisteredEntryActions } from "../features/ai-native/ClientRegisteredEntryActions";
 
@@ -30,40 +39,6 @@ const date = (value: unknown) => {
   return value.slice(0, 16).replace("T", " ") + zone;
 };
 
-const statusKeys = {
-  draft: "orderStatus_draft",
-  reserved: "orderStatus_reserved",
-  pickup_overdue: "orderStatus_pickup_overdue",
-  ready_for_pickup: "orderStatus_ready_for_pickup",
-  renting: "orderStatus_renting",
-  return_inspection: "orderStatus_return_inspection",
-  settling: "orderStatus_settling",
-  completed: "orderStatus_completed",
-  cancelled: "orderStatus_cancelled",
-  no_show: "orderStatus_no_show",
-} as const;
-
-function statusLabel(
-  status: string,
-  translate: ReturnType<typeof useSite>["t"],
-) {
-  return Object.hasOwn(statusKeys, status)
-    ? translate(statusKeys[status as keyof typeof statusKeys])
-    : status;
-}
-
-interface OrderSummary {
-  orderId?: string;
-  id?: string;
-  orderNo?: string;
-  workspaceName?: string;
-  startAt?: string;
-  endAt?: string;
-  finalPayableAmount?: number;
-  currency?: string;
-  status?: string;
-}
-
 /** 本人订单来自原会话接口，本地演示记录按租户分隔。 */
 export function OrdersPage() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
@@ -71,41 +46,58 @@ export function OrdersPage() {
   const { isAuthenticated, session, currentWorkspace } = useAuth();
   const remote = isRemote && isAuthenticated;
   const en = language === "en";
-  const [rows, setRows] = useState<OrderSummary[]>([]);
+  const navigate = useNavigate();
+  const transfer = usePersonalWorkspaceSwitch();
+  const [rows, setRows] = useState<MyOrderIndex[]>([]);
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState("");
-  const identity = JSON.stringify([
-    tenantCode,
-    session?.customer.customerId,
-    currentWorkspace?.workspaceCode,
-  ]);
+  const [opening, setOpening] = useState<string>();
+  const [renew, setRenew] = useState(false);
+  // 等宿主完成会话桥接。相同会员退出再登录也要重新读取本人索引。
+  const [ready, setReady] = useState(false);
+  useEffect(() => { setReady(true); }, []);
+  const captured = ready && remote ? captureCustomerHostSession() : null;
+  const principal = captured && captured.tenantCode === tenantCode && captured.customerId === session?.customer.customerId
+    && captured.workspaceCode === currentWorkspace?.workspaceCode ? captured : null;
+  const identity = principal?.identity;
   const [rowsOwner, setRowsOwner] = useState(identity);
   useEffect(() => {
     setPage(1);
     setSearch("");
+    setOpening(undefined);
   }, [identity]);
   useEffect(() => {
     let cancelled = false;
     setRows([]);
+    setTotal(0);
     setError("");
     setRowsOwner(identity);
+    setRenew(false);
     if (!remote) {
       setLoading(false);
       return;
     }
     setLoading(true);
+    if (!ready) return;
+    if (!principal?.current()) {
+      setRenew(true);
+      setError(t("loadFailed"));
+      setLoading(false);
+      return;
+    }
     sessionApi
       .myOrders({ page, pageSize: 20 })
       .then((response) => {
-        if (cancelled) return;
+        if (cancelled || !principal.current()) return;
         if (
-          !Array.isArray(response.items) ||
+          !Array.isArray(response.items) || response.items.length > 20 ||
+          response.page !== page || response.pageSize !== 20 || !Number.isSafeInteger(response.total) || response.total < response.items.length ||
           response.items.some(
-            (item) => typeof (item.orderId ?? item.id) !== "string",
+            (item: MyOrderIndex) => !item || !validId(item.orderId) || item.tenantCode !== tenantCode || !validId(item.workspaceCode),
           )
         )
           throw new Error(t("loadFailed"));
@@ -113,8 +105,10 @@ export function OrdersPage() {
         setTotal(response.total);
       })
       .catch((e) => {
-        if (!cancelled)
+        if (!cancelled && principal.current()) {
+          setRenew(e instanceof AuthError && e.status === 401);
           setError(e instanceof Error ? e.message : t("loadFailed"));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -122,20 +116,22 @@ export function OrdersPage() {
     return () => {
       cancelled = true;
     };
-  }, [remote, identity, page, revision, t]);
+  }, [ready, remote, identity, page, revision, t]);
 
-  const records = remote
-    ? (rowsOwner === identity ? rows : []).map((order) => ({
-        id: order.orderId ?? order.id!,
-        title: order.orderNo || order.orderId || order.id || "",
+  const records = isRemote
+    ? (rowsOwner === identity && principal?.current() ? rows : []).map((order) => ({
+        id: order.orderId,
+        workspaceCode: order.workspaceCode,
+        title: order.orderNo || order.orderId,
+        product: order.itemSummary?.firstItemName,
         cover: "",
-        subtitle: order.workspaceName || "",
+        subtitle: order.workspaceName || order.workspaceCode,
         start: order.startAt,
-        end: order.endAt,
+        end: order.effectiveEndAt ?? order.endAt,
         amount: order.finalPayableAmount,
         currency: order.currency,
         status: order.status
-          ? statusLabel(order.status, t)
+          ? orderStatusLabel(order.status, t)
           : en
             ? "Status unavailable"
             : "状态待核对",
@@ -151,7 +147,9 @@ export function OrdersPage() {
           : current?.name || order.productId;
         return {
           id: order.id,
+          workspaceCode: undefined,
           title,
+          product: undefined,
           cover:
             snapshot?.cover || current?.cover || "/media/image-unavailable.svg",
           subtitle: order.id,
@@ -163,17 +161,28 @@ export function OrdersPage() {
         };
       });
   const filtered = records.filter((order) =>
-    `${order.title} ${order.subtitle} ${order.id}`
+    [order.title, order.subtitle, order.product, order.id, order.workspaceCode].join(" ")
       .toLocaleLowerCase()
       .includes(search.trim().toLocaleLowerCase()),
   );
+  const orderLink = (order: (typeof records)[number]) => {
+    const to = href(orderPath(order.id, order.workspaceCode));
+    const onClick = async (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!remote || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (transfer.switching || !rowsOwner || rowsOwner !== identity || !order.workspaceCode) return;
+      setOpening(to);
+      if (await transfer.enter(order.workspaceCode, rowsOwner)) navigate(to);
+    };
+    return { to, onClick, "aria-disabled": transfer.switching };
+  };
 
   return (
     <MemberLayout
       active="orders"
       title={t("orders")}
       description={
-        remote ? t("myRentalsRemoteDesc") : t("myRentalsDescription")
+        isRemote ? t("myRentalsRemoteDesc") : t("myRentalsDescription")
       }
     >
       {isRemote && !isAuthenticated ? (
@@ -196,6 +205,8 @@ export function OrdersPage() {
           >
             {en ? "Reload orders" : "重新加载订单"}
           </button>
+          {renew && <Link className="button button-dark" to={href(orderLoginPath(undefined, undefined, true))}>
+            {en ? "Sign in again" : "重新登录"}</Link>}
         </PageState>
       ) : (
         <>
@@ -215,7 +226,8 @@ export function OrdersPage() {
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder={
-                  en ? "Booking number or product" : "输入预约编号或商品名称"
+                  remote ? (en ? "Order number, service or product" : "输入订单编号、服务或商品名称")
+                    : (en ? "Booking number or product" : "输入预约编号或商品名称")
                 }
               />
             </label>
@@ -223,10 +235,11 @@ export function OrdersPage() {
               {filtered.length} {en ? "record(s)" : "条记录"}
             </span>
           </div>
+          {transfer.switching && <p role="status">{en ? "Switching service…" : "正在切换服务…"}</p>}
           {filtered.length ? (
-            <div className="reservation-list">
+            <div className="reservation-list" aria-busy={transfer.switching}>
               {filtered.map((order) => (
-                <article className="reservation-card" key={order.id}>
+                <article className="reservation-card" key={JSON.stringify([order.workspaceCode, order.id])}>
                   <div className="reservation-card-top">
                     <span>{order.subtitle}</span>
                     <span className="quiet-tag">{order.status}</span>
@@ -241,12 +254,11 @@ export function OrdersPage() {
                     )}
                     <div>
                       <h2>
-                        <Link
-                          to={href("/orders/" + encodeURIComponent(order.id))}
-                        >
+                        <Link {...orderLink(order)}>
                           {order.title}
                         </Link>
                       </h2>
+                      {order.product && <p>{order.product}</p>}
                       <p>
                         <Calendar aria-hidden="true" />
                         {date(order.start)} — {date(order.end)}
@@ -260,11 +272,18 @@ export function OrdersPage() {
                     </div>
                   </div>
                   <div className="reservation-card-actions">
+                    {order.workspaceCode && transfer.error && opening === href(orderPath(order.id, order.workspaceCode)) && <>
+                      <p role="alert">{transfer.error}</p>
+                      {!transfer.switching && <Link className="button button-outline" to={href(orderLoginPath(order.id, order.workspaceCode, true))}>
+                        {en ? "Sign in again and return" : "重新登录并返回原单"}
+                      </Link>}
+                    </>}
                     <Link
                       className="button button-outline"
-                      to={href("/orders/" + encodeURIComponent(order.id))}
+                      {...orderLink(order)}
                     >
-                      {t("details")}
+                      {order.workspaceCode && order.workspaceCode !== currentWorkspace?.workspaceCode && !transfer.serviceName(order.workspaceCode)
+                        ? (en ? "Refresh services and view details" : "刷新服务列表并查看详情") : t("details")}
                     </Link>
                   </div>
                 </article>
@@ -311,7 +330,7 @@ export function OrdersPage() {
               <button
                 className="button button-outline"
                 type="button"
-                disabled={page === 1}
+                disabled={transfer.switching || page === 1}
                 onClick={() => {
                   setPage(page - 1);
                   setSearch("");
@@ -325,7 +344,7 @@ export function OrdersPage() {
               <button
                 className="button button-outline"
                 type="button"
-                disabled={page * 20 >= total}
+                disabled={transfer.switching || page * 20 >= total}
                 onClick={() => {
                   setPage(page + 1);
                   setSearch("");
@@ -341,12 +360,63 @@ export function OrdersPage() {
   );
 }
 
+function OrderSource({ orderId, workspaceCode, order }: { orderId: string; workspaceCode: string; order: ClientOrderView }) {
+  const { href, language } = useSite();
+  const en = language === "en";
+  const [value, setValue] = useState<Awaited<ReturnType<typeof waitlistApi.orderSource>>>();
+  const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
+  const version = useRef(0);
+  useEffect(() => () => { version.current++; }, []);
+  const check = async () => {
+    const owner = captureCustomerHostSession();
+    if (busy || !owner?.current() || owner.workspaceCode !== workspaceCode) return;
+    const request = ++version.current;
+    setValue(undefined); setBusy(true); setFailed(false);
+    try {
+      const source = await waitlistApi.orderSource(orderId);
+      if (version.current !== request || !owner.current()) return;
+      if (source.orderId !== orderId || !Number.isFinite(Date.parse(source.observedAt)) ||
+        !(source.source === "instant" || source.source === "intent" && source.revision > 0 && validId(source.intentId)))
+        throw new Error("Order source unavailable");
+      setValue(source);
+    } catch {
+      if (version.current === request && owner.current()) setFailed(true);
+    } finally { if (version.current === request) setBusy(false); }
+  };
+  return <div>
+    <button type="button" className="button button-outline" disabled={busy} onClick={check}>{en ? "Check booking source" : "核对找货来源"}</button>
+    {failed && <p role="status">{en ? "No source could be verified." : "暂未查到可核对的找货来源。"}</p>}
+    {value && <p role="status">{value.source === "intent" ?
+      <Link to={href("/account?" + new URLSearchParams({ section: "waitlist", intentId: value.intentId, service: workspaceCode, fromOrder: orderId }))}>
+        {en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
+      : (en ? "Instant search" : "当次找货")} · {en ? value.kind : ({ original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" })[value.kind]} · {date(value.observedAt)}</p>}
+    {value && <OrderProgress source={value} order={order} at={date} />}
+    {order.status === "cancelled" && value?.source === "instant" && value.selection?.source === "instant"
+      && value.selection.stage === "consumed" && value.selection.orderId === orderId && !value.selection.associationPending && <Link className="button button-outline"
+        to={href("/account?" + new URLSearchParams({ section: "waitlist", view: "again", fromOrder: orderId, service: workspaceCode }))}>
+      {en ? "Find the originally requested items again" : "按原始清单重新找货"}
+    </Link>}
+  </div>;
+}
+
 /** 费用与状态读取原订单，支付由原幂等意图入口执行。 */
 export function OrderDetailPage() {
+  const { isRemote } = useSite();
+  const { isAuthenticated } = useAuth();
+  const [ready, setReady] = useState(false);
+  useEffect(() => { setReady(true); }, []);
+  if (!isRemote || !isAuthenticated) return <OrderDetail />;
+  if (!ready) return null;
+  return <PersonalWorkspace><OrderDetail /></PersonalWorkspace>;
+}
+
+function OrderDetail() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
     useSite();
   const { isAuthenticated, session, currentWorkspace } = useAuth();
   const { orderId } = useParams();
+  const [params] = useSearchParams();
+  const service = params.get("service");
   const remote = isRemote && isAuthenticated;
   const en = language === "en";
   const [revision, setRevision] = useState(0);
@@ -356,6 +426,7 @@ export function OrderDetailPage() {
       remote,
       tenantCode,
       orderId,
+      service,
       session,
       currentWorkspace?.workspaceCode,
       revision,
@@ -366,55 +437,50 @@ export function OrderDetailPage() {
   const [record, setRecord] = useState<{
     owner: object;
     order: ClientOrderView;
+    current(): boolean;
   } | null>(null);
-  const order = record?.owner === owner ? record.order : null;
+  const order = record?.owner === owner && record.current() ? record.order : null;
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
-  const [methods, setMethods] = useState<string[]>([]);
-  const [payNote, setPayNote] = useState("");
-  const [payError, setPayError] = useState(false);
-  const [payUrl, setPayUrl] = useState("");
-  const [paying, setPaying] = useState(false);
-  const paymentBusy = useRef(false);
+  const [renew, setRenew] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setRecord(null);
-    setMethods([]);
-    setPayNote("");
-    setPayUrl("");
-    setPayError(false);
+    setRenew(false);
     setError("");
-    setPaying(false);
     if (!remote || !orderId) {
       setLoading(false);
       return;
     }
     setLoading(true);
-    Promise.all([
-      sessionApi.order(orderId),
-      sessionApi.paymentCapabilities().catch(() => null),
-    ])
-      .then(([value, caps]) => {
+    const principal = captureCustomerHostSession();
+    const current = () => !cancelled && currentOwner.current === owner && (session?.customer.customerType === "personal"
+      ? !!principal?.current() && principal.tenantCode === tenantCode && principal.customerId === session.customer.customerId
+        && principal.workspaceCode === currentWorkspace?.workspaceCode && (!service || principal.workspaceCode === service)
+      : !service);
+    if (!current()) {
+      setRenew(true);
+      setError(t("loadFailed"));
+      setLoading(false);
+      return;
+    }
+    sessionApi.order(orderId)
+      .then(value => {
         if (cancelled) return;
         if (
-          value.id !== orderId ||
+          !current() || value.id !== orderId ||
           !Array.isArray(value.lines) ||
           !Array.isArray(value.chargeLines)
         )
           throw new Error(t("loadFailed"));
-        setRecord({ owner, order: value as unknown as ClientOrderView });
-        if (caps?.realPaymentEnabled === true && Array.isArray(caps.methods)) {
-          setMethods(
-            caps.methods.filter(
-              (method) => method === "alipay" || method === "wechat_pay",
-            ),
-          );
-        }
+        setRecord({ owner, order: value as unknown as ClientOrderView, current });
       })
       .catch((e) => {
-        if (!cancelled)
+        if (!cancelled && currentOwner.current === owner) {
+          setRenew(e instanceof AuthError && e.status === 401);
           setError(e instanceof Error ? e.message : t("loadFailed"));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -424,43 +490,6 @@ export function OrderDetailPage() {
     };
   }, [owner, t]);
 
-  async function pay(method: string) {
-    if (!orderId || !order || paymentBusy.current || !methods.includes(method))
-      return;
-    const operationOwner = owner;
-    paymentBusy.current = true;
-    setPaying(true);
-    setPayNote("");
-    setPayUrl("");
-    setPayError(false);
-    try {
-      const result = await sessionApi.createPaymentIntent(
-        orderId,
-        { instrument: "rental", method },
-        `pay-${orderId}-${method}`,
-      );
-      if (currentOwner.current !== operationOwner) return;
-      const intent = result as ClientPaymentIntentResponse;
-      if (!intent.intentId || intent.instrument !== "rental")
-        throw new Error(t("paymentFailed"));
-      const url = intent.checkoutUrl;
-      if (
-        typeof url === "string" &&
-        safeDocumentHref(url) &&
-        (/^https?:\/\//i.test(url) || /^\/(?!\/)/.test(url))
-      )
-        setPayUrl(url);
-      setPayNote(intent.message || t("paymentCreated"));
-    } catch (e) {
-      if (currentOwner.current === operationOwner) {
-        setPayError(true);
-        setPayNote(e instanceof Error ? e.message : t("paymentFailed"));
-      }
-    } finally {
-      paymentBusy.current = false;
-      if (currentOwner.current === operationOwner) setPaying(false);
-    }
-  }
 
   const demo = !isRemote
     ? siteRepository.getOrders(tenant).find((item) => item.id === orderId)
@@ -482,6 +511,20 @@ export function OrderDetailPage() {
     snapshot?.cover || currentProduct?.cover || "/media/image-unavailable.svg";
   const currency = remote ? order?.currency : (demo?.currency ?? "CNY");
   const facts = order ? customerOrderFacts(order, orderId ?? "") : null;
+  const mode = RENTAL_FULFILLMENT_MODES.find(value => value === order?.fulfillmentMode);
+  const localDelivery = mode === "delivery" || mode === "onsite_delivery";
+  const shipped = mode === "carrier_shipping";
+  const orderLines = new Map(order?.lines.map(line => [line.id, line]) ?? []);
+  const allocations = order?.allocations;
+  const verifiedAllocations = Array.isArray(allocations)
+    && new Set(allocations.map(row => row.id)).size === allocations.length
+    && allocations.every(row => row.id && orderLines.has(row.orderLineId) && Number.isSafeInteger(row.quantity) && row.quantity > 0);
+  // 同一担保要求可能同时投影为费用行和订单汇总。只合并同类型、同金额的单行，保留多笔或有差异的原始明细。
+  const charges = order?.chargeLines.filter(line => {
+    if (line.type !== "deposit" && line.type !== "preauthorization") return true;
+    const summary = line.type === "deposit" ? order.depositAmount : order.preAuthAmount;
+    return !Number.isFinite(summary) || line.amount !== summary || order.chargeLines.filter(item => item.type === line.type).length !== 1;
+  }) ?? [];
   const title = isRemote
     ? order?.orderNo || (en ? "Rental details" : "订单详情")
     : demo
@@ -507,9 +550,7 @@ export function OrderDetailPage() {
         <PageState heading="h1" icon={<Receipt />} title={t("loginRequired")}>
           <Link
             className="button button-dark"
-            to={href(
-              "/login?redirect=" + encodeURIComponent("/orders/" + orderId),
-            )}
+            to={href(orderLoginPath(orderId ?? "", service ?? undefined))}
           >
             {t("loginCta")}
           </Link>
@@ -530,14 +571,20 @@ export function OrderDetailPage() {
           >
             {en ? "Reload order" : "重新加载订单"}
           </button>
+          {renew && <Link className="button button-dark" to={href(orderLoginPath(orderId, service ?? currentWorkspace?.workspaceCode, true))}>
+            {en ? "Sign in again and return" : "重新登录并返回原单"}</Link>}
+          <Link className="button button-outline" to={href("/orders")}>{en ? "Back to my orders" : "返回我的订单"}</Link>
         </PageState>
       ) : remote ? (
         order && (
           <>
             <PageHeading
               title={title}
-              description={statusLabel(order.status, t)}
+              description={[currentWorkspace?.workspaceName, orderStatusLabel(order.status, t)].filter(Boolean).join(" · ")}
             />
+            {orderId && order.id === orderId && session?.customer.customerType === "personal" && currentWorkspace?.workspaceCode &&
+              <OrderSource key={JSON.stringify([tenantCode, currentWorkspace.workspaceCode, session.customer.customerId, orderId, revision])}
+                orderId={orderId} workspaceCode={currentWorkspace.workspaceCode} order={order} />}
             {remote &&
               orderId &&
               session?.customer.customerType === "personal" && (
@@ -598,13 +645,17 @@ export function OrderDetailPage() {
                   </h2>
                   <dl className="spec-list">
                     <div>
-                      <dt>{t("startDate")}</dt>
+                      <dt>{shipped ? (en ? "Scheduled delivery" : "原约定签收") : t("startDate")}</dt>
                       <dd>{date(order.startAt)}</dd>
                     </div>
                     <div>
-                      <dt>{t("endDate")}</dt>
-                      <dd>{date(order.effectiveEndAt || order.endAt)}</dd>
+                      <dt>{shipped ? (en ? "Original return deadline" : "原约定交寄") : t("endDate")}</dt>
+                      <dd>{date(order.endAt)}</dd>
                     </div>
+                    {order.effectiveEndAt && order.effectiveEndAt !== order.endAt && <div>
+                      <dt>{shipped ? (en ? "Return shipment due" : "约定交寄期限") : (en ? "Current agreed return" : "现约定归还")}</dt>
+                      <dd>{date(order.effectiveEndAt)}</dd>
+                    </div>}
                   </dl>
                 </section>
                 <section className="order-section">
@@ -615,15 +666,15 @@ export function OrderDetailPage() {
                   <dl className="spec-list">
                     <div>
                       <dt>{en ? "Fulfillment" : "履约方式"}</dt>
-                      <dd>{order.fulfillmentMode || "—"}</dd>
+                      <dd>{mode ? originalBookingModeLabel(mode, en) : en ? "Pending verification" : "待核实"}</dd>
                     </div>
                     <div>
-                      <dt>{en ? "Pickup store" : "取货门店"}</dt>
+                      <dt>{localDelivery || shipped ? (en ? "Fulfillment location" : "履约地点") : (en ? "Pickup location" : "领取地点")}</dt>
                       <dd>{order.fulfillmentLocationName || "—"}</dd>
                     </div>
                     {order.returnLocationName && (
                       <div>
-                        <dt>{en ? "Return store" : "归还门店"}</dt>
+                        <dt>{en ? "Return location" : "归还地点"}</dt>
                         <dd>{order.returnLocationName}</dd>
                       </div>
                     )}
@@ -646,7 +697,34 @@ export function OrderDetailPage() {
                       </div>
                     )}
                   </dl>
+                  {localDelivery && <p>{en
+                    ? "Check handover times with the merchant. Each collection is recorded by quantity and checked again at the warehouse."
+                    : "请与商户核对上门时段。交回时逐批核对物品和数量，回仓后由商户验收。"}</p>}
+                  {shipped && <p>{en
+                    ? "Rental starts at verified delivery and ends at the carrier’s confirmed return pickup. Keep the pickup receipt for the warehouse check."
+                    : "租期按核实的签收时间起算，按退回时承运商的揽收凭证止租。请保留凭证，寄回物品仍须仓库验收。"}</p>}
                 </section>
+                <section className="order-section">
+                  <h2><Receipt aria-hidden="true" />{en ? "Fulfillment records" : "原单履约记录"}</h2>
+                  {verifiedAllocations && allocations.length > 0 ? <dl className="spec-list">
+                    {allocations.map(row => <div key={row.id}>
+                      <dt>{orderLines.get(row.orderLineId)!.itemGroupName} × {row.quantity}</dt>
+                      <dd>{allocationStatusLabel(row.status, language)}{row.assetNo && " · " + row.assetNo}</dd>
+                    </div>)}
+                  </dl> : <p>{verifiedAllocations
+                    ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
+                    : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
+                  {(localDelivery || shipped) && <p>{en
+                    ? "Check each batch against the quantities in its original allocations. Actual returns, warehouse receipt, inspection and stock availability follow their own records."
+                    : "各批按原分配数量核对。实际交回、仓库实收、检查及库存恢复沿各自原记录确认。"}</p>}
+                  {!shipped && <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>}
+                </section>
+                {record && session?.customer.customerType === "personal" && <OrderFees key={"fees" + businessIdentity + revision}
+                  orderId={order.id} currency={order.currency} scope={businessIdentity} current={record.current} en={en}
+                  canRespond={currentWorkspace?.membershipStatus === "active"} />}
+                {record && session?.customer.customerType === "personal" && <ClaimMaterials key={businessIdentity} orderId={order.id} current={record.current} en={en} />}
+                {record && session?.customer.customerType === "personal" && <OrderDispatchProgress key={"dispatch" + businessIdentity}
+                  orderId={order.id} current={record.current} en={en} shipped={shipped} />}
                 {facts && (
                   <details className="original-order-facts">
                     <summary>
@@ -692,8 +770,8 @@ export function OrderDetailPage() {
                   {t("payable")}
                 </h2>
                 <dl>
-                  {order.chargeLines.length ? (
-                    order.chargeLines.map((charge, index) => (
+                  {charges.length ? (
+                    charges.map((charge, index) => (
                       <div key={index}>
                         <dt>{charge.name || charge.type}</dt>
                         <dd>{knownMoney(charge.amount, currency) ?? "—"}</dd>
@@ -720,53 +798,9 @@ export function OrderDetailPage() {
                     </dd>
                   </div>
                 </dl>
-                <h3>{t("payTitle")}</h3>
-                {methods.length ? (
-                  <div className="payment-actions">
-                    {methods.map((method) => (
-                      <button
-                        key={method}
-                        type="button"
-                        className="button button-dark"
-                        disabled={paying}
-                        onClick={() => {
-                          void pay(method);
-                        }}
-                      >
-                        {method === "alipay" ? t("payAlipay") : t("payWechat")}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p>{t("payUnavailable")}</p>
-                )}
-                {payNote && (
-                  <p
-                    className={payError ? "form-error" : "field-note"}
-                    role={payError ? "alert" : "status"}
-                  >
-                    {payNote}
-                  </p>
-                )}
-                {payUrl && (
-                  <a
-                    className="button button-dark button-block"
-                    href={payUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {t("payGo")}
-                  </a>
-                )}
-                <button
-                  type="button"
-                  className="text-button"
-                  disabled={paying}
-                  onClick={() => setRevision(revision + 1)}
-                >
-                  {en ? "Refresh original order" : "刷新原订单状态"}
-                </button>
-                <p>{t("paySettleNote")}</p>
+                {record && <OrderPayment key={businessIdentity + ":" + revision} scope={businessIdentity}
+                  order={order} current={record.current} personal={session?.customer.customerType === "personal"}
+                  reload={() => setRevision(n => n + 1)} />}
               </aside>
             </div>
             {orderId && session?.customer.customerType === "personal" && (

@@ -19,6 +19,8 @@ import { ReceiptCostPanel, type CostTarget } from "./ReceiptCostPanel";
 import { AcquisitionCostBasisPanel } from "./AcquisitionCostBasisPanel";
 import { AcquisitionEvidencePanel } from "./AcquisitionEvidencePanel";
 import { createAcquisitionRecovery } from "./asset-acquisition-operation";
+import { usePurchaseReturnOperation } from "./PurchaseReturnOperation";
+import { PurchaseReturnPanel } from "./PurchaseReturnPanel";
 const statusNames = { draft: "草稿", pending_review: "待核对", confirmed: "已确认", cancelled: "已取消" };
 const actionNames: Record<AcquisitionAction, string> = { save: "保存草稿", submit: "提交核对", return_draft: "退回补件", confirm: "确认凭证",
   cancel: "取消凭证", correct: "追加更正", link: "关联原接收", void_link: "撤销接收关联" };
@@ -26,14 +28,17 @@ type Values = { fields?: Fields; reason: string; confirmed?: boolean; lineId?: s
 type Editor = { id: string; action: AcquisitionAction; revision: number; timeZone: string; sequence: number; original?: AssetAcquisition; linkId?: string };
 export function AssetAcquisitionsPage(context: RentalCatalogPageContext) {
   const { acquisitionId = "" } = useParams<{ acquisitionId: string }>();
-  return <AcquisitionsBody key={JSON.stringify([context.scopeKey, acquisitionId])} {...context} acquisitionId={acquisitionId} />;
+  const [search] = useSearchParams();
+  return <AcquisitionsBody key={JSON.stringify([context.scopeKey, acquisitionId, search.getAll("returnClaimId")])} {...context} acquisitionId={acquisitionId} />;
 }
 function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: string }) {
   const { api, scopeKey, currentScopeKey, acquisitionId } = context, host = useCorePageHost(), { t, locale } = useLocale(), { message } = App.useApp();
   const queryClient = useQueryClient(), [search] = useSearchParams(), sourceType = search.get("sourceType") ?? undefined, sourceId = search.get("sourceId") ?? undefined;
   const [offset, setOffset] = useState(0), [sourceOffset, setSourceOffset] = useState(0), [editor, setEditor] = useState<Editor>();
   const [costTarget, setCostTarget] = useState<CostTarget>();
-  const [tab, setTab] = useState("lines"), [selectedHistory, setSelectedHistory] = useState<AcquisitionEvent>(), [form] = Form.useForm<Values>();
+  const purchase = usePurchaseReturnOperation(context);
+  const [returnId, setReturnId] = useState(search.getAll("returnClaimId").length === 1 ? search.get("returnClaimId") ?? undefined : undefined);
+  const [tab, setTab] = useState<string>(), [selectedHistory, setSelectedHistory] = useState<AcquisitionEvent>(), [form] = Form.useForm<Values>();
   const sequence = useRef(0), active = useRef(false), live = useRef({ host, scopeKey, acquisitionId }); live.current = { host, scopeKey, acquisitionId };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const canRead = () => Boolean(scopeKey && currentScopeKey() === scopeKey && live.current.scopeKey === scopeKey && live.current.acquisitionId === acquisitionId
@@ -53,23 +58,32 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   useEffect(() => { const listener = (event: StorageEvent) => { if (event.key === recovery.key || event.key === null) redraw(value => value + 1); };
     window.addEventListener("storage", listener); return () => window.removeEventListener("storage", listener); }, [recovery]);
   const operation = recovery.read(), blocked = Boolean(operation.pending || operation.blocked || operation.unavailable);
-  const list = useQuery({ queryKey: ["rental-core", "acquisitions", scopeKey, offset, sourceType, sourceId], enabled: canRead() && !acquisitionId, retry: false,
+  // 凭证、接收和实付均绑定本次打开的修订。后台轮询会中断选源和成本核验，改由进入、刷新及原命令失效触发。
+  const read = { retry: false, gcTime: 0, refetchInterval: false, refetchOnMount: "always" } as const;
+  const list = useQuery({ ...read, queryKey: ["rental-core", "acquisitions", scopeKey, offset, sourceType, sourceId], enabled: canRead() && !acquisitionId,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitions({ offset, sourceType, sourceId }, { signal }); assertRead();
       if (signal.aborted || value.offset !== offset) throw new DOMException("Aborted", "AbortError"); return value; } });
-  const detail = useQuery({ queryKey: ["rental-core", "acquisition", scopeKey, acquisitionId], enabled: canRead() && Boolean(acquisitionId), retry: false,
+  const detail = useQuery({ ...read, queryKey: ["rental-core", "acquisition", scopeKey, acquisitionId], enabled: canRead() && Boolean(acquisitionId),
+    refetchOnWindowFocus: !editor && !costTarget && tab !== "returns" && !returnId,
+    refetchOnReconnect: !editor && !costTarget && tab !== "returns" && !returnId,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisition(acquisitionId, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.record.id !== acquisitionId || value.history.some(row => row.after.id !== acquisitionId)) throw new Error(t("取得凭证与当前对象不一致")); return value; } });
-  const optionsQuery = useQuery({ queryKey: ["rental-core", "acquisition-options", scopeKey], enabled: canRead(), retry: false,
+  const optionsQuery = useQuery({ ...read, queryKey: ["rental-core", "acquisition-options", scopeKey], enabled: canRead(),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionOptions({}, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return value; } });
   const rows = canRead() && !list.isError ? list.data : undefined, data = canRead() && !detail.isError ? detail.data : undefined;
   const options = canRead() && !optionsQuery.isError ? optionsQuery.data : undefined, record = data?.record;
-  const evidence = useQuery({ queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId], enabled: canRead() && Boolean(record), retry: false,
+  const evidence = useQuery({ ...read, queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId], enabled: canRead() && Boolean(record),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionEvidence(acquisitionId, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return value; } });
   const snapshot = useRef(record); snapshot.current = detail.isFetching ? undefined : record;
   const canReadCost = () => canRead() && live.current.host.canAccess("rental", [{ resource: "asset.cost", action: "view" }]);
+  const claim = canReadCost() && search.getAll("claimId").length === 1 ? record?.links.find(row => row.id === search.get("claimId")) : undefined;
+  const canReturn = record?.status === "confirmed" && record.fields.source === "purchased" && purchase.read();
+  const canViewBasis = record?.status === "confirmed" && canReadCost();
+  const selectedTab = (tab === "returns" && !canReturn) || (tab === "costBasis" && !canViewBasis) ? "links" : tab ?? (canReturn && returnId ? "returns"
+    : claim ? claim.status === "active" && record?.status === "confirmed" ? "costBasis" : "links" : "lines");
   const listSnapshot = useRef(rows); listSnapshot.current = list.isFetching ? undefined : rows;
   const timeZone = data?.timeZone ?? rows?.timeZone ?? options?.timeZone;
   const openCost = (claimId: string, amount: number | null) => {
@@ -82,8 +96,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   const currentCostTarget = costTarget && snapshot.current === record && record && record.id === costTarget.acquisitionId
     && record.revision === costTarget.acquisitionRevision && timeZone === costTarget.timeZone ? costTarget : undefined;
   const lineId = Form.useWatch("lineId", form), line = record?.fields.lines.find(row => row.id === lineId);
-  const sources = useQuery({ queryKey: ["rental-core", "acquisition-sources", scopeKey, line?.itemGroupId, line?.locationId, sourceOffset],
-    enabled: canRead() && editor?.action === "link" && Boolean(line), retry: false,
+  const sources = useQuery({ ...read, queryKey: ["rental-core", "acquisition-sources", scopeKey, line?.itemGroupId, line?.locationId, sourceOffset],
+    enabled: canRead() && editor?.action === "link" && Boolean(line),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionOptions({ itemGroupId: line!.itemGroupId, locationId: line!.locationId, sourceOffset }, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.sources.some(row => row.itemGroupId !== line!.itemGroupId || row.locationId !== line!.locationId)) throw new Error(t("原接收来源与当前行不一致")); return value; } });
@@ -99,9 +113,13 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
     live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target));
   };
   const refresh = async () => {
-    assertRead(); const results = await Promise.allSettled([(acquisitionId ? detail : list).refetch({ throwOnError: true }), optionsQuery.refetch({ throwOnError: true }),
-      ...["acquisitions", "acquisition", "acquisition-options", "acquisition-sources"].map(key => queryClient.invalidateQueries({ queryKey: ["rental-core", key],
-        predicate: query => query.queryKey.includes(scopeKey), refetchType: "none" }))]);
+    assertRead();
+    const results = await Promise.allSettled([
+      (acquisitionId ? detail : list).refetch({ throwOnError: true }), optionsQuery.refetch({ throwOnError: true }),
+      ...["acquisitions", "acquisition", "acquisition-options", "acquisition-sources"].map(key => queryClient.invalidateQueries({
+        queryKey: ["rental-core", key, scopeKey], refetchType: "none" })),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId] })
+    ]);
     assertRead(); const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected"); if (failure) throw failure.reason;
   };
   const open = (action: AcquisitionAction, linkId?: string) => {
@@ -173,6 +191,7 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
       {operation.pending && <Alert type="warning" showIcon title={t("请先核对取得凭证原操作")} description={t("未知结果不会自动重发。关闭或刷新页面后仍须核对原操作。")}
         action={<ActionButton label={t("核对原操作")} onAction={async () => { const result = await recovery.recover(); assertRead();
           if (result.status === "rejected") message.warning(t(result.message)); else setEditor(undefined); await refresh(); if (result.status === "committed" && result.id !== acquisitionId) navigate(result.id); }} />} />}
+      {purchase.recovery}
       {optionsQuery.isError && <Alert type="error" title={t("取得凭证选项读取失败，请刷新重试")} />}
       {!acquisitionId ? <QueryState loading={list.isLoading} error={list.error} onRetry={refresh}>
         {rows && <ListSection title={t("取得凭证")}>
@@ -195,9 +214,10 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
             if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) return;
             live.current.host.navigate(`${resolveCorePageLocation(live.current.host.pages, target)}?${new URLSearchParams({ acquisitionId: record.id })}`);
           }}>{t("查看或登记经营批次")}</Button>}
-          <Tabs className="uxd-section-tabs" activeKey={tab} onChange={setTab} items={[
+          {/* 退回与成本在切换后才取得原始行。按内容撑开页签，以免后方的附件区覆盖异步表格。 */}
+          <Tabs className="uxd-section-tabs" aria-label={t("取得凭证详情")} destroyOnHidden={false} activeKey={selectedTab} onChange={setTab} items={[
             { key: "lines", label: t("凭证行"), children: lineTable(record) },
-            { key: "links", label: t("原接收关联"), children: <Table rowKey="id" dataSource={record.links} pagination={{ pageSize: 10 }} columns={[
+            { key: "links", label: t("原接收关联"), children: <Table rowKey="id" dataSource={record.links} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
               { title: t("原接收来源"), render: (_value, row) => row.source.assetNo ?? row.source.label },
               { title: t("来源口径"), render: (_value, row) => t(row.source.scopeBasis === "current_asset" ? "原单件登记；型号地点为关联时范围" : "原数量接收流水") },
               { title: t("原接收时间"), render: (_value, row) => format(row.source.recordedAt) }, { title: t("原实收数量"), render: (_value, row) => row.source.quantity },
@@ -205,12 +225,22 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
               { title: t("原来源标识"), render: (_value, row) => row.source.id },
               { title: t("实收取得成本"), render: (_value, row) => row.status === "voided" && canReadCost() &&
                 <Button disabled={detail.isFetching} onClick={() => openCost(row.id, null)}>{t("查看详情")}</Button> },
-              { title: t("操作"), render: (_value, row) => row.status === "active" && canWrite("void_link") && <Button disabled={blocked || detail.isFetching} onClick={() => {
-                assertRead(); if (snapshot.current?.links.includes(row)) open("void_link", row.id); }}>{t("撤销接收关联")}</Button> }
+              { title: t("操作"), render: (_value, row) => row.status === "active" && <>
+                {canReturn && <Button disabled={detail.isFetching} onClick={() => {
+                  assertRead();
+                  if (!snapshot.current?.links.includes(row) || !purchase.read()) return;
+                  setReturnId(row.id);
+                  setTab("returns");
+                }}>{t("采购退回")}</Button>}
+                {canWrite("void_link") && <Button disabled={blocked || detail.isFetching} onClick={() => {
+                  assertRead(); if (snapshot.current?.links.includes(row)) open("void_link", row.id); }}>{t("撤销接收关联")}</Button>}
+              </> }
             ]} /> },
-            ...(record.status === "confirmed" && canReadCost() ? [{
-              key: "costBasis", label: t("取得成本依据"), children: tab === "costBasis" && !detail.isFetching &&
-                <AcquisitionCostBasisPanel key={record.revision} record={record} api={api} scopeKey={scopeKey} formatTime={format} openCost={openCost}
+            ...(canReturn ? [{ key: "returns", label: t("采购退回"), children: selectedTab === "returns" && !detail.isFetching &&
+              <PurchaseReturnPanel key={record.revision} context={context} work={purchase} record={record} initialId={returnId} /> }] : []),
+            ...(canViewBasis ? [{
+              key: "costBasis", label: t("取得成本依据"), children: selectedTab === "costBasis" && !detail.isFetching &&
+                <AcquisitionCostBasisPanel key={record.revision} record={record} claimId={claim?.id} api={api} scopeKey={scopeKey} formatTime={format} openCost={openCost}
                   assertCurrent={() => {
                     assertRead();
                     if (!canReadCost() || snapshot.current !== record) throw new DOMException(t("取得成本依据与当前修订不一致"), "AbortError");
@@ -239,7 +269,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
       </RecordDetailStack>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={editor ? t(actionNames[editor.action]) : ""} onClose={() => edit.dismiss(() => setEditor(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       <Form form={form} layout="vertical" {...edit.formProps} disabled={edit.busy || blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching}>
         {editor && ["save", "correct"].includes(editor.action) && options && <AcquisitionFields options={options} original={editor.original} evidence={!evidence.isError ? evidence.data : undefined} evidenceUnavailable={evidence.isFetching || evidence.isError} />}
         {editor?.action === "link" && <>

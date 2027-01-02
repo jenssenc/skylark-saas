@@ -18,8 +18,21 @@
     <view class="section order-heading">
       <view class="row row--between"><view class="title">#{{orderNo}}</view><status-tag label="{{status}}" tone="{{tone}}" small="{{true}}"></status-tag></view>
       <view class="order-heading__meta">下单时间：{{createdAt}}<text class="link small" bindtap="onCopy">复制订单号</text></view>
+      <view wx:if="{{cancellation}}" class="small mt-8">{{cancellation}}</view>
+      <button wx:for="{{dispatchLinks}}" wx:key="site" class="btn btn--secondary mt-12" data-site="{{item.site}}" bindtap="onDispatch">{{item.name}}</button>
+      <view wx:if="{{dispatchLabel}}" class="mt-12">
+        <view class="small">本页列出整单物品，请回到任务按本站分配办理交接。</view>
+        <button wx:if="{{!canPickup && !canReturn}}" class="btn btn--secondary mt-8" bindtap="onReturnToTask">{{dispatchLabel}}</button>
+      </view>
+      <button wx:if="{{canReadClaimMaterials}}" class="btn btn--secondary mt-12" bindtap="onClaimMaterials">案件材料与补件</button>
+      <view wx:if="{{sourceAvailable}}" class="mt-16">
+        <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
+        <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
+        <button wx:if="{{sourceIntent}}" class="btn mt-8" bindtap="onOpenIntent">查看原候补</button>
+      </view>
     </view>
     <view wx:if="{{aiEntryActionsAvailable}}" class="section section--tight"><ai-entry-actions id="ai-entry-actions" order-id="{{id}}" context-key="{{aiEntryActionsContext}}" available="{{aiEntryActionsAvailable}}"></ai-entry-actions></view>
+    <view wx:if="{{carrierOrder}}" class="section section--tight"><order-carrier order="{{carrierOrder}}" bind:reload="onCarrierReload"></order-carrier></view>
     <view wx:if="{{canReadInspectionTasks || aiInspectionTaskVisible}}" class="section section--tight"><view class="card order-info-card">
       <view class="subtitle">原检查任务</view>
       <view class="muted small mt-8">选择{{pickupLabel}}或{{returnLabel}}阶段，核对已保存的任务与结果。</view>
@@ -177,8 +190,8 @@
     <view wx:if="{{hasActions}}" class="section section--tight order-actions">
       <button wx:if="{{canConfirm}}" class="btn btn--primary btn--block" loading="{{busy}}" disabled="{{busy}}" bindtap="onConfirm">确认订单</button>
       <button wx:if="{{canAllocate}}" class="btn btn--primary btn--block" bindtap="onAllocate">配货与锁定</button>
-      <button wx:if="{{canPickup}}" class="btn btn--primary btn--block" bindtap="onPickup">办理{{pickupLabel}}</button>
-      <button wx:if="{{canReturn}}" class="btn btn--primary btn--block" bindtap="onReturn">办理{{returnLabel}}</button>
+      <button wx:if="{{canPickup}}" class="btn btn--primary btn--block" bindtap="onPickup">{{dispatchLabel || '办理' + pickupLabel}}</button>
+      <button wx:if="{{canReturn}}" class="btn btn--primary btn--block" bindtap="onReturn">{{dispatchLabel || '办理' + returnLabel}}</button>
       <button wx:if="{{canCancel}}" class="btn btn--ghost btn--block mt-12" disabled="{{busy}}" bindtap="onCancel">取消订单</button>
     </view>
   </block>

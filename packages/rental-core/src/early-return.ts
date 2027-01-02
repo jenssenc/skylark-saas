@@ -62,6 +62,26 @@ export function hasWholeEarlyReturnReduction(order?: Partial<Pick<RentalOrder, "
 
 const EMPTY: EarlyReturnRefund = { amount: 0, rentalRefund: 0, serviceRefund: 0, requiresReview: false, basis: [] };
 
+type EarlyReturnServiceRefund = Pick<EarlyReturnRefund, "serviceRefund" | "maximumAmount" | "requiresReview" | "basis">;
+
+/** Service-only evaluation must not invent a zero rental source for its explanation.
+ * The original order cap is still applied once by the rental/service aggregator. */
+export function computeEarlyReturnServiceRefund(
+  rule: RentalEarlyReturnRule | undefined,
+  ctx: Pick<EarlyReturnContext, "scheduledEndAt" | "returnedAt" | "services">
+): EarlyReturnServiceRefund {
+  const empty: EarlyReturnServiceRefund = { serviceRefund: 0, requiresReview: false, basis: [] };
+  if (!rule || rule.mode === "none") return empty;
+  const advanceHours = (Date.parse(ctx.scheduledEndAt) - Date.parse(ctx.returnedAt)) / 3_600_000;
+  if (!Number.isFinite(advanceHours) || advanceHours <= 0) return empty;
+  if (advanceHours < rule.minAdvanceHours) return { ...empty,
+    basis: [`提前 ${advanceHours.toFixed(1)} 小时，未达规则要求的 ${rule.minAdvanceHours} 小时，不核减本次未履约服务`] };
+  const services = undeliveredServiceRefund(rule, ctx.services);
+  return { serviceRefund: services.serviceRefund, requiresReview: services.serviceRefund === null || rule.mode === "manual_review",
+    ...(services.serviceRefund === null ? { maximumAmount: roundMoney(Math.min(services.maximumAmount, rule.maxRefundAmount ?? Infinity)) } : {}),
+    basis: services.basis };
+}
+
 export function computeEarlyReturnRefund(
   rule: RentalEarlyReturnRule | undefined,
   ctx: EarlyReturnContext,
@@ -90,9 +110,28 @@ export function computeEarlyReturnRefund(
       ` × 未使用 ${ctx.unusedUnits}/${ctx.totalUnits} × ${rule.refundPercent}% = ${rentalRefund}`
   );
 
+  const services = undeliveredServiceRefund(rule, ctx.services);
+  basis.push(...services.basis);
+  const serviceRefund = services.serviceRefund;
+  if (serviceRefund === null) return { amount: null, rentalRefund, serviceRefund: null,
+    maximumAmount: roundMoney(Math.min(rentalRefund + services.maximumAmount, rule.maxRefundAmount ?? Infinity)), requiresReview: true, basis };
+
+  let amount = roundMoney(rentalRefund + serviceRefund);
+  if (rule.maxRefundAmount !== undefined && amount > rule.maxRefundAmount) {
+    basis.push(`退款上限封顶 ${rule.maxRefundAmount}（原 ${amount}）`);
+    amount = roundMoney(rule.maxRefundAmount);
+  }
+
+  return { amount, rentalRefund, serviceRefund, requiresReview: rule.mode === "manual_review", basis };
+}
+
+function undeliveredServiceRefund(rule: RentalEarlyReturnRule, services: EarlyReturnContext["services"]): {
+  serviceRefund: number | null; maximumAmount: number; basis: string[];
+} {
   let serviceRefund = 0, serviceUnknown = false, serviceMaximum = 0;
+  const basis: string[] = [];
   if (rule.refundUndeliveredServices) {
-    for (const service of ctx.services ?? []) {
+    for (const service of services ?? []) {
       // Another original cancellation/refund owns this service reduction. The
       // early-return path cannot issue it again under a different charge code.
       if (service.refundStatus && service.refundStatus !== "none") continue;
@@ -117,14 +156,5 @@ export function computeEarlyReturnRefund(
       basis.push(`原服务「${service.serviceName}」未执行 ${service.quantity - executed}/${service.quantity}，净额核减 ${refundable}`);
     }
   }
-  if (serviceUnknown) return { amount: null, rentalRefund, serviceRefund: null,
-    maximumAmount: roundMoney(Math.min(rentalRefund + serviceMaximum, rule.maxRefundAmount ?? Infinity)), requiresReview: true, basis };
-
-  let amount = roundMoney(rentalRefund + serviceRefund);
-  if (rule.maxRefundAmount !== undefined && amount > rule.maxRefundAmount) {
-    basis.push(`退款上限封顶 ${rule.maxRefundAmount}（原 ${amount}）`);
-    amount = roundMoney(rule.maxRefundAmount);
-  }
-
-  return { amount, rentalRefund, serviceRefund, requiresReview: rule.mode === "manual_review", basis };
+  return { serviceRefund: serviceUnknown ? null : serviceRefund, maximumAmount: serviceMaximum, basis };
 }

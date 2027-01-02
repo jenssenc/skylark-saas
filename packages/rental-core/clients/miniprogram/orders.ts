@@ -11,15 +11,16 @@ import type {
 import type {
   ClientCancellationPreview,
   ClientFeeItemsResponse,
+  ClientFeeResponseReceipt,
   ClientFeeResponseRequest,
   ClientFeeResponseResult,
   ClientFulfillmentView,
+  ClientFundingBalance,
   ClientMyOrdersResponse,
   ClientOrderExtensionRequest,
   ClientOrderView,
 } from "../../src/client-contracts";
 import type {
-  RentalFundingBalance,
   RentalOrderExtension,
   RentalOrderExtensionPreview,
 } from "../../src/contracts";
@@ -58,8 +59,8 @@ export function createRentalMiniProgramOrdersApi(ports: RentalMiniProgramClientP
     return request<ClientFulfillmentView>(`/orders/${encodeURIComponent(orderId)}/fulfillment`);
   }
 
-  async function fetchFunding(orderId: string): Promise<RentalFundingBalance> {
-    return request<RentalFundingBalance>(`/orders/${encodeURIComponent(orderId)}/funding`);
+  async function fetchFunding(orderId: string): Promise<ClientFundingBalance> {
+    return request<ClientFundingBalance>(`/orders/${encodeURIComponent(orderId)}/funding`);
   }
 
   /** 取消预览：只试算取消费，不改变订单与资金。 */
@@ -98,9 +99,13 @@ export function createRentalMiniProgramOrdersApi(ports: RentalMiniProgramClientP
     return request<ClientFeeItemsResponse>(`/orders/${encodeURIComponent(orderId)}/fee-items`);
   }
 
-  /** 追加式响应：确认或异议；同一决定按幂等键重放。 */
+  /** 确认或异议只派发一次，失联时通过原号只读核对。 */
   async function respondToFee(orderId: string, inspectionId: string, exceptionIndex: number, input: ClientFeeResponseRequest, idempotencyKey: string): Promise<ClientFeeResponseResult> {
-    return request<ClientFeeResponseResult>(`/orders/${encodeURIComponent(orderId)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}/response`, { method: "POST", data: input, idempotencyKey });
+    return request<ClientFeeResponseResult>(`/orders/${encodeURIComponent(orderId)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}/response`, { method: "POST", data: input, idempotencyKey, replayAfterRefresh: false });
+  }
+
+  function readFeeResponseReceipt(orderId: string, inspectionId: string, exceptionIndex: number, idempotencyKey: string): Promise<ClientFeeResponseReceipt> {
+    return request(`/orders/${encodeURIComponent(orderId)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}/response-receipt`, { idempotencyKey, replayAfterRefresh: false });
   }
 
   function readBookingHostCapabilities(): Promise<AiClientHostCapabilities> {
@@ -148,6 +153,7 @@ export function createRentalMiniProgramOrdersApi(ports: RentalMiniProgramClientP
     activatePaidExtension,
     fetchFeeItems,
     respondToFee,
+    readFeeResponseReceipt,
     readBookingHostCapabilities,
     readBookingHandoff,
     readBookingAcceptance,

@@ -59,6 +59,7 @@ import {
 } from "./contracts";
 import { Transform, Type } from "class-transformer";
 import { EnterpriseDisclosureDto } from "./enterprise-disclosure.dto";
+import { RENTAL_CARRIER_PARCEL_LIMIT } from "./carrier-parcel-contents";
 import {
   ArrayNotEmpty,
   ArrayMaxSize,
@@ -350,6 +351,27 @@ export class RentalHandoverDto implements RentalHandoverRequest {
   carrierActualAt?: string;
 }
 
+export class RentalCarrierParcelItemDto {
+  @IsString() @IsNotEmpty() @MaxLength(191)
+  allocationId!: string;
+
+  @IsInt() @Min(1) @Max(Number.MAX_SAFE_INTEGER)
+  quantity!: number;
+}
+export class RentalCarrierParcelContentsDto {
+  @IsIn(["carrier-parcel-1"])
+  version!: "carrier-parcel-1";
+
+  @IsISO8601({ strict: true })
+  orderUpdatedAt!: string;
+
+  @IsIn([true])
+  confirmed!: true;
+
+  @IsArray() @ArrayNotEmpty() @ArrayMaxSize(RENTAL_CARRIER_PARCEL_LIMIT)
+  @ValidateNested({ each: true }) @Type(() => RentalCarrierParcelItemDto)
+  items!: RentalCarrierParcelItemDto[];
+}
 export class CreateRentalCarrierShipmentEventDto implements CreateRentalCarrierShipmentEventRequest {
   @IsIn(["outbound_dispatched", "customer_handoff"])
   type!: "outbound_dispatched" | "customer_handoff";
@@ -365,6 +387,9 @@ export class CreateRentalCarrierShipmentEventDto implements CreateRentalCarrierS
 
   @IsArray() @ArrayNotEmpty() @IsString({ each: true }) @MaxLength(191, { each: true })
   evidenceFileAssetIds!: string[];
+
+  @IsOptional() @IsObject() @ValidateNested() @Type(() => RentalCarrierParcelContentsDto)
+  contents?: RentalCarrierParcelContentsDto;
 }
 
 /**
@@ -948,15 +973,21 @@ export class InitiateRentalFundingDto implements InitiateRentalFundingRequest {
   paymentMethod?: (typeof OFFLINE_PAYMENT_METHODS)[number];
 }
 
-/** 追加、抵扣/转扣、退款：都带金额与幂等键。 */
+/** 退租金与处置押金共用原收据及订单文件引用。 */
 export class OfflineDepositEvidenceDto {
   @IsString() @IsNotEmpty() @MaxLength(191) sourceEventId!: string;
   @IsString() @IsNotEmpty() @MaxLength(191) evidenceFileAssetId!: string;
 }
 
+export class OfflineDepositDispositionDto extends OfflineDepositEvidenceDto {
+  @ValidateIf((_body, value) => value !== undefined) @IsIn([true]) refundCapture?: true;
+}
+
 export class RentalFundingAmountDto implements RentalFundingAmountRequest {
+  @IsOptional() @ValidateNested() @Type(() => OfflineDepositDispositionDto)
+  offlineDeposit?: OfflineDepositDispositionDto;
   @IsOptional() @ValidateNested() @Type(() => OfflineDepositEvidenceDto)
-  offlineDeposit?: OfflineDepositEvidenceDto;
+  offlineRentalRefund?: OfflineDepositEvidenceDto;
   @IsIn(FUNDING_INSTRUMENTS)
   instrument!: (typeof FUNDING_INSTRUMENTS)[number];
 

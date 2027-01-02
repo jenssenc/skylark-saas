@@ -64,6 +64,7 @@ export function isApiError(error: unknown, code?: ApiErrorCode): error is ApiErr
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
 export interface RequestOptions {
+  responseType?: "arraybuffer";
   method?: HttpMethod;
   data?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
@@ -163,7 +164,7 @@ function toApiError(raw: RawResponse): ApiError {
 function send(path: string, options: RequestOptions, token: string): Promise<RawResponse> {
   const header: Record<string, string> = {
     "Content-Type": "application/json",
-    Accept: "application/json",
+    Accept: options.responseType === "arraybuffer" ? "image/png,image/jpeg" : "application/json",
     "X-Request-Id": randomId()
   };
   if (token) header.Authorization = `Bearer ${token}`;
@@ -176,8 +177,8 @@ function send(path: string, options: RequestOptions, token: string): Promise<Raw
       data: options.data as string | WechatMiniprogram.IAnyObject | ArrayBuffer | undefined,
       header,
       timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      dataType: "json",
-      responseType: "text",
+      dataType: options.responseType === "arraybuffer" ? "other" : "json",
+      responseType: options.responseType ?? "text",
       success: (res) => {
         noteServerDate(headerValue(res.header as Record<string, unknown>, "date"));
         resolve({ statusCode: res.statusCode, data: res.data, header: (res.header ?? {}) as Record<string, unknown> });
@@ -291,7 +292,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   }
 
   assertContext();
-  if (raw.statusCode >= 200 && raw.statusCode < 300) return unwrap(raw.data) as T;
+  if (raw.statusCode >= 200 && raw.statusCode < 300) {
+    if (options.responseType === "arraybuffer" && (!(raw.data instanceof ArrayBuffer)
+      || !/^image\/(?:png|jpeg)(?:;|$)/i.test(headerValue(raw.header, "content-type") ?? "")))
+      throw new ApiError("INVALID_RESPONSE", "检查材料的格式无法核对");
+    return unwrap(raw.data) as T;
+  }
   throw toApiError(raw);
 }
 

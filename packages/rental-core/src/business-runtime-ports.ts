@@ -6,7 +6,7 @@ import type { NotificationSmsResult, NotificationDeliveryQueryResult } from "@re
 import type { TenantIntegrationProvider } from "@rental-os/platform-contracts/integration-provider";
 import type { RentalBookingIdentityInput, RentalMembershipSnapshot } from "./contracts";
 import type { RentalCoreMemberships } from "./core-runtime-ports";
-import type { RentalBusinessFactTransaction } from "./business-fact-storage";
+import type { RentalBusinessFactTransaction, WaitlistDispatchTemplate } from "./business-fact-storage";
 import type { RentalBusinessConfigurationTransaction } from "./business-configuration-storage";
 import type { RentalCoreConfigurationTransaction } from "./core-configuration-storage";
 import type { RentalServiceCapacityTransaction } from "./service-capacity-storage";
@@ -14,7 +14,8 @@ import type { RentalSnapshotTransaction } from "./state-storage";
 import type { RentalCategoryCreationReader } from "./category-runtime";
 import type { RentalNotificationDraftErasureSource } from "./notification-draft";
 
-export type RentalBusinessRuntimeTransaction = RentalBusinessFactTransaction & RentalBusinessConfigurationTransaction
+type SmsConfigurationReader = { tenantIntegrationConfig: Pick<Prisma.TransactionClient["tenantIntegrationConfig"], "findFirst"> };
+export type RentalBusinessRuntimeTransaction = RentalBusinessFactTransaction & RentalBusinessConfigurationTransaction & Partial<SmsConfigurationReader>
   & RentalCoreConfigurationTransaction & RentalServiceCapacityTransaction & RentalSnapshotTransaction
   & RentalCategoryCreationReader & RentalNotificationDraftErasureSource
   & Pick<Prisma.TransactionClient, "customerDeliveryAddress" | "rentalPriceAdjustmentPlan" | "customerProfile" | "rentalNotificationLog" | "rentalNotificationTemplate">;
@@ -37,9 +38,11 @@ export interface RentalBusinessCorporateSettlement {
 
 export interface RentalBusinessNotifications {
   /** 配置存在只用于区分原开发模拟与生产拒绝，不代表真实投递成功。 */
-  hasEnabledProvider(tenantId: string): Promise<boolean>;
+  hasEnabledProvider(tenantId: string, reader?: SmsConfigurationReader): Promise<boolean>;
   sendNotificationSms(tenantId: string, phone: string, templateCode: string, variables: Record<string, unknown>,
     variableNames: string[], idempotencyKey: string): Promise<NotificationSmsResult>;
+  sendNotificationSmsAtRevision?(expected: WaitlistDispatchTemplate["channel"],
+    ...args: Parameters<RentalBusinessNotifications["sendNotificationSms"]>): Promise<NotificationSmsResult>;
   queryNotificationDelivery(tenantId: string, phone: string, providerMessageId: string,
     sentAt?: string, provider?: TenantIntegrationProvider): Promise<NotificationDeliveryQueryResult>;
 }
@@ -49,4 +52,9 @@ export interface RentalBusinessSecretBox {
   encrypt(value: Record<string, string>): string;
   decrypt(value: string): Record<string, string>;
   fingerprint(value: string): string;
+}
+
+/** 发送、草稿和候补复核共用原短信限频口径，不能把同一号码按显示格式分桶。 */
+export function canonicalSmsRecipient(value: string): string {
+  return String(value ?? "").trim().replace(/[\- ]/gu, "").replace(/^\+86/u, "");
 }

@@ -27,6 +27,7 @@ export function AssetRentalLineagePanel(context: RentalCatalogPageContext & { as
   const [pages, setPages] = useState<Array<string | undefined>>([undefined]), after = pages.at(-1);
   const [selected, setSelected] = useState<RentalAssetRentalLineageOrder>();
   const query = useQuery({ queryKey: ["rental-core", "asset-detail", scopeKey, assetId, "rental-lineage", after ?? ""], enabled: canRead(), retry: false,
+    refetchInterval: false, gcTime: 0,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.assetRentalLineage(assetId, after ? { after } : {}, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.assetId !== assetId || value.after !== (after ?? null)) throw new Error(t("资产租赁追溯与当前范围不一致"));

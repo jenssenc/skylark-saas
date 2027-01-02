@@ -1,0 +1,2 @@
+{ "usingComponents": { "nav-bar": "/components/nav-bar/index", "sheet": "/components/sheet/index",
+  "claim-charge-reductions": "./charge-reductions" } }

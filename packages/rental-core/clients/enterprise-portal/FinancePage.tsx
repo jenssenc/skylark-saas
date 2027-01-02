@@ -11,6 +11,7 @@ import { ListTransferTools } from "@rental-os/platform-admin/source/components/u
 import type { ListExport } from "@rental-os/platform-admin/source/components/ui/data-table/listTransfer";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { useEnterprise } from "./enterprise-session";
+import { EnterpriseCycleBills } from "./EnterpriseCycleBills";
 
 const reference = (value: string) => /^[A-Za-z0-9._:-]{1,191}$/u.test(value);
 const timestamp = (value: string) => value.replace("T", " ").replace("Z", " UTC");
@@ -234,7 +235,7 @@ export function EnterpriseFinancePage() {
         </> : <Alert type="info" title={credit.state === "not_configured" ? english ? "Credit is not configured" : "企业尚未配置授信"
           : creditReasons[credit.reason][english ? 1 : 0]} />}
     </ListSection>
-    <Alert type="info" title={english ? "Formal statements and financially determined maturities are unavailable" : "正式账单与核定到期来源尚未接通"} />
+    <Alert type="info" title={english ? "Formal corporate statements and confirmed credit due dates are unavailable here" : "此处未提供企业正式月结单与核定的授信到期日"} />
 
     {orderId ? !orderAllowed ? <Alert type="warning" title={english ? "Order viewing also requires orders:read" : "订单财务还须原企业订单查看权限"} />
       : history.error ? <Alert type="error" title={history.error instanceof Error ? history.error.message : "读取失败"}
@@ -254,6 +255,8 @@ export function EnterpriseFinancePage() {
           </dl> : <Alert type="warning" title={english ? "Original cash receipts need verification" : "原实款记录待核对"} />}
           <dl className="enterprise-review-facts"><div className="enterprise-review-fact"><dt>{english ? "Corporate payment allocated" : "企业回款核销"}</dt><dd>{formatRentalMoney(financial.corporatePaymentAllocated, financial.currency)}</dd></div></dl>
         </ListSection>
+        {corporate && !context.loading && !order.isFetching && !history.isFetching && !account.error && <EnterpriseCycleBills
+          key={JSON.stringify([identity, orderId, financial.observedAt])} order={financial} english={english} />}
         <ListSection title={english ? "Original receivable and reservation entries" : "原应收与占用流水"} controls={exportAllowed
           && <ListTransferTools config={receivableExport} rows={financial.receivableEntries.map(row => ({ ...row, currency: financial.currency, observedAt: financial.observedAt }))}
             busy={order.isFetching} loadExportRows={exportReceivableRows} />}>

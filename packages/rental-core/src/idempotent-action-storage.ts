@@ -4,6 +4,6 @@ import type { RentalBusinessTenantTransaction } from "./postgres-business-fence"
 export interface RentalActionTransactionStore<TTransaction extends RentalBusinessTenantTransaction> {
   $transaction<T>(
     run: (transaction: TTransaction) => Promise<T>,
-    options: { isolationLevel: "ReadCommitted" }
+    options: { isolationLevel: "ReadCommitted"; timeout?: number }
   ): PromiseLike<T>;
 }

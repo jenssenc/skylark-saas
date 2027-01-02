@@ -1,0 +1,14 @@
+<view wx:if="{{available}}" class="section section--tight"><view class="card claim-materials">
+  <view class="subtitle">检查材料</view>
+  <button class="btn btn--outline btn--block mt-16" bindtap="refresh" loading="{{busy}}" disabled="{{busy}}">{{loaded ? '刷新材料' : '查看商户向我披露的材料'}}</button>
+  <view wx:if="{{error}}" class="notice notice--warning mt-12" role="alert">{{error}}</view>
+  <view wx:if="{{loaded && !items.length}}" class="muted mt-12">目前没有向你披露的材料。</view>
+  <view wx:for="{{items}}" wx:key="materialId" class="claim-material">
+    <button class="btn btn--outline btn--block" data-id="{{item.materialId}}" bindtap="view" disabled="{{busy}}">{{selected === item.materialId ? '收起照片' : item.label}}</button>
+    <view class="muted small mt-8">原检查编号 {{item.inspection}}</view>
+    <view class="muted small mt-8">异常项 {{item.exception}}</view>
+    <view class="muted small mt-8">上传时间 {{item.uploaded}}</view>
+    <view class="muted small mt-8">披露时间 {{item.disclosed}}</view>
+    <image wx:if="{{selected === item.materialId && image}}" class="claim-material-image" src="{{image}}" mode="widthFix" show-menu-by-longpress="{{false}}" binderror="imageError"></image>
+  </view>
+</view></view>

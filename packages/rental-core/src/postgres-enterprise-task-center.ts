@@ -264,7 +264,7 @@ export class EnterpriseTaskCenterService {
     const before=corporateId ? await this.access.requireAction(context,corporateId,"approvals:review") : undefined;assertScope();
     // Trusted ownership/current review restrictions are applied before each 201
     // probe. No quote, order, preview, amount or current employee data is selected.
-    const visibility=corporateId ? prismaRuntime.sql`a."corporateCustomerId"=${corporateId} AND a."applicantCustomerId"<>${context.customerId} AND a.state='pending' AND a."expiresAt">LOCALTIMESTAMP(3)` : prismaRuntime.sql`a."applicantCustomerId"=${context.customerId}`;
+    const visibility=corporateId ? prismaRuntime.sql`a."corporateCustomerId"=${corporateId} AND a."applicantCustomerId"<>${context.customerId} AND a.state='pending' AND a."expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')` : prismaRuntime.sql`a."applicantCustomerId"=${context.customerId}`;
     const feedback=corporateId ? prismaRuntime.sql`NULL` : prismaRuntime.sql`a."decisionReason"`;
     type Row={tenantId:string;workspaceId:string;corporateCustomerId:string;applicantCustomerId:string;id:string;noticeKind:string;state:string;revision:number;createdAt:Date;expiresAt:Date;decisionReason:string|null};
     const booking=await this.prisma.$queryRaw<Row[]>(prismaRuntime.sql`

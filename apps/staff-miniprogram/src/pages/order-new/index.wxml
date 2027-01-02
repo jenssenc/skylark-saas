@@ -14,6 +14,10 @@
     </view></view>
     <view wx:if="{{quoteNo}}" class="section section--tight"><view class="card"><view class="subtitle">服务端报价 #{{quoteNo}}</view><view class="kv mt-12"><text class="kv__label">本次应收</text><text class="kv__value">{{quoteText}}</text></view><view class="kv"><text class="kv__label">其中押金</text><text class="kv__value">{{depositText}}</text></view></view></view>
     <view wx:if="{{error}}" class="section small" style="color:var(--danger)">{{error}}</view>
+    <view wx:if="{{canWaitlist && customerType === 'personal'}}" class="section section--tight">
+      <button class="btn btn--ghost btn--block" disabled="{{busy || needsAddress}}" bindtap="onWaitlist">选择原客户，带清单受托查货</button>
+      <view class="muted small mt-12">{{needsAddress ? '配送到本人地址的需求请由客户在本人清单办理。' : '沿用型号、数量、地点和租期，须核对本人委托后再查货或登记。'}}</view>
+    </view>
     <view class="section section--tight"><button class="btn btn--ghost btn--block" loading="{{busy}}" disabled="{{busy}}" bindtap="onQuote">获取报价</button><button wx:if="{{quoteNo}}" class="btn btn--primary btn--block mt-12" loading="{{busy}}" disabled="{{busy}}" bindtap="onCreate">确认创建订单</button></view>
   </block>
 </view>

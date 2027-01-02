@@ -1,11 +1,14 @@
 /** 所选Rental的核心履约HTTP入口。原Guard/ALS形成可信身份，业务、事务和原收据由同一应用实例裁定。 */
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES } from "./contracts";
+import { rentalCarrierParcelRequest } from "./carrier-parcel-contents";
+import { assertCarrierParcelItems, freezeCarrierParcelContents, readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
+import { feeReviewPricingBasis, originalPricingChanges } from "./postgres-order-pricing-source";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { RENTAL_HTTP_CORE, RENTAL_HTTP_ALLOCATION, RENTAL_HTTP_BUSINESS, RENTAL_HTTP_ORDER_CONFIRMATION, RENTAL_HTTP_IDEMPOTENT, RENTAL_HTTP_REPORTS, RENTAL_HTTP_DATABASE, RENTAL_HTTP_SERVICE_CAPACITIES, RENTAL_HTTP_FUNDING, RENTAL_HTTP_DOCUMENTS, RENTAL_HTTP_OPERATION_LOGS, RENTAL_HTTP_CORPORATE_SETTLEMENT, RENTAL_HTTP_MEMBERSHIPS, RENTAL_HTTP_FAILURE_EVENTS, RENTAL_HTTP_EXCHANGE_PREVIEW, RENTAL_HTTP_EXCHANGE_INSPECTIONS, RENTAL_HTTP_EXCHANGE_INSPECTION_MEDIA, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpBusinessContext, rentalHttpIdempotencyKey as idempotencyKeyOf } from "./http-context";
 import { rentalClientLocationId, assertRentalClientOrderLocation } from "./client-location-selection";
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, Logger, Optional, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors } from "@nestjs/common";
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, HttpCode, Inject, Logger, Optional, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Prisma } from "@prisma/client";
 import {
@@ -21,6 +24,7 @@ import type {
   RentalAvailabilityRequest,
   RentalMembershipSnapshot,
   RentalOrder,
+  RentalOrderFeeReviewPricingBasis,
   RentalServiceExecutionReceipt,
   SaveRentalAssetRequest,
   SaveRentalCouponTemplateRequest,
@@ -29,6 +33,7 @@ import type {
   SaveRentalItemGroupRequest,
   SaveRentalStockBalanceRequest,
   RentalWorkOrderStatus,
+  RentalCleaningAction,
   SaveTenantRentalBusinessSettingsRequest,
   SaveTenantRentalProfileRequest,
   RentalWorkspaceReportFilter,
@@ -106,7 +111,9 @@ import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { rentalNativeResponse } from "./http-native-response";
 import { RentalAssetOperatingProfileApplication } from "./asset-operating-profile-application";
 import { RentalWorkOrderCostApplication } from "./work-order-cost-application";
+import { RentalWorkOrderCleaningApplication } from "./work-order-cleaning-application";
 import { RentalOrderRentConfirmationApplication } from "./order-rent-confirmation-application";
+import { lotRentPreviewSchema } from "./order-rent-confirmation";
 import { RentalExchangeRentAttributionApplication } from "./exchange-rent-attribution-application";
 import { RentalExtensionRentAttributionApplication } from "./extension-rent-attribution-application";
 import { RentalRentCashReconciliationApplication } from "./rent-cash-reconciliation-application";
@@ -114,6 +121,13 @@ import { RentalReceiptCostApplication } from "./receipt-cost-application";
 import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalAssetAcquisitionApplication } from "./asset-acquisition-application";
 import { RentalOperatingLotApplication } from "./operating-lot-application";
+import { RentalAssetExitApplication } from "./asset-exit-application";
+import { RentalPartnerApplication } from "./partner-application";
+import { RentalPurchaseReturnApplication } from "./purchase-return-application";
+import type { PurchaseReturnAction } from "./asset-purchase-returns";
+import { RentalAssetAccountingApplication } from "./asset-accounting-application";
+import type { AssetPeriodTarget, AssetPeriodAction } from "./asset-accounting-period";
+import type { AssetExitAction, AssetExitKind } from "./asset-exit";
 import { RentalFixedCompositionApplication } from "./fixed-composition-application";
 import type { CompositionAction, CompositionMemberRef } from "./fixed-compositions";
 import type { LotAction } from "./operating-lots";
@@ -360,7 +374,9 @@ export class RentalCoreController {
     const rows = await (tx ?? this.prisma).rentalCarrierShipmentEvent.findMany({
       where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }]
     });
-    return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds) }));
+    const contents = await readCarrierParcelContents(tx ?? this.prisma, { tenantId, workspaceId }, rows);
+    return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds),
+      ...(contents.has(row.id) && { parcelContents: contents.get(row.id)!.contents }) }));
   }
 
   private async recordCarrierSignedAtPickup(
@@ -378,6 +394,7 @@ export class RentalCoreController {
     if (error) throw new ConflictException(`${error}；该订单暂不自动起租，请人工核实承运轨迹和凭证`);
     const dispatched = events.find((row) => row.type === "outbound_dispatched");
     if (!dispatched || dispatched.evidenceFileAssetIds.length === 0) throw new ConflictException("缺少已核验的发出运单凭证，暂不自动起租");
+    if (dispatched.parcelContents) assertCarrierParcelItems(order, dispatched.parcelContents);
     return tx.rentalCarrierShipmentEvent.create({
       data: {
         tenantId: req.user.tenantId, workspaceId: this.service.resolveWorkspaceId(req.user.tenantId), orderId: order.id,
@@ -389,7 +406,8 @@ export class RentalCoreController {
   }
 
   @Get("orders/:id/carrier-shipment/events")
-  async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+  async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string,
+    @Query("operationId") operationId?: string) {
     const order = await this.service.getOrder(req.user.tenantId, id);
     if (order.fulfillmentMode !== "carrier_shipping") throw new ConflictException("该订单不是承运寄送订单");
     assertRentalClientOrderLocation(rentalClientLocationId(req), order);
@@ -397,7 +415,12 @@ export class RentalCoreController {
     const billingStage = shipmentBillingStage(events.map(event => ({
       ...event, hasEvidence: event.evidenceFileAssetIds.some(assetId => assetId.trim().length > 0)
     })), order.actualRentalStartAt);
-    return billingStage ? events.map(event => ({ ...event, billingStage })) : events;
+    if (operationId !== undefined && (typeof operationId !== "string" || !operationId.trim()))
+      throw new BadRequestException("请提供本次承运登记的原操作号");
+    const key = idempotencyKeyOf({ headers: { "idempotency-key": operationId } });
+    const expected = key ? createHash("sha256").update(id + ":" + key).digest("hex") : undefined;
+    const selected = expected ? events.filter(event => event.idempotencyKey === expected) : events;
+    return billingStage ? selected.map(event => ({ ...event, billingStage })) : selected;
   }
 
   @Post("orders/:id/carrier-shipment/events")
@@ -418,7 +441,14 @@ export class RentalCoreController {
     const trackingNumber = body.trackingNumber.trim();
     if (!carrierName || !trackingNumber) throw new BadRequestException("承运商和运单号不能为空");
     const evidenceFileAssetIds = await this.assertCarrierProofFiles(req, id, body.evidenceFileAssetIds, ["carrier-shipment-evidence"]);
-    const normalized = { ...body, carrierName, trackingNumber, evidenceFileAssetIds };
+    const contents = body.contents === undefined ? undefined : rentalCarrierParcelRequest.safeParse(body.contents);
+    if (contents && !contents.success) throw new BadRequestException("请逐项明确确认原分配、数量及订单版本");
+    if (contents?.success && (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(body.occurredAt) || !Number.isFinite(Date.parse(body.occurredAt))))
+      throw new BadRequestException("确认包裹清单的发生时点须明确包含时区");
+    const normalized = contents?.success
+      ? { type: body.type, occurredAt: new Date(body.occurredAt).toISOString(), carrierName, trackingNumber,
+        evidenceFileAssetIds, contents: contents.data }
+      : { ...body, carrierName, trackingNumber, evidenceFileAssetIds };
     const eventIdempotencyKey = createHash("sha256").update(`${id}:${key}`).digest("hex");
     const result = await this.idempotent.execute({
       tenantId, action: "order.carrier-shipment-event", key,
@@ -435,17 +465,21 @@ export class RentalCoreController {
           occurredAt: normalized.occurredAt, events: events.map((row) => ({ type: row.type as RentalCarrierShipmentEventType, occurredAt: row.occurredAt }))
         });
         if (error) throw new ConflictException(`${error}；不自动改变计租或库存，请人工核对`);
-        return tx.rentalCarrierShipmentEvent.create({
+        const event = await tx.rentalCarrierShipmentEvent.create({
           data: {
             tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id,
             type: normalized.type, occurredAt: new Date(normalized.occurredAt), carrierName, trackingNumber,
-            evidenceFileAssetIds, recordedBy: req.user.displayName, idempotencyKey: eventIdempotencyKey
+            evidenceFileAssetIds, recordedBy: req.user.displayName, idempotencyKey: eventIdempotencyKey,
+            ...(normalized.contents && { createdAt: new Date() })
           }
         });
+        if (!normalized.contents) return event;
+        const parcelContents = await freezeCarrierParcelContents(tx, { tenantId, workspaceId: event.workspaceId },
+          locked, event, normalized.contents);
+        return { ...event, parcelContents };
       },
-      replay: async () => (await this.prisma.rentalCarrierShipmentEvent.findFirst({
-        where: { tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id, idempotencyKey: eventIdempotencyKey }
-      })) ?? undefined
+      replay: async () => (await this.carrierShipmentEvents(tenantId, id))
+        .find(event => event.idempotencyKey === eventIdempotencyKey)
     });
     return result;
   }
@@ -714,6 +748,15 @@ export class RentalCoreController {
   @Get("asset-schedule") assetSchedule(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.readAssetSchedule(req.user.tenantId, query);
   }
+  @Get("asset-utilization") assetUtilization(@Req() req: AuthenticatedRequest, @Query() query: import("./asset-utilization").AssetUtilizationQuery) {
+    return this.service.assetUtilization(req.user.tenantId, query);
+  }
+  @Get("asset-time-report") assetTimeReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetTimeReport(req.user.tenantId, query, false);
+  }
+  @Get("asset-time-report/export") exportAssetTimeReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetTimeReport(req.user.tenantId, query, true);
+  }
   @Get("assets/:id/status-history") assetStatusHistory(@Req() req: AuthenticatedRequest, @Param("id") id: string) { return this.service.listAssetStatusHistory(req.user.tenantId, id); }
   @Post("assets") saveAsset(@Req() req: AuthenticatedRequest, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, body)); }
   @Put("assets/:id") updateAsset(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, { ...body, id })); }
@@ -726,6 +769,100 @@ export class RentalCoreController {
   @Get("stock-receiving-sources") stockReceivingSources(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.stockReceivingSources(req.user.tenantId, query);
   }
+  @Get("asset-accounting-report")
+  assetReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string,unknown>) {
+    return this.service.assetReport(req.user.tenantId,query,false);
+  }
+  @Get("asset-accounting-report/export")
+  exportAssetReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string,unknown>) {
+    return this.service.assetReport(req.user.tenantId,query,true);
+  }
+  @Get("asset-accounting/:kind/:id")
+  assetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("month") month: string) {
+    return this.service.assetPeriod(req.user.tenantId, { kind, id }, month, false);
+  }
+  @Get("asset-accounting/:kind/:id/export")
+  exportAssetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("month") month: string, @Query("previewToken") token: string) {
+    return this.service.assetPeriod(req.user.tenantId, { kind, id }, month, true, token);
+  }
+  @Post("asset-accounting/:kind/:id/commands")
+  commandAssetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Body() input: unknown) {
+    return new RentalAssetAccountingApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, { kind, id }, input);
+  }
+  @Get("asset-accounting/:kind/:id/operations/:operationId")
+  assetPeriodReceipt(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("action") action: AssetPeriodAction, @Param("operationId") operationId: string) {
+    return new RentalAssetAccountingApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, { kind, id }, action, operationId);
+  }
+  @Get("partner-assets")
+  partnerAssets(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).assets(req.user.tenantId, query);
+  }
+  @Get("partner-agreements")
+  partnerAgreements(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).list(req.user.tenantId, query);
+  }
+  @Get("partner-agreements/:id")
+  partnerAgreement(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+    return this.service.partnerAgreements(req.user.tenantId).detail(req.user.tenantId, id);
+  }
+  @Get("partner-agreements/:id/preview")
+  partnerPreview(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query("month") month: string) {
+    return this.service.partnerAgreements(req.user.tenantId).preview(req.user.tenantId, id, month);
+  }
+  @Get("partner-agreements/:id/statement")
+  partnerStatement(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).statement(req.user.tenantId, id, query, false);
+  }
+  @Get("partner-agreements/:id/statement/export")
+  exportPartnerStatement(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).statement(req.user.tenantId, id, query, true);
+  }
+  @Post("partner-agreements/:id/commands")
+  commandPartner(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalPartnerApplication(this.service, this.idempotent).execute(req.user.tenantId, id, body);
+  }
+  @Get("partner-agreements/:id/operations/:operationId")
+  partnerOperation(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string) {
+    return new RentalPartnerApplication(this.service, this.idempotent).original(req.user.tenantId, id, operationId);
+  }
+  @Get("asset-exit-sources/:kind/:id")
+  assetExitSource(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetExitKind, @Param("id") id: string) {
+    return this.service.assetExitSource(req.user.tenantId, kind, id);
+  }
+  @Get("asset-purchase-returns")
+  assetPurchaseReturns(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetPurchaseReturns(req.user.tenantId, query);
+  }
+  @Post("asset-purchase-returns/:claimId/commands")
+  commandPurchaseReturn(@Req() req: AuthenticatedRequest, @Param("claimId") claimId: string, @Body() body: unknown) {
+    return new RentalPurchaseReturnApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, claimId, body);
+  }
+  @Get("asset-purchase-returns/:claimId/operations/:operationId")
+  purchaseReturnReceipt(@Req() req: AuthenticatedRequest, @Param("claimId") claimId: string,
+    @Param("operationId") operationId: string, @Query("action") action: PurchaseReturnAction) {
+    return new RentalPurchaseReturnApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, claimId, action, operationId);
+  }
+  @Get("asset-exits")
+  assetExits(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetExits(req.user.tenantId, query);
+  }
+  @Get("asset-exits/:id")
+  assetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.assetExit(req.user.tenantId, id, query);
+  }
+  @Post("asset-exits/:id/commands/:action")
+  commandAssetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: AssetExitAction, @Body() body: unknown) {
+    return new RentalAssetExitApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, id, action, body);
+  }
+  @Get("asset-exits/:id/operations/:operationId")
+  assetExitReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string,
+    @Query("action") action: AssetExitAction) {
+    return new RentalAssetExitApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, id, action, operationId);
+  }
   @Get("operating-lots") operatingLots(@Req() req: AuthenticatedRequest, @Query("after") after?: string, @Query("acquisitionId") acquisitionId?: string) {
     return this.service.operatingLots(req.user.tenantId, after, acquisitionId);
   }
@@ -734,6 +871,26 @@ export class RentalCoreController {
     return this.service.fixedCompositionMember(req.user.tenantId, kind, id);
   }
   @Get("fixed-compositions/:id") fixedComposition(@Req() req: AuthenticatedRequest, @Param("id") id: string) { return this.service.fixedComposition(req.user.tenantId, id); }
+  @Get("fixed-compositions/:id/accounting")
+  fixedCompositionAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingQuery) {
+    return this.service.fixedCompositionAccounting(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/accounting/export")
+  fixedCompositionAccountingExport(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingExportQuery) {
+    return this.service.fixedCompositionAccountingExport(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/accounting/trend")
+  fixedCompositionAccountingTrend(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingTrendQuery) {
+    return this.service.fixedCompositionAccountingTrend(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/accounting/trend/export")
+  fixedCompositionAccountingTrendExport(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingTrendExportQuery) {
+    return this.service.fixedCompositionAccountingTrendExport(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/utilization")
+  fixedCompositionUtilization(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.fixedCompositionUtilization(req.user.tenantId, { ...query, compositionId: id });
+  }
   @Post("fixed-compositions/:id/commands/:action") commandFixedComposition(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: CompositionAction, @Body() body: unknown) {
     return new RentalFixedCompositionApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, id, action, body);
   }
@@ -882,8 +1039,10 @@ export class RentalCoreController {
     const remaining = activeLines
       .map((line) => ({ ...line, quantity: line.quantity - (cancellationByLine.get(line.id) ?? 0) }))
       .filter((line) => line.quantity > 0);
-    const priced = await this.business.quoteOrderLineCancellation(tenantId, (await this.context(tenantId)), {
-      order,
+    // 提交已持有订单和空间的访问锁。沿同一事务取配置，避免另一个连接回头等待本次写入。
+    const context = tx ? await this.service.readBusinessContext(tenantId, tx) : await this.context(tenantId);
+    const priced = await this.business.quoteOrderLineCancellation(tenantId, context, {
+      order, tx,
       lines: remaining.map((line) => {
         const original = activeLines.find((row) => row.id === line.id)!;
         return {
@@ -982,8 +1141,9 @@ export class RentalCoreController {
       return { occurrence, selection: { occurrenceId: selection.occurrenceId, quantity } };
     });
     const normalizedServiceItems = selectedServices.map((row) => row.selection);
-    const priced = await this.business.quoteOrderServiceCancellation(tenantId, (await this.context(tenantId)), {
-      order,
+    const context = tx ? await this.service.readBusinessContext(tenantId, tx) : await this.context(tenantId);
+    const priced = await this.business.quoteOrderServiceCancellation(tenantId, context, {
+      order, tx,
       serviceItems: normalizedServiceItems
     });
     const differenceAmount = priced.payableAmount;
@@ -1066,7 +1226,12 @@ export class RentalCoreController {
     return this.service.applyStockOperation(req.user.tenantId, body, req.user.displayName);
   }
   @Get("stock-dispositions") dispositions(@Req() req: AuthenticatedRequest, @Query("orderId") orderId?: string) { return this.service.listStockDispositions(req.user.tenantId, orderId); }
-  @Post("stock-dispositions/:dispositionId/restore") restoreDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string) { return this.factResponse(this.service.restoreStockDisposition(req.user.tenantId, dispositionId, req.user.displayName)); }
+  @Post("stock-dispositions/:dispositionId/restore") restoreDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string,
+    @Body() body?: unknown) {
+    if (body != null && (typeof body !== "object" || Array.isArray(body) || Object.keys(body).length))
+      throw new BadRequestException("整批恢复不接收数量或操作参数，分批恢复请使用清洁工单");
+    return this.factResponse(this.service.restoreStockDisposition(req.user.tenantId, dispositionId, req.user.displayName));
+  }
   @Post("stock-dispositions/:dispositionId/write-off") writeOffDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string, @Body() body: WriteOffRentalStockDispositionDto) { return this.factResponse(this.service.writeOffStockDisposition(req.user.tenantId, dispositionId, body.reason, req.user.displayName)); }
   @Put("stock-balances") saveStock(@Req() req: AuthenticatedRequest, @Body() body: SaveRentalStockBalanceDto) { return this.committed(req.user.tenantId, this.service.saveStockBalance(req.user.tenantId, body)); }
   @Get("assets/:assetId/operating-profile") assetOperatingProfile(@Req() req: AuthenticatedRequest, @Param("assetId") assetId: string) {
@@ -1193,6 +1358,21 @@ export class RentalCoreController {
   @Get("work-orders/:id/history") workOrderHistory(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     return this.service.listWorkOrderHistory(req.user.tenantId, id);
   }
+  @Post("work-orders/:id/cleaning/accept") @HttpCode(200)
+  acceptCleaning(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .execute(req.user.tenantId, req.user.id, req.user.displayName, id, "accept", body);
+  }
+  @Post("work-orders/:id/cleaning/restore") @HttpCode(200)
+  restoreCleaning(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .execute(req.user.tenantId, req.user.id, req.user.displayName, id, "restore", body);
+  }
+  @Get("work-orders/:id/cleaning/operations/:operationId") cleaningReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string,
+    @Param("operationId") operationId: string, @Query("action") action: RentalCleaningAction) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .read(req.user.tenantId, req.user.id, id, action, operationId);
+  }
   @Post("work-orders") createWorkOrder(@Req() req: AuthenticatedRequest, @Body() body: CreateRentalWorkOrderDto) {
     if (body.assetId) {
       if (body.dispositionId || !body.operationId?.trim()) throw new BadRequestException("独立养护须提供唯一资产来源与原操作号");
@@ -1221,7 +1401,11 @@ export class RentalCoreController {
   @Post("work-orders/:id/submit") submitWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: SubmitRentalWorkOrderDto) {
     return this.factResponse(this.service.submitWorkOrder(req.user.tenantId, id, body, req.user.displayName));
   }
-  @Post("work-orders/:id/review") reviewWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: ReviewRentalWorkOrderDto) {
+  @Post("work-orders/:id/review") reviewWorkOrder(@Req() req: AuthenticatedRequest & { body?: unknown }, @Param("id") id: string, @Body() body: ReviewRentalWorkOrderDto) {
+    // DTO 白名单会移除新字段，不能把误发到旧路径的分批请求当作整批通过。
+    const raw = req.body ?? body;
+    if (raw && typeof raw === "object" && ["quantity", "expectedRevision", "operationId", "expectedSubmittedAt"].some(key => key in raw))
+      throw new BadRequestException("整批审核不接收分批参数，请使用清洁工单分批验收");
     return this.factResponse(this.service.reviewWorkOrder(req.user.tenantId, id, body, req.user.displayName));
   }
   @Post("work-orders/:id/cancel") cancelWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: CancelRentalWorkOrderDto) {
@@ -1409,6 +1593,11 @@ export class RentalCoreController {
   confirmedOriginalRent(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     return this.service.confirmedOriginalRent(req.user.tenantId, id);
   }
+  @Get("orders/:id/original-rent-attribution/accounting")
+  orderAssetAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query("includeCash") includeCash?: string) {
+    if (includeCash !== undefined && includeCash !== "true" && includeCash !== "false") throw new BadRequestException("资金明细参数无效");
+    return this.service.orderAssetAccounting(req.user.tenantId, id, undefined, includeCash === "true");
+  }
   @Get("orders/:id/original-rent-attribution/cash")
   confirmedOriginalRentCash(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     return this.service.confirmedOriginalRentCash(req.user.tenantId, id);
@@ -1460,6 +1649,12 @@ export class RentalCoreController {
   @Get("orders/:id/original-rent-attribution/cash/operations/:operationId")
   rentCashReconciliationReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string) {
     return new RentalRentCashReconciliationApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, id, operationId);
+  }
+  @Post("orders/:id/original-rent-attribution/lot-preview")
+  previewLotRent(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    const input = lotRentPreviewSchema.safeParse(body);
+    if (!input.success) throw new BadRequestException("请核对原费用行、交接依据、分配行与批次数量");
+    return this.service.previewLotRent(req.user.tenantId, id, input.data);
   }
   @Post("orders/:id/original-rent-attribution/confirm")
   confirmOriginalRent(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
@@ -2239,6 +2434,8 @@ export class RentalCoreController {
       tenantId,
       action: "order.change.post-pickup-exchange",
       key: explicitKey,
+      // 换出交回、换入检查、原单价款与两份库存交接必须同一事务落账。
+      transactionTimeoutMs: 15000,
       fallbackKey,
       request: { orderId: id, ...exchangeInput },
       orderId: id,
@@ -2542,16 +2739,19 @@ export class RentalCoreController {
     tx: Prisma.TransactionClient,
     partialReturnItems?: Array<{ allocationId: string; quantity: number }>,
     batchId?: string,
-    includeEarlyReturn = true
+    includeEarlyReturn = true,
+    creationReceipt?: RentalOrderFeeReviewPricingBasis["creationReceipt"]
   ) {
     const locked = await this.service.lockOrderForUpdate(tenantId, orderId, tx);
-    const quote = await this.business.loadQuote(tenantId, context, locked.quoteId, tx);
+    const pricing=await this.business.originalOrderPricing(tenantId,context,locked,tx);
+    const {quote,order:pricingOrder}=pricing;
     const dueAt = locked.fulfillmentMode === "carrier_shipping" ? rentalOrderDueAt(locked) : (locked.effectiveEndAt ?? locked.endAt);
     const effectiveExtensions = (await this.service.listOrderExtensions(tenantId, orderId, tx))
       .filter((row) => row.status === "effective");
     const extensions = effectiveExtensions.at(-1)?.pricingSnapshot;
     const hasExchange = locked.allocations.some(row => (row.status === "picked_up" || row.status === "locked") && row.metadata?.exchangeId);
-    const changes = includeEarlyReturn || hasExchange ? await this.service.listOrderChanges(tenantId, orderId, tx) : [];
+    const originalChanges = includeEarlyReturn || hasExchange ? await this.service.listOrderChanges(tenantId, orderId, tx) : [];
+    const changes=originalPricingChanges(originalChanges,pricing.basis);
     const quantityScope = partialReturnItems
       ? returnedQuantitiesOf(locked, partialReturnItems)
       : outstandingQuantitiesOf(locked);
@@ -2583,8 +2783,8 @@ export class RentalCoreController {
       if (bundleReview(actualReturnedAt)) return 0;
       if (!hasExchange) return this.business.calculateOverdueCharge(tenantId, context, quote, actualReturnedAt, dueAt,
         quantityScope, { ruleSnapshot: locked.ruleSnapshot });
-      const extendedSources = this.business.exchangeReturnPricingSources(tenantId, context, quote, locked, effectiveExtensions, changes, partialReturnItems);
-      const slices = returnPricingSlices(tenantId, this.service.resolveWorkspaceId(tenantId), quote, locked, changes, partialReturnItems, extendedSources);
+      const extendedSources = this.business.exchangeReturnPricingSources(tenantId, context, quote, pricingOrder, effectiveExtensions, changes, partialReturnItems);
+      const slices = returnPricingSlices(tenantId, this.service.resolveWorkspaceId(tenantId), quote, pricingOrder, changes, partialReturnItems, extendedSources);
       const amount = roundMoney(slices.reduce((sum, slice) => sum + this.business.calculateOverdueCharge(tenantId, context,
         slice.quote, actualReturnedAt, dueAt, slice.quantities,
         { ruleSnapshot: locked.ruleSnapshot, billedLinePricing: slice.billedLinePricing }), 0));
@@ -2641,6 +2841,9 @@ export class RentalCoreController {
         earlyReturn: undefined
       };
     }
+    const earlyReturn = includeEarlyReturn
+      ? this.business.calculateEarlyReturnRefund(tenantId, context, quote, dueAt, returnedAt, extensionRentalOf(pricingOrder, effectiveExtensions), extensions, { ...pricingOrder, changes }, effectiveExtensions)
+      : undefined;
     return {
       overdue: {
         // 归还计费的规则与费率取订单冻结快照（§4.2），而非报价缓存；缺字段时计算侧回落报价并告警一次。
@@ -2649,9 +2852,8 @@ export class RentalCoreController {
         review: bundleReview(returnedAt),
         batchId
       },
-      earlyReturn: includeEarlyReturn
-        ? this.business.calculateEarlyReturnRefund(tenantId, context, quote, dueAt, returnedAt, extensionRentalOf(locked, effectiveExtensions), extensions, { ...locked, changes }, effectiveExtensions)
-        : undefined
+      earlyReturn: earlyReturn ? { ...earlyReturn,
+        ...(earlyReturn.requiresReview && creationReceipt ? { pricingBasis: feeReviewPricingBasis(pricing, creationReceipt) } : {}) } : undefined
     };
   }
 
@@ -2716,11 +2918,25 @@ export class RentalCoreController {
         throw new BadRequestException("员工端只能提交当前员工上传的检查影像");
       }
     }
+    let warehouseProof: string[] | undefined;
     if (current.fulfillmentMode === "carrier_shipping" && stage === "return") {
-      await this.assertCarrierProofFiles(req, id, evidenceIds, ["return-evidence", "carrier-shipment-evidence"]);
       if (partialReturn) throw new ConflictException("承运寄送须仓库整单验收后统一结算，不能部分归还");
+      // 员工签字已按原批次核过，随检查留存。仓库里程碑必须另有实收凭证，不能以签字代替。
+      const proofIds = getRequestIdentity()?.staffApi
+        ? evidenceIds.filter(fileId => fileId !== body.handoverSignatureFileAssetId) : evidenceIds;
+      warehouseProof = await this.assertCarrierProofFiles(req, id, proofIds, ["return-evidence", "carrier-shipment-evidence"]);
     }
     const submissionBody = { ...body, attachments, ...(getRequestIdentity()?.staffApi ? { operator: req.user.displayName } : {}) };
+    const inspectionFallbackKey = `order.inspection:${id}:${stage ?? "unknown"}:${body.returnBatchNo ?? "whole"}`;
+    // 同一份原请求同时形成收据指纹与待审原件引用；returnedAt 不进入幂等请求。
+    const inspectionRequest = {
+      orderId: id, templateId: submissionBody.templateId, results: submissionBody.results,
+      returnItems: submissionBody.returnItems ?? [], returnBatchNo: submissionBody.returnBatchNo,
+      exceptions: submissionBody.exceptions ?? [],
+      // 照片/证据属于原请求事实，补证据不能误回放为同一次提交。
+      attachments: submissionBody.attachments ?? [],
+      handoverSignatureFileAssetId: submissionBody.handoverSignatureFileAssetId, carrierActualAt: submissionBody.carrierActualAt
+    };
     // 逾期费与提前归还退款都在事务内锁单之后重算（见 returnCharges）。这里只留下
     // 与订单当前事实无关的判定。
     if (stage === "pickup" && current.fulfillmentMode !== "carrier_shipping") await this.business.assertPickupOpenAt(tenantId, context, current.fulfillmentLocationId, returnedAt, current.fulfillmentMode);
@@ -2732,25 +2948,15 @@ export class RentalCoreController {
       tenantId,
       action: "order.inspection",
       key: inspectionKey,
+      // 检查、实物、资金与原收据必须同办，单独给交接有界时间，不拆事务或跳过复核。
+      transactionTimeoutMs: 15000,
       // 键按订单 + 阶段：同一阶段的检查只应生效一次，换阶段是另一个动作。
       // 不纳入订单当前状态（理由见执行器注释），也不纳入 returnedAt——
       // 那是服务端每次取的当前时间，纳入后每次重试都算出新键，幂等直接失效。
       // 分批归还按调用方给的批次号区分，整单归还固定用 "whole"。
-      fallbackKey: `order.inspection:${id}:${stage ?? "unknown"}:${body.returnBatchNo ?? "whole"}`,
+      fallbackKey: inspectionFallbackKey,
       // returnedAt 同样不能进指纹，否则重试必然被判为"同键不同内容"而 409。
-      request: {
-        orderId: id,
-        templateId: submissionBody.templateId,
-        results: submissionBody.results,
-        returnItems: submissionBody.returnItems ?? [],
-        returnBatchNo: submissionBody.returnBatchNo,
-        exceptions: submissionBody.exceptions ?? [],
-        // 检查照片/证据引用属于请求事实的一部分；必须进入幂等指纹，
-        // 否则同一批次先空提交、后补证据会被错误当作同一次请求回放。
-        attachments: submissionBody.attachments ?? [],
-        handoverSignatureFileAssetId: submissionBody.handoverSignatureFileAssetId,
-        carrierActualAt: submissionBody.carrierActualAt
-      },
+      request: inspectionRequest,
       orderId: id,
       run: async (tx) => {
         if (stage === "pickup") {
@@ -2777,27 +2983,31 @@ export class RentalCoreController {
               tx,
               partialReturn ? body.returnItems : undefined,
               partialReturn ? (body.returnBatchNo ?? inspectionKey ?? "inspection-return") : undefined,
-              !partialReturn
+              !partialReturn,
+              { action: "order.inspection", idempotencyKey: inspectionKey ?? inspectionFallbackKey, requestHash: requestFingerprint(inspectionRequest) }
             )
           : undefined;
         overdueAmount = charges?.overdue.amount ?? 0;
-        if (stage === "return" && current.fulfillmentMode === "carrier_shipping") {
+        let handoff: { carrierName: string; trackingNumber: string } | undefined;
+        if (warehouseProof) {
           const events = await this.carrierShipmentEvents(tenantId, id, tx);
           const error = carrierShipmentEventError({
             mode: current.fulfillmentMode, orderStatus: current.status, eventType: "warehouse_received", occurredAt: returnedAt,
             events: events.map((row) => ({ type: row.type as RentalCarrierShipmentEventType, occurredAt: row.occurredAt }))
           });
           if (error) throw new ConflictException(`${error}；保持库存占用并转人工核实`);
+          handoff = events.find(row => row.type === "customer_handoff");
+          if (!handoff) throw new ConflictException("缺少客户交寄运单，不能登记仓库验收");
+          const parcel = events.find(row => row.type === "customer_handoff")?.parcelContents;
+          if (parcel) assertCarrierParcelItems(await this.service.lockOrderForUpdate(tenantId, id, tx), parcel);
         }
         const created = await this.service.createInspection(tenantId, id, submissionBody, req.user.displayName, charges ?? {}, tx);
-        if (stage === "return" && current.fulfillmentMode === "carrier_shipping") {
-          const handoff = (await this.carrierShipmentEvents(tenantId, id, tx)).find((row) => row.type === "customer_handoff");
-          if (!handoff) throw new ConflictException("缺少客户交寄运单，不能登记仓库验收");
+        if (handoff && warehouseProof) {
           await tx.rentalCarrierShipmentEvent.create({
             data: {
               tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id,
               type: "warehouse_received", occurredAt: new Date(returnedAt), carrierName: handoff.carrierName,
-              trackingNumber: handoff.trackingNumber, evidenceFileAssetIds: evidenceIds,
+              trackingNumber: handoff.trackingNumber, evidenceFileAssetIds: warehouseProof,
               recordedBy: req.user.displayName,
               idempotencyKey: createHash("sha256").update(`${id}:warehouse-received:${inspectionKey ?? evidenceBatchId}`).digest("hex")
             }
@@ -2866,6 +3076,7 @@ export class RentalCoreController {
     const context = (await this.context(tenantId));
     const current = await this.service.getOrder(tenantId, id);
     const handoverBatchId = idempotencyKeyOf(req) ?? `order.handover:${id}:${stage}`;
+    const handoverRequest = { orderId: id, stage, handoverSignatureFileAssetId: body.handoverSignatureFileAssetId };
     await this.assertStaffHandoverEvidence(req, current, stage, handoverBatchId, body.handoverSignatureFileAssetId);
     const returnedAt = new Date().toISOString();
     if (stage === "pickup") {
@@ -2883,7 +3094,7 @@ export class RentalCoreController {
       action: "order.handover",
       key: idempotencyKeyOf(req),
       fallbackKey: `order.handover:${id}:${stage}`,
-      request: { orderId: id, stage, handoverSignatureFileAssetId: body.handoverSignatureFileAssetId },
+      request: handoverRequest,
       orderId: id,
       run: async (tx) => {
         if (stage === "pickup") {
@@ -2897,7 +3108,8 @@ export class RentalCoreController {
             { skipRentalPayment: usesCredit }
           );
         }
-        const charges = stage === "return" ? await this.returnCharges(tenantId, context, id, returnedAt, tx) : undefined;
+        const charges = stage === "return" ? await this.returnCharges(tenantId, context, id, returnedAt, tx, undefined, undefined, true,
+          { action: "order.handover", idempotencyKey: handoverBatchId, requestHash: requestFingerprint(handoverRequest) }) : undefined;
         overdueAmount = charges?.overdue.amount ?? 0;
         const completed = await this.service.completeHandoverWithoutInspection(tenantId, id, stage, overdueAmount, tx, req.user.displayName, charges?.earlyReturn,
           charges?.overdue.review ? { ...charges.overdue.review, returnedAt: charges.overdue.returnedAt } : undefined);
@@ -3139,7 +3351,7 @@ export class RentalCoreController {
           customerResponseHistory: [],
           reviewReason: body.reason,
           liability: body.liability ?? "undetermined",
-          waiverDecision: body.decision === "approved" ? body.waiverDecision : undefined,
+          waiverDecision: body.decision === "approved" && approvedAmount > 0 ? body.waiverDecision : undefined,
           assessedDamageAmount: approved.assessedDamageAmount,
           waiverCustomerChargeCeiling: approved.waiverCustomerChargeCeiling,
           waiverOccurrenceId: approved.waiverOccurrenceId,

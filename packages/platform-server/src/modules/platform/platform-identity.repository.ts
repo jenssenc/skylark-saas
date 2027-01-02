@@ -80,11 +80,12 @@ export class PlatformIdentityRepository {
     now: Date;
   }): Promise<{ user: SystemUserRow; workspaceId: string | null } | undefined> {
     this.requireSessionExtension(input.sessionId);
+    // 原会话按 UTC 写入无时区列，Prisma 的 Date 参数带时区。两条查询都先换算参数，避免数据库时区改变到期点。
     const rows = await this.prisma.$queryRaw<PostgresCurrentIdentityRow[]>`
       WITH selected_session AS (
         SELECT "id", "userId", COALESCE("audience", 'operator') AS "audience", "currentWorkspaceId", "expiresAt", "revokedAt"
         FROM auth_sessions
-        WHERE "id" = ${input.sessionId} AND "revokedAt" IS NULL AND "expiresAt" > ${input.now}
+        WHERE "id" = ${input.sessionId} AND "revokedAt" IS NULL AND "expiresAt" > (CAST(${input.now} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
       ), valid_session AS (
         SELECT "id", "userId", "audience", "currentWorkspaceId"
         FROM selected_session
@@ -247,7 +248,7 @@ export class PlatformIdentityRepository {
         SELECT "id", "userId", "audience", "currentWorkspaceId", "expiresAt", "revokedAt"
         FROM auth_sessions
         WHERE "id" = ${input.sessionId} AND "userId" = ${input.userId} AND "audience" = ${input.audience}
-          AND "currentWorkspaceId" IS NOT DISTINCT FROM ${input.workspaceId} AND "revokedAt" IS NULL AND "expiresAt" > ${input.now}
+          AND "currentWorkspaceId" IS NOT DISTINCT FROM ${input.workspaceId} AND "revokedAt" IS NULL AND "expiresAt" > (CAST(${input.now} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
       ), selected_user AS (
         SELECT u."id", u."tenantId", u."account", u."displayName", u."phone", u."organizationId",
           u."isPlatformAdmin", u."isSaasAdmin", u."isActive", u."mustChangePassword",

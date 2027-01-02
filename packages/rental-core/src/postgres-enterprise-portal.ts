@@ -1,5 +1,7 @@
 /** Portal activation and action grants only; never rental/payment authority.
  * Durable results are audit receipts: replay does not restore revoked grants. */
+import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
+import { postgresUtc } from "./postgres-utc";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { createHash } from "node:crypto";
@@ -66,7 +68,7 @@ export class EnterprisePortalService {
       const rows = await tx.$queryRaw<SettingsRow[]>`SELECT revision, enabled FROM enterprise_portal_tenant_settings WHERE "tenantId"=${tenantId}`;
       if ((rows[0]?.revision ?? 0) !== input.expectedRevision) throw new ConflictException({ message: "商户开通配置已变化，请重新读取", code: "enterprise_revision_conflict" });
       const revision = input.expectedRevision + 1;
-      await tx.$executeRaw`INSERT INTO enterprise_portal_tenant_settings ("tenantId", enabled, revision, "updatedAt") VALUES (${tenantId}, ${input.enabled}, ${revision}, LOCALTIMESTAMP(3)) ON CONFLICT ("tenantId") DO UPDATE SET enabled=EXCLUDED.enabled, revision=EXCLUDED.revision, "updatedAt"=LOCALTIMESTAMP(3)`;
+      await tx.$executeRaw`INSERT INTO enterprise_portal_tenant_settings ("tenantId", enabled, revision, "updatedAt") VALUES (${tenantId}, ${input.enabled}, ${revision}, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')) ON CONFLICT ("tenantId") DO UPDATE SET enabled=EXCLUDED.enabled, revision=EXCLUDED.revision, "updatedAt"=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')`;
       return { enabled: input.enabled, revision };
     });
   }
@@ -90,11 +92,11 @@ export class EnterprisePortalService {
       const revisions = new Map(memberships.map(m => [m.id, m.updatedAt]));
       if (input.grants.some(g => g.actions.length && !revisions.has(g.membershipId))) throw new ConflictException("授权对象必须为本企业当前有效管理员");
       const revision = input.expectedRevision + 1;
-      await tx.$executeRaw`INSERT INTO enterprise_corporate_portals ("tenantId", "corporateCustomerId", enabled, revision, "updatedAt") VALUES (${tenantId}, ${corporateCustomerId}, ${input.enabled}, ${revision}, LOCALTIMESTAMP(3)) ON CONFLICT ("tenantId", "corporateCustomerId") DO UPDATE SET enabled=EXCLUDED.enabled, revision=EXCLUDED.revision, "updatedAt"=LOCALTIMESTAMP(3)`;
+      await tx.$executeRaw`INSERT INTO enterprise_corporate_portals ("tenantId", "corporateCustomerId", enabled, revision, "updatedAt") VALUES (${tenantId}, ${corporateCustomerId}, ${input.enabled}, ${revision}, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')) ON CONFLICT ("tenantId", "corporateCustomerId") DO UPDATE SET enabled=EXCLUDED.enabled, revision=EXCLUDED.revision, "updatedAt"=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')`;
       await tx.$executeRaw`DELETE FROM enterprise_portal_grants WHERE "tenantId"=${tenantId} AND "corporateCustomerId"=${corporateCustomerId}`;
       for (const grant of input.grants) for (const action of grant.actions) {
         const membershipUpdatedAt = revisions.get(grant.membershipId)!;
-        await tx.$executeRaw`INSERT INTO enterprise_portal_grants ("tenantId", "corporateCustomerId", "membershipId", action, "membershipUpdatedAt") VALUES (${tenantId}, ${corporateCustomerId}, ${grant.membershipId}, ${action}, ${membershipUpdatedAt})`;
+        await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_portal_grants ("tenantId", "corporateCustomerId", "membershipId", action, "membershipUpdatedAt") VALUES (${tenantId}, ${corporateCustomerId}, ${grant.membershipId}, ${action}, ${postgresUtc(membershipUpdatedAt)})`);
       }
       return { corporateCustomerId, enabled: input.enabled, revision, grants: input.grants };
     });

@@ -23,6 +23,7 @@ Page({
     try {
       const [context, groups, asset] = await Promise.all([loadContext(), listItemGroups(), this.data.id ? getAsset(this.data.id) : Promise.resolve(undefined)]);
       if (this.data.id && !asset) { this.setData({ view: blockedState("记录不可用", "该物品不在当前经营空间") }); return; }
+      if (asset?.exit) { this.setData({ view: blockedState("资产已退出", "请从资产详情核对交接和原登记记录。") }); return; }
       this.asset = asset;
       // serialNo 是独立顶层字段；同一字段不应再渲染为 attributes 表单项。
       this.definitions = context.assetFields.filter((field) => field.scope === "asset" && field.code !== "serialNo");

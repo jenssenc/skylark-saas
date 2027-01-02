@@ -6,6 +6,7 @@ import type { CategoryEntityPreparationPatch } from "./category-governance";
 import type { RentalCategoryDefinition } from "./contracts";
 import { lockActiveCategoryBinding, type CategoryWriteBinding } from "./postgres-category-write";
 import { prepareCategoryAdoptionRecords, type CategoryPreparationRecord } from "./category-adoption-records";
+import { assetReentryFacts } from "./postgres-asset-reentry";
 import { normalizedRentalAttributeValue } from "./category-attributes";
 
 /** Plan claim changes from the locked source body and actual candidate facts.
@@ -53,9 +54,10 @@ export async function writePreparedCategoryEntities(
     tx.rentalAsset.findMany({ where, orderBy: { id: "asc" } })
   ]);
   // Includes records created after preparation, not just IDs from the old preview.
+  const reentries = await assetReentryFacts(tx, tenantId, workspaceId, assets.map(row => row.id));
   const records = prepareCategoryAdoptionRecords(target,
     groups.map((row) => ({ ...row, attributes: row.attributes as Record<string, unknown> })),
-    assets.map((row) => ({ ...row, attributes: row.attributes as Record<string, unknown> })), patches, "collection");
+    assets.map((row) => ({ ...row, ...reentries.get(row.id), attributes: row.attributes as Record<string, unknown> })), patches, "collection");
   const affected = affectedCategoryUniqueFields(source, target, {
     itemGroups: groups.map(row => ({ ...row, attributes: row.attributes as Record<string, unknown> })),
     assets: assets.map(row => ({ ...row, attributes: row.attributes as Record<string, unknown> }))

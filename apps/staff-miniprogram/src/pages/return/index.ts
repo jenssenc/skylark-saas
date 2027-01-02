@@ -11,6 +11,8 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessRange } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, relaunch, toast } from "../../core/ui";
 import { uploadStaffImage } from "../../api/uploads";
+import { carrierReturnProof } from "../../api/carrier-return-proof";
+import { checkDispatchStop, dispatchTarget, recheckDispatchStop, returnableItem, returnToTask } from "../dispatch/handover";
 import { emptyInspectionHandover, handoverPageSession, showInspectionHandover, clearInspectionHandoverPage,
   hideInspectionHumanForm, recoverInspectionSignature, readInspectionHandoverReceipt, previewInspectionHumanValues,
   adoptInspectionHumanValues, cancelInspectionHumanValues, openInspectionHumanReview, beginInspectionFormEdit,
@@ -27,8 +29,19 @@ import { openInspectionTaskPage, clearInspectionTaskPage, hideInspectionTaskPage
 /** 逐设备卡：一台可归还资源一张卡，卡内是本次归还的选择/数量与**逐台**勾选的 boolean 验收项。 */
 interface ReturnAllocation { id: string; title: string; identifier: string; max: number; quantity: string; selected: boolean; fields: InspectionFieldRow[]; }
 
-/** 归还时以订单费用行区分的异常费用（损坏/逾期/取消）。 */
-const EXCEPTION_CHARGE_TYPES = ["damage", "overdue", "cancellation"];
+// 原订单费用行和应付各自列示。验收不会按本趟回收数量拆款或确认实收。
+function orderFees(order?: RentalOrder) {
+  const lines = order?.chargeLines;
+  return {
+    currency: order?.currency ?? "",
+    feeRent: order?.rentalAmount ?? null,
+    feeFinal: order?.finalPayableAmount ?? null,
+    chargeLinesKnown: Array.isArray(lines),
+    charges: (lines ?? []).map((line, index) => ({
+      key: index + ":" + line.code, label: line.name || line.code || "费用项待核实", amount: line.amount ?? null
+    }))
+  };
+}
 
 /** Local display witness from the original session. Token rotation and code
  * ordering are not permission changes; the server still authorizes every read. */
@@ -45,10 +58,15 @@ function inspectionReadBlock(): ViewState | null {
   return can("rental-os:order:return") ? null : blockedState("无归还权限", "请联系管理员授权");
 }
 
+const { fulfillmentPending, fulfillmentUnavailable, fulfillmentCanRead, fulfillmentMessage, signaturePending, signatureCanRecover, humanFormPreview } = emptyInspectionHandover();
+const { currency, feeRent, feeFinal, chargeLinesKnown, charges } = orderFees();
+
 Page({
   behaviors: [themeBehavior],
-  data: { ...emptyInspectionHandover(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, currency: "", feeRent: 0, feeException: 0, feeOther: 0, feeFinal: 0, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
+  data: { carrierShipping: false, carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "", fulfillmentPending, fulfillmentUnavailable, fulfillmentCanRead, fulfillmentMessage, signaturePending, signatureCanRecover, humanFormPreview, currency, feeRent, feeFinal, chargeLinesKnown, charges, aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, dispatchBatch: false, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
   order: undefined as RentalOrder | undefined,
+  task: undefined as ReturnType<typeof dispatchTarget>,
+  collected: undefined as Map<string, number> | undefined,
   template: undefined as RentalInspectionTemplate | undefined,
   boolCodes: [] as string[],
   signatureContext: undefined as WechatMiniprogram.CanvasContext | undefined,
@@ -61,13 +79,15 @@ Page({
   inspectionContextUnsubscribe: undefined as (() => void) | undefined,
   inspectionUploadAbort: undefined as (() => void) | undefined,
   clearInspectionContext() {
+    this.collected = undefined;
+    this.setData({ carrierShipping: false, carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "" });
     this.inspectionPageEpoch++; clearInspectionPageMedia(this); this.inspectionUploadAbort?.(); this.inspectionUploadAbort = undefined;
     clearInspectionHandoverPage(this);
     this.order = undefined; this.template = undefined; this.boolCodes = []; this.inspectionLoadedScope = '';
     this.signatureDrawing = false; this.signatureContext = undefined;
     clearInspectionPage(this); clearInspectionTaskPage(this);
     this.setData({ orderNo: '', customer: '', phone: '', period: '', returnLocation: '', sharedFields: [], busy: false, uploading: false,
-      signatureDrawn: false, signatureFileAssetId: '', templateName: '', noTemplate: true, error: '', aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', allocations: [], currency: '', feeRent: 0, feeException: 0, feeOther: 0, feeFinal: 0 });
+      signatureDrawn: false, signatureFileAssetId: '', templateName: '', noTemplate: true, error: '', aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', allocations: [], dispatchBatch: false, ...orderFees() });
   },
   observeInspectionAccess() {
     const key = inspectionReadAccessKey();
@@ -104,7 +124,9 @@ Page({
     restoreInspectionHandover(this, 'return', () => createOriginalHandoverKey('return.handover', this.data.id), 'return.handover');
   },
   async onReadHandoverReceipt() {
-    if (await readInspectionHandoverReceipt(this, this.handoverSession())) {
+    const session = this.handoverSession();
+    if (await readInspectionHandoverReceipt(this, session) && session.current()) {
+      if (this.task && returnToTask(this.getOpenerEventChannel(), this.data.id, session.receiptQuery())) return;
       toast('已核对原归还提交', { icon: 'success' }); relaunch(buildUrl(ROUTES.order, { id: this.data.id }));
     }
   },
@@ -122,10 +144,16 @@ Page({
     finally { if (work.current()) { this.setData({ uploading: false }); showInspectionHandover(this, session); } }
   },
   onHide() { this.inspectionPageShown = false; this.inspectionPageEpoch++; this.inspectionUploadAbort?.(); this.inspectionUploadAbort = undefined;
+    this.setData({ carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "" });
     hideInspectionHumanForm(this);
     stopInspectionPageRecording(this, true); cancelInspectionPageUpload(this); hideInspectionPage(this); hideInspectionTaskPage(this); this.setData({ uploading: false, busy: false, aiInspectionRecording: false, aiInspectionMediaBusy: false }); },
   onUnload() { this.inspectionPageShown = false; this.clearInspectionContext(); this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined; },
-  onLoad(query: Record<string, string>) { this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext(); const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48); this.setData({ id: query.id ?? "", signatureWidth: width }); },
+  onLoad(query: Record<string, string>) {
+    this.task = dispatchTarget(query);
+    this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext();
+    const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48);
+    this.setData({ id: query.id ?? "", signatureWidth: width });
+  },
   onShow() {
     this.inspectionPageShown = true;
     if (!isSignedIn()) { this.clearInspectionContext(); this.inspectionPageShown = false; relaunch(ROUTES.login); return; }
@@ -138,6 +166,7 @@ Page({
     if (this.inspectionReadRequired) return;
     if (this.inspectionLoadedScope !== inspectionPageScopeKey()) this.clearInspectionContext();
     this.restoreHandover();
+    this.showCarrierProof();
     void this.selectComponent('#ai-inspection-assist')?.hostShow?.(); showInspectionTaskPage(this);
     if (!this.order) void this.load();
   },
@@ -174,22 +203,117 @@ Page({
       const sharedFields = allRows.filter((row) => row.type !== "boolean");
       this.boolCodes = boolRows.map((row) => row.code);
       const idLabel = terms().identifierLabel;
-      const allocations: ReturnAllocation[] = order.allocations.filter((row) => row.status === "picked_up").map((row) => { const line = order.lines.find((entry) => entry.id === row.orderLineId); return { id: row.id, title: row.metadata?.itemGroupName ?? line?.itemGroupName ?? row.itemGroupId ?? terms().itemGroupLabel, identifier: row.assetNo ? `${idLabel} ${row.assetNo}` : `×${row.quantity}`, max: row.quantity, quantity: String(row.quantity), selected: true, fields: boolRows.map((field) => ({ ...field })) }; });
-      const timeZone = context.locations.find((row) => row.id === order.returnLocationId)?.timezone ?? "Asia/Shanghai";
-      const feeException = (order.chargeLines ?? []).filter((row) => EXCEPTION_CHARGE_TYPES.includes(row.type)).reduce((sum, row) => sum + row.amount, 0);
-      const feeRent = order.rentalAmount ?? 0;
-      const feeFinal = order.finalPayableAmount ?? 0;
-      this.setData({ view: readyState(), orderNo: order.orderNo, customer: order.customerName, phone: maskPhone(order.contactPhone), period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone), itemLabel: terms().itemLabel, pickupLabel: terms().pickupLabel, returnLabel: terms().returnLabel, returnLocation: order.returnLocationName ?? order.fulfillmentLocationName, allocations, sharedFields, hasBulk: boolRows.length > 0, templateName: this.template?.name ?? "无需检查模板", noTemplate: !this.template, currency: order.currency ?? "", feeRent, feeException, feeOther: feeFinal - feeRent - feeException, feeFinal, error: "" }, () => { if (work.current()) this.initSignatureCanvas(); });
+      const allocations: ReturnAllocation[] = order.allocations.filter(returnableItem).map(row => {
+        const line = order.lines.find(entry => entry.id === row.orderLineId);
+        const identifier = row.assetNo ? idLabel + " " + row.assetNo : "×" + row.quantity;
+        return { id: row.id, title: row.metadata?.itemGroupName ?? line?.itemGroupName ?? row.itemGroupId ?? terms().itemGroupLabel,
+          identifier: row.metadata?.exchangeId ? identifier + " · 换入件" : identifier, max: row.quantity, quantity: String(row.quantity),
+          selected: true, fields: boolRows.map(field => ({ ...field })) };
+      });
+      if (this.task) {
+        const listed = await checkDispatchStop(this.task, order, "return");
+        if (!work.current()) return;
+        this.collected = listed;
+        for (const row of allocations) {
+          const count = listed.get(row.id);
+          row.selected = count !== undefined;
+          row.quantity = count === undefined ? "" : String(count);
+          row.identifier += count === undefined ? " · 非本趟回收" : " · 本趟回收 " + count + " · " + row.id;
+        }
+      }
+      const timeZone = context.locations.find((row) => row.id === (order.returnLocationId ?? order.fulfillmentLocationId))?.timezone ?? "Asia/Shanghai";
+      this.setData({ view: readyState(), orderNo: order.orderNo, customer: order.customerName, phone: maskPhone(order.contactPhone),
+        period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone), itemLabel: terms().itemLabel,
+        pickupLabel: terms().pickupLabel, returnLabel: terms().returnLabel, returnLocation: order.returnLocationName ?? order.fulfillmentLocationName,
+        allocations, sharedFields, dispatchBatch: !!this.task, hasBulk: boolRows.length > 0, carrierShipping: order.fulfillmentMode === "carrier_shipping",
+        templateName: this.template?.name ?? "无需检查模板", noTemplate: !this.template, ...orderFees(order), error: ""
+      }, () => { if (work.current()) this.initSignatureCanvas(); });
+      this.showCarrierProof();
     } catch (error) { if (work.current()) this.setData({ view: errorState(error) }); }
   },
-  onToggleAllocation(event: WechatMiniprogram.SwitchChange) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`allocations[${index}].selected`]: Boolean(event.detail.value), error: "" }); },
-  onQuantity(event: WechatMiniprogram.Input) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`allocations[${index}].quantity`]: String(event.detail.value ?? ""), error: "" }); },
+  onToggleAllocation(event: WechatMiniprogram.SwitchChange) {
+    const index = Number(event.currentTarget.dataset.index);
+    if (this.task || this.data.carrierShipping || !this.data.allocations[index] || !beginInspectionFormEdit(this)) return;
+    this.setData({ [`allocations[${index}].selected`]: Boolean(event.detail.value), error: "" });
+  },
+  onQuantity(event: WechatMiniprogram.Input) {
+    const index = Number(event.currentTarget.dataset.index);
+    if (this.task || this.data.carrierShipping || !this.data.allocations[index] || !beginInspectionFormEdit(this)) return;
+    this.setData({ [`allocations[${index}].quantity`]: String(event.detail.value ?? ""), error: "" });
+  },
   onFieldInput(event: WechatMiniprogram.Input) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: String(event.detail.value ?? ""), error: "" }); },
   onFieldBool(event: WechatMiniprogram.SwitchChange) { if (!beginInspectionFormEdit(this)) return; const ai = Number(event.currentTarget.dataset.ai); const fi = Number(event.currentTarget.dataset.fi); this.setData({ [`allocations[${ai}].fields[${fi}].checked`]: Boolean(event.detail.value), error: "" }); },
   onFieldSelect(event: WechatMiniprogram.PickerChange) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: this.data.sharedFields[index]?.options[Number(event.detail.value)] ?? "", error: "" }); },
-  onBulkPass() { if (!beginInspectionFormEdit(this)) return; const allocations = this.data.allocations.map((row) => ({ ...row, fields: row.fields.map((field) => ({ ...field, checked: true })) })); this.setData({ allocations, error: "" }); },
+  onBulkPass() {
+    if (!beginInspectionFormEdit(this)) return;
+    const allocations = this.data.allocations.map(row => row.selected
+      ? { ...row, fields: row.fields.map(field => ({ ...field, checked: true })) } : row);
+    this.setData({ allocations, error: "" });
+  },
   initSignatureCanvas() { this.signatureContext = wx.createCanvasContext("returnSignature", this); },
   currentHandoverKey() { return this.handoverSession().key(); },
+  carrierProofContext() {
+    const work = captureInspectionPageWork(this), order = this.order, session = this.handoverSession();
+    if (!order || order.fulfillmentMode !== "carrier_shipping") throw new Error("当前不是原承运回仓验收");
+    const proof = carrierReturnProof(order, session.key(), () => work.current() && session.current());
+    return { work, proof };
+  },
+  showCarrierProof() {
+    this.setData({ carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false });
+    if (this.order?.fulfillmentMode !== "carrier_shipping") return;
+    try {
+      const { proof } = this.carrierProofContext(), source = proof.read();
+      this.setData({ carrierProofOperation: source?.reference.operationKey ?? "", carrierProofFile: proof.fileId(),
+        carrierProofChanged: !!source && source.orderUpdatedAt !== this.order.updatedAt });
+    } catch (error) { this.setData({ error: describeError(error).message }); }
+  },
+  async onCarrierProofUpload() {
+    if (this.data.busy || this.data.uploading || this.data.signaturePending || this.data.fulfillmentPending || this.data.fulfillmentUnavailable
+      || !beginInspectionFormEdit(this)) return;
+    let context: ReturnType<typeof this.carrierProofContext>;
+    try {
+      context = this.carrierProofContext();
+      if (context.proof.read()) { this.setData({ error: "本批已有原上传，请先核原上传号。" }); return; }
+    } catch (error) { this.setData({ error: describeError(error).message }); return; }
+    const { work, proof } = context;
+    this.setData({ uploading: true, error: "", carrierProofMessage: "" });
+    try {
+      const file = await new Promise<{ path: string; size: number }>((resolve, reject) => wx.chooseImage({ count: 1,
+        sourceType: ["camera", "album"], sizeType: ["compressed"], success: result => {
+          const chosen = result.tempFiles[0];
+          chosen ? resolve({ path: chosen.path, size: chosen.size }) : reject(new Error("未选择本批仓库实收图片"));
+        }, fail: () => reject(new Error("未取得本批仓库实收图片")) }));
+      if (!work.current()) return;
+      const mimeType = /\.png$/iu.test(file.path) ? "image/png" : /\.webp$/iu.test(file.path) ? "image/webp" : "image/jpeg";
+      await proof.upload({ ...file, fileName: "warehouse-receipt-" + Date.now() + (mimeType === "image/png" ? ".png" : mimeType === "image/webp" ? ".webp" : ".jpg"), mimeType },
+        abort => { this.inspectionUploadAbort = abort ?? undefined; });
+      if (work.current()) this.setData({ carrierProofMessage: "本批实收附件已核验，仓库实收仍须确认原归还检查。" });
+    } catch (error) { if (work.current()) this.setData({ error: describeError(error).message }); }
+    finally { if (work.current()) { this.inspectionUploadAbort = undefined; this.setData({ uploading: false }); this.showCarrierProof(); } }
+  },
+  onCarrierProofRead() { return this.readCarrierProof(false); },
+  onCarrierProofVerify() { return this.readCarrierProof(true); },
+  async readCarrierProof(verify: boolean) {
+    if (this.data.busy || this.data.uploading || verify && (this.data.fulfillmentPending || this.data.fulfillmentUnavailable)) return;
+    let context: ReturnType<typeof this.carrierProofContext>;
+    try { context = this.carrierProofContext(); }
+    catch (error) { this.setData({ error: describeError(error).message }); return; }
+    const { work, proof } = context;
+    this.setData({ uploading: true, error: "", carrierProofMessage: "" });
+    try {
+      if (verify) {
+        if (!await confirmDialog({ title: "核验原实收附件", content: "只核验本批原上传文件，不重新上传、不登记仓库实收。" }) || !work.current()) return;
+        await proof.verify();
+        if (work.current()) this.setData({ carrierProofMessage: "原附件已核验。仓库实收仍须按原检查确认。" });
+      } else {
+        const result = await proof.observe();
+        if (work.current()) this.setData({ carrierProofMessage: result.state === "observed"
+          ? "已读取原上传，原会话状态为 " + result.session.status + "，文件状态为 " + result.session.fileStatus + "。"
+          : "尚未查到本号原上传，结果待核。请保留原号，不另行上传。" });
+      }
+    } catch (error) { if (work.current()) this.setData({ error: describeError(error).message }); }
+    finally { if (work.current()) { this.setData({ uploading: false }); this.showCarrierProof(); } }
+  },
   onChooseEvidencePhoto(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy || this.data.uploading || this.data.signaturePending || this.data.fulfillmentPending || this.data.fulfillmentUnavailable) return;
     const index = Number(event.currentTarget.dataset.index), field = this.data.sharedFields[index];
@@ -200,7 +324,7 @@ Page({
     wx.chooseImage({ count: 5 - field.photos.length, sourceType: ['camera', 'album'], sizeType: ['compressed'], success: result => {
       if (!work.current() || this.data.sharedFields[index]?.code !== fieldCode) return;
       void this.uploadInspectionPhotos(index, result.tempFiles.map(file => ({ path: file.path, size: file.size })), work);
-    }, fail: () => { if (work.current()) this.setData({ error: '相机或相册不可用，可继续原人工检查' }); } });
+    }, fail: () => { if (work.current()) this.setData({ error: '拍照或相册不可用，可继续原人工检查' }); } });
   },
   async uploadInspectionPhotos(index: number, files: Array<{ path: string; size: number }>, original?: InspectionPageWorkContext) {
     let work: InspectionPageWorkContext;
@@ -316,7 +440,30 @@ Page({
       items.push({ allocationId: row.id, quantity });
     }
     if (!items.length) { this.setData({ error: "请至少选择一项归还资源" }); return; }
+    const collected = this.collected;
+    if (this.task && (!collected || items.length !== collected.size || items.some(item => collected.get(item.allocationId) !== item.quantity))) {
+      this.setData({ error: "验收项与本站实物清单不一致，请核对本次回收份额或先登记异常。" });
+      return;
+    }
     const partial = items.length !== this.data.allocations.length || items.some((item) => item.quantity !== this.data.allocations.find((row) => row.id === item.allocationId)?.max);
+    let carrierAttachments: string[] = [];
+    if (this.order.fulfillmentMode === "carrier_shipping") {
+      if (partial || !template) {
+        this.setData({ error: partial ? "承运回仓须按原检查整单验收，不能以部分归还释放在途物品。"
+          : "承运回仓需要原归还检查模板，当前模板依据待核。" });
+        return;
+      }
+      try {
+        const { proof } = this.carrierProofContext(), source = proof.read();
+        if (source && !source.fileAssetId) throw new Error("本批仓库实收原上传尚待核对，请先核原上传号");
+        const fileId = proof.fileId();
+        carrierAttachments = fileId ? [fileId] : [];
+      } catch (caught) { this.setData({ error: describeError(caught).message }); return; }
+      if (!carrierAttachments.length && !this.data.sharedFields.some(field => field.type === "photo" && field.photos.length > 0)) {
+        this.setData({ error: "请上传本批仓库实收凭据，可使用原检查照片项。签字不能代替仓库实收凭据。" });
+        return;
+      }
+    }
     const { results, error } = this.collectResults(items.map((item) => item.allocationId));
     if (error) { this.setData({ error }); return; }
     this.setData({ busy: true });
@@ -327,6 +474,10 @@ Page({
     let lockToken: string | undefined;
     try {
       if (!work.current()) return;
+      if (this.task) {
+        await recheckDispatchStop(this.task, this.order, "return", work.current);
+        if (!work.current()) return;
+      }
       const key = session.key();
       const lock = await operationLock(work.orderId, { action: "acquire" });
       lockToken = lock.token;
@@ -335,7 +486,9 @@ Page({
       const handoverSignatureFileAssetId = await this.uploadSignature(key);
       if (!work.current()) return;
       session.markSubmitted(operation, template?.id); showInspectionHandover(this, session);
-      if (template) await createInspection(work.orderId, { templateId: template.id, results, handoverSignatureFileAssetId, ...(partial ? { returnItems: items, returnBatchNo: key } : {}) }, { idempotencyKey: key, operationToken: lockToken });
+      if (template) await createInspection(work.orderId, { templateId: template.id, results, handoverSignatureFileAssetId,
+        ...(carrierAttachments.length ? { attachments: carrierAttachments } : {}),
+        ...(partial ? { returnItems: items, returnBatchNo: key } : {}) }, { idempotencyKey: key, operationToken: lockToken });
       else if (partial) await partialReturn(work.orderId, { items, batchNo: key, handoverSignatureFileAssetId }, { idempotencyKey: key, operationToken: lockToken });
       else await handover(work.orderId, "return", { idempotencyKey: key, operationToken: lockToken, handoverSignatureFileAssetId });
       if (!work.current()) return;

@@ -21,7 +21,8 @@ function load(): StoredKeys {
   const now = Date.now();
   let changed = false;
   for (const [slot, value] of Object.entries(stored)) {
-    if (!value || now - value.createdAt > MAX_AGE_MS) {
+    // 本地过期不能证明原支付未发生。创建结果失联时，保留原键至核实结果。
+    if (!value || (!slot.startsWith("payment.create:") && now - value.createdAt > MAX_AGE_MS)) {
       delete stored[slot];
       changed = true;
     }
@@ -45,7 +46,8 @@ export function actionKey(action: string, subject: string, fingerprint = ""): st
   const slot = `${action}:${subject}`;
   const keys = load();
   const existing = keys[slot];
-  if (existing && existing.fingerprint === fingerprint) return existing.key;
+  // 老版本关单后保存的指纹含上一张支付单号，不能因升级丢掉本次创建键。
+  if (existing && (existing.fingerprint === fingerprint || action === "payment.create")) return existing.key;
   const created = { key: newKey(action.replace(/[^a-z0-9]+/gi, "-")), fingerprint, createdAt: Date.now() };
   keys[slot] = created;
   writeStorage(STORAGE_KEYS.actionKeys, keys);

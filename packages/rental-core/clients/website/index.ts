@@ -15,6 +15,20 @@ import type { RentalAvailabilityLine } from "../../src/contracts";
 import { assertSupportedCatalogVersion } from "./catalog";
 
 export { assertSupportedCatalogVersion } from "./catalog";
+export { createRentalWebsiteWaitlistClient, waitlistOrderHandovers } from "../waitlist";
+export type * from "../../src/waitlist";
+export { createRentalWebsiteCycleClient, matchesCycleRefusal } from "../recurring-rental";
+export { createRentalWebsiteDispatchClient, presentPersonalCarrier } from "../dispatch";
+export type { DispatchPersonalProgress } from "../../src/transport-dispatch";
+export { createRentalWebsiteClaimMaterialsClient, type ClaimMaterialReader } from "../inspection-claim-materials";
+export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-materials";
+export type { ClientFeeItemsResponse, ClientFeeItemView, ClientResolvedFeeItemView,
+  ClientFeeResponseReceipt, ClientFeeResponseRequest, ClientFeeResponseResult } from "../../src/client-contracts";
+export { cycleQuoteBreakdown } from "../cycle-pricing";
+export { cycleBalance, cycleCashLabel } from "../cycle-balance";
+export { cycleFulfillment, cycleRenewalEnd } from "../cycle-fulfillment";
+export { currentCycleReschedule, cycleRescheduleProposalId } from "../cycle-reschedule";
+export type * from "../../src/recurring-rental";
 export { createRentalWebsiteSessionClient, type RentalWebsiteSessionRequest } from "./session";
 export { createRentalWebsiteAuthClient, createRentalWebsiteAccountClient } from "./auth";
 export type { OwnProfileReadView, RentalWebsiteAuthPorts, RentalWebsiteAccountPorts,

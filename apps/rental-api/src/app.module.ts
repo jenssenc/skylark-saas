@@ -18,7 +18,7 @@ import { RENTAL_STAFF_INSPECTION_EVIDENCE, type RentalStaffInspectionEvidence } 
 import type { RentalHttpAccessPolicy } from "@rental-os/rental-core/http-access-policy";
 import * as shared from "@rental-os/shared";
 import { RentalDatabaseClient, RentalDatabaseModule } from "./database";
-import { composeRentalApplication, type RentalHostAssembly } from "./assembly";
+import { composeRentalApplication, type RentalHostAssembly, type RentalHostBusinessParticipants } from "./assembly";
 import { createRentalHttpRequestScope, type RentalAiHttpRequestScope } from "./http-request-scope";
 import { createRentalHttpApplicationViews } from "./http-application-views";
 import { RentalApplicationLifecycle } from "./lifecycle";
@@ -86,7 +86,7 @@ export function createRentalHostModule<Host extends RentalHostAssembly>(input: {
       inject: [RENTAL_HOST_ASSEMBLY, { token: RENTAL_STAFF_INSPECTION_EVIDENCE, optional: true }],
       useFactory: (host: Host, evidence?: RentalStaffInspectionEvidence) => {
         if (Boolean(evidence) !== Boolean(ai)) throw new Error("Rental HTTP 与可选 AI 检查参加者不属于同一组合");
-        return createRentalHttpApplicationViews({ ...host.http,
+        return createRentalHttpApplicationViews({ ...host.http, businessCallbacks: host.businessCallbacks,
           staff: { ...host.http.staff, inspectionEvidence: evidence } });
       } }], exports: [HTTP_APPLICATIONS] };
   const core = CoreHostModule.register({ imports: [assembly], inject: [RENTAL_HOST_ASSEMBLY],
@@ -125,10 +125,13 @@ export function createRentalHostModule<Host extends RentalHostAssembly>(input: {
 
 @Module({})
 export class RentalAppModule {
-  static register(options: { lock: CoreDeploymentLock; aiMode: "disabled"; legacy?: LegacyRentalDataSelection }): DynamicModule {
+  static register(options: { lock: CoreDeploymentLock; aiMode: "disabled"; legacy?: LegacyRentalDataSelection;
+    businessParticipants?: RentalHostBusinessParticipants }): DynamicModule {
     if (options?.aiMode !== "disabled") throw new Error("当前独立宿主尚未装配启用 AI 所需的原参加者");
-    return createRentalHostModule({ lock: options.lock, legacyAccess: Boolean(options.legacy),
-      assemble: (database, configuration) => composeRentalApplication({ database, configuration, ...options }),
+    const { lock, legacy, businessParticipants } = options;
+    return createRentalHostModule({ lock, legacyAccess: Boolean(legacy),
+      assemble: (database, configuration) => composeRentalApplication({ database, configuration, lock,
+        aiMode: "disabled", legacy, businessParticipants }),
       createPolicy: createRentalHostHttpPolicy, openApi: createRentalHostOpenApi });
   }
 }

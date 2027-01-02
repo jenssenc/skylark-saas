@@ -1,12 +1,17 @@
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { Prisma } from "@prisma/client";
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { RentalBusinessTenantTransaction } from "./postgres-business-fence";
 import { isConversationDraftFile, type FileAssetSummary } from '@rental-os/platform-contracts/files';
-import { getRequestIdentity, type RequestIdentity } from '@rental-os/platform-server/request-identity';
+import { getRequestIdentity, getRequestLocationIds, type RequestIdentity } from '@rental-os/platform-server/request-identity';
 import type { RentalFileAccessStorage, RentalFileFacts, RentalFileQuoteFacts, RentalCustomerFileAccess } from './file-access-ports';
 import { assertQuoteReadAccess } from './server-quote-access';
+import { isInspectionClaimUpload } from "./inspection-claim-materials-binding";
+import { CLAIM_VIEW } from "./inspection-claims";
+import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
+import { resolveClaimMaterialUpload, type ClaimStorageReader, type ClaimUploadBinding, type ClaimUploadMode } from "./inspection-claim-materials-upload";
+import type { RentalIndustryEntitlement } from "./industry-entitlements";
 
 type FileBinding = Pick<FileAssetSummary, 'id' | 'businessType' | 'uploadScene'> & { businessId?: string | null; metadata?: unknown };
 type FileActor = Partial<RequestIdentity>;
@@ -18,7 +23,13 @@ export class RentalFileBusinessAccessService {
   constructor(private readonly prisma: RentalFileAccessStorage,
     private readonly facts: RentalFileFacts,
     private readonly businessFacts: RentalFileQuoteFacts,
-    private readonly customers: RentalCustomerFileAccess) {}
+    private readonly customers: RentalCustomerFileAccess,
+    private readonly claimMaterialEntitlement?: RentalIndustryEntitlement<Prisma.TransactionClient>,
+    private readonly claimStorage?: ClaimStorageReader) {}
+
+  claimUploadSource(tenantId: string, binding: ClaimUploadBinding, mode: ClaimUploadMode, tx: Prisma.TransactionClient) {
+    return resolveClaimMaterialUpload(tx, tenantId, binding, mode, this.claimMaterialEntitlement, this.claimStorage);
+  }
 
   private actor(tenantId: string): FileActor {
     const identity = getRequestIdentity();
@@ -78,7 +89,23 @@ export class RentalFileBusinessAccessService {
     const client = tx ?? this.prisma;
     const key = this.authorityKey(tenantId), actor = this.actor(tenantId);
     const type = file.businessType, id = file.businessId;
+    if (isInspectionClaimUpload(file) && (genericLedger || !this.has(actor, [CLAIM_VIEW])
+      || !this.has(actor, ["rental-os:order:view"]))) throw new ForbiddenException("案件补件须经原业务授权");
     if (!id || !file.id || type === 'ai_knowledge_document' || isConversationDraftFile(file)) throw new ForbiddenException('文件缺少可读取的原业务绑定');
+    if (isInspectionClaimUpload(file)) {
+      const read = async (database: Prisma.TransactionClient) => {
+        const source = await this.claimUploadSource(tenantId, file, "read", database);
+        const metadata = file.metadata as Record<string, unknown>;
+        if (!source || metadata.handoverLocationId !== source.handoverLocationId)
+          throw new ForbiddenException("原补件与案件实际地点不一致");
+        await this.assertClaimInspectionRead(tenantId, file, { stage: source.handoverStage, locationId: source.handoverLocationId }, database);
+      };
+      if (tx) await read(tx);
+      else if (this.prisma.$transaction) await this.prisma.$transaction(read, { isolationLevel: "ReadCommitted" });
+      else throw new ServiceUnavailableException("案件补件读取缺少原事务");
+      if (this.authorityKey(tenantId) !== key) throw new ForbiddenException("文件读取期间授权范围已变化");
+      return;
+    }
     if (['item_group', 'rental_item_group'].includes(type) && file.uploadScene === 'item-group-image'
       && (!actor.userId || actor.audience === 'client')) {
       await this.assertPublishedImage(tenantId, actor.workspaceId!, id, file.id, client);
@@ -96,6 +123,22 @@ export class RentalFileBusinessAccessService {
       }
     }
     if (this.authorityKey(tenantId) !== key) throw new ForbiddenException('文件读取期间授权范围已变化');
+  }
+
+  /** 案件调用方先核原检查及逐件冻结引用，此处再核实际地点、材料阶段和原订单当前范围。 */
+  async assertClaimInspectionRead(tenantId: string, file: FileBinding,
+    source: { stage: "pickup" | "return"; locationId: string }, tx: Prisma.TransactionClient) {
+    const key = this.authorityKey(tenantId), actor = this.actor(tenantId);
+    const { stage, locationId } = source, locations = getRequestLocationIds();
+    this.requireOperator(actor, [CLAIM_VIEW]);
+    if (!this.has(actor, ["rental-os:order:view"])
+      || !this.has(actor, [actor.audience === "staff" ? "rental-os:order:" + stage : "system:integration:manage"])
+      || file.businessType !== "rental_order" || !file.businessId || !file.id
+      || ![stage + "-evidence", RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE].includes(file.uploadScene)
+      || !["pickup", "return"].includes(stage) || !locationId || locations !== undefined && !locations.includes(locationId))
+      throw new ForbiddenException("原案件影像缺少当前阶段或地点授权");
+    await this.facts.assertFileOrderReadAccess(tenantId, file.businessId, undefined, tx);
+    if (this.authorityKey(tenantId) !== key) throw new ForbiddenException("文件读取期间授权范围已变化");
   }
 
   private async assertPublishedImage(tenantId: string, workspaceId: string, itemGroupId: string, fileId: string, client: RentalFileAccessStorage = this.prisma) {

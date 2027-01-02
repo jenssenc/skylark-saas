@@ -4,6 +4,17 @@ import type { CorePageDescriptor, CorePageLocation } from "@rental-os/core-contr
 
 export const RENTAL_WORK_ORDER_CORE_ID = "rental";
 
+const preventiveRead = [{ resource: "preventive", action: "view" }, { resource: "maintenance", action: "view" }];
+export const PREVENTIVE_PAGES = {
+  plans: { id: "preventive", path: "/preventive", permissions: preventiveRead,
+    title: { default: "预防性养护", translations: { "en-US": "Preventive maintenance" } },
+    menu: { group: { default: "商品与资产", translations: { "en-US": "Items & assets" } }, order: 33 } },
+  detail: { id: "preventive-detail", path: "/preventive/plans/:planId", permissions: preventiveRead, parent: "preventive",
+    title: { default: "养护计划详情", translations: { "en-US": "Maintenance plan details" } } },
+  work: { id: "preventive-work", path: "/preventive/work/:workId", permissions: preventiveRead, parent: "preventive",
+    title: { default: "养护项目与验收", translations: { "en-US": "Maintenance projects and review" } } }
+} satisfies Record<string, CorePageDescriptor>;
+
 /** 原营运宿主的兼容权限码；标准Core仍按resource/action和当前授权核验。 */
 export const RENTAL_WORK_ORDER_LEGACY_PERMISSIONS: Readonly<Record<string, string>> = {
   view: rentalLegacyPermission("maintenance", "view"),

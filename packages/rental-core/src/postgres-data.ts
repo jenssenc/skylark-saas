@@ -1,7 +1,9 @@
 /** Rental新库数据计划（PostgreSQL 17），从本版不可变SQL观察实际结构与原Prisma账。
  * 只读取包内迁移；不执行DDL，不把旧混合库或迁移清单视为已部署。 */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
 import type { CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import { postgresForeignKeyExtension, postgresMigrationStatements, postgresStructureFromMigrations, readPostgresPhysicalData,
   type PostgresForeignKeyExtension } from "@rental-os/platform-core-host";
@@ -22,7 +24,18 @@ export function createRentalPostgresDataPlan(): RentalPostgresDataPlan {
 
 /** 固定安装包的同一次字节快照供新宿主使用；不再读取作者目录的另一份迁移。 */
 export function createRentalPostgresDataPlanFromRelease(release: RentalDataRelease): RentalPostgresDataPlan {
-  const statements = postgresMigrationStatements(release.migrationSql.join("\n"));
+  if (release.migrationSql.length !== release.data.migrations.length) throw new Error("Rental 迁移原文与清单未逐项对应");
+  const statements = release.migrationSql.flatMap((sql, index) => {
+    const declared = release.data.migrations[index];
+    if (declared.id !== "rental.20261229050000-operating-utc") return postgresMigrationStatements(sql);
+    // 这份纯数据修复没有结构增量。只对固定位置、原名和字节完全相同的材料省略 DDL 解析，部署与原账仍核完整链。
+    const fixed = RENTAL_DATA_MIGRATIONS[index];
+    if (!fixed || declared.id !== fixed.id || declared.file !== fixed.file || declared.sha256 !== fixed.sha256
+      || release.migrationNames[index] !== fixed.name || release.deploymentMigrationNames[index] !== corePrismaMigrationName("rental", fixed.id)
+      || createHash("sha256").update(sql).digest("hex") !== fixed.sha256)
+      throw new Error("Rental 经营时间投影修复的原文或迁移身份与本版不一致");
+    return [];
+  });
   const publicTables = new Set(["auth_sessions", "OperationLog"]);
   const publicForeignKeys: PostgresForeignKeyExtension[] = [], ownStatements: string[] = [];
   for (const statement of statements) {

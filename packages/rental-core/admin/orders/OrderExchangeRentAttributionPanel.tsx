@@ -7,11 +7,12 @@ import { RENTAL_REVENUE_CONFIRM, RENTAL_REVENUE_VIEW, type ExchangeRentReceipt,
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, Input, ListSection, Modal, Select, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalOrderSessionScope, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; exchangeId: string; operationId: string; previewToken: string };
 const pendingLabels = {
+  no_chargeable_overlap: "实际取还与计租时段没有重叠，请核对取还记录和原计租时间",
   original_basis_unverified: "原换货计价依据尚未核实", applied_charge_unverified: "原换货入账依据尚未核实",
   mixed_review_unallocated: "混合费用部分核减尚未明确租金归属", fee_period_unverified: "原换货计租期间尚未核实",
   line_unlinked: "原报价行尚未关联", net_unresolved: "原租金净额尚未核实", resource_unmapped: "当前缺少逐件资源依据",
@@ -55,7 +56,7 @@ export function OrderExchangeRentAttributionPanel({ order, scopeKey, adjustments
   useEffect(() => { choose(undefined); setModal(false); setReason(""); setNotice(""); }, [scopeKey, order.id, order.updatedAt]);
   const records = useQuery({
     queryKey: ["rental-core", "order", order.id, "exchange-rent-attributions", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent();
       const rows = await api.confirmedExchangeRentAttributions(order.id, { signal });
@@ -66,7 +67,7 @@ export function OrderExchangeRentAttributionPanel({ order, scopeKey, adjustments
   });
   const preview = useQuery({
     queryKey: ["rental-core", "order", order.id, "exchange-rent-preview", scopeKey, order.updatedAt, chosen],
-    enabled: canRead && Boolean(chosen), retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead && Boolean(chosen),
     queryFn: async ({ signal }) => {
       if (!chosen) throw new Error(t("请选择原换货"));
       assertCurrent();
@@ -98,6 +99,7 @@ export function OrderExchangeRentAttributionPanel({ order, scopeKey, adjustments
     assertCurrent();
     if (fresh?.id === order.id && fresh.updatedAt === order.updatedAt) {
       const results = await Promise.allSettled([records.refetch({ throwOnError: true }), chosen ? preview.refetch({ throwOnError: true }) : Promise.resolve(),
+        client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "funding", "confirmed-rent-cash", scopeKey] }),
         client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "exchange-rent-adjustments", scopeKey] })]);
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;

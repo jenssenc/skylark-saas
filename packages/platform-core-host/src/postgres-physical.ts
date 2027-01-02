@@ -33,7 +33,7 @@ type CatalogSnapshot = {
   tables: TableRow[];
   columns: ColumnRow[];
   indexes: IndexRow[];
-  indexOptions: Record<string, { method: string; options: number[]; customKeys: boolean }>;
+  indexOptions: Record<string, { method: string; options: number[]; customKeys: boolean; predicate?: string | null }>;
   primaryKeys: Record<string, string>;
   enumValues: Record<string, string[]>;
   checks: CheckRow[];
@@ -66,6 +66,7 @@ function matchesType(field: PostgresTableShape["columns"][number], type: string,
 export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransaction, "$queryRaw">,
   expected: readonly PostgresTableShape[], version: string): Promise<CorePhysicalDataObservation | undefined> {
   const tableNames = expected.map(table => table.name);
+  const partialNames = expected.flatMap(table => table.indexes.filter(index => index.predicateColumn).map(index => index.name));
   if (!tableNames.length || new Set(tableNames).size !== tableNames.length) throw new Error("物理平台检查须有唯一的实际表名");
   // 以文本传输整份快照，避免 Prisma 在跨引擎传递时逐字段反序列化、再编码同一份 JSON。
   const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(sql`
@@ -82,6 +83,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
     ), target_indexes AS (
       SELECT t.relname, i.indrelid, i.indexrelid, i.indkey, i.indnkeyatts, i.indisunique, i.indisprimary,
         i.indisvalid, i.indnullsnotdistinct, i.indpred IS NOT NULL AS partial, i.indexprs IS NOT NULL AS expression,
+        i.indpred,
         i.indclass, i.indcollation, i.indoption
       FROM target_tables t
       JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
@@ -116,7 +118,8 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
           CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, pos)
           LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
-          WHERE i.indisvalid AND NOT i.partial AND ord.pos <= i.indnkeyatts AND ord.attnum > 0
+          WHERE i.indisvalid AND (NOT i.partial OR i.indisunique OR ic.relname = ANY(${partialNames}::text[]))
+            AND ord.pos <= i.indnkeyatts AND ord.attnum > 0
           ORDER BY i.relname, ic.relname, ord.pos
         ) q
       ), '[]'::json),
@@ -124,6 +127,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       'indexOptions', COALESCE((
         SELECT json_object_agg(q.name, q) FROM (
           SELECT ic.relname AS name, am.amname AS method, i.indoption::int2[] AS options,
+            CASE WHEN i.partial THEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) END AS predicate,
             -- 固定迁移仅声明普通键。非默认操作符类和排序规则会改变可用的比较与索引扫描。
             (i.expression
               OR i.indclass::oid[] && ARRAY(SELECT oid FROM pg_catalog.pg_opclass WHERE NOT opcdefault)
@@ -131,8 +135,8 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           FROM target_indexes i
           JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
           JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-          WHERE i.indisvalid AND NOT i.partial
-        ) q WHERE q.method <> 'btree' OR q."customKeys" OR 0 <> ANY(q.options)
+          WHERE i.indisvalid AND (NOT i.partial OR i.indisunique OR ic.relname = ANY(${partialNames}::text[]))
+        ) q WHERE q.predicate IS NOT NULL OR q.method <> 'btree' OR q."customKeys" OR 0 <> ANY(q.options)
       ), '{}'::json),
       'primaryKeys', COALESCE((
         SELECT json_object_agg(i.relname, ic.relname)
@@ -189,7 +193,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
             OR (con.contype = 'f' AND (NOT con.convalidated OR con.confmatchtype <> 's' OR con.confdelsetcols IS NOT NULL)))
         +
         (SELECT count(*)::int FROM target_indexes i
-          WHERE i.indisunique AND (NOT i.indisvalid OR i.indnullsnotdistinct OR i.partial
+          WHERE i.indisunique AND (NOT i.indisvalid OR i.indnullsnotdistinct
             OR 0 = ANY(i.indkey::int2[])))
       )
     )::text AS "snapshot"`);
@@ -220,6 +224,12 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       if (index.primary !== undefined && index.primary !== (parsed.primaryKeys[table.name] === index.name)) return;
       const actual = Object.hasOwn(parsed.indexOptions, index.name) ? parsed.indexOptions[index.name] : undefined;
       if (actual?.customKeys || (actual?.method ?? "btree") !== (index.method ?? "btree")) return;
+      // 只承认 PG 原样反解出的单列谓词。普通索引与条件索引不可互换，额外唯一索引仍由下方逐表拒绝。
+      if (index.predicateColumn !== undefined) {
+        const quoted = '"' + index.predicateColumn.replace(/"/g, '""') + '"';
+        if (actual?.predicate !== quoted && (!/^[a-z_][a-z0-9_]*$/.test(index.predicateColumn)
+          || /^(true|false|null)$/.test(index.predicateColumn) || actual?.predicate !== index.predicateColumn)) return;
+      } else if (actual?.predicate != null) return;
       const rows = indexesByName.get(index.name);
       if (!rows || rows.length !== index.columns.length || rows.some((row, at) => Number(row.position) !== at + 1
         || (actual?.options[at] ?? 0) !== (index.sortOptions?.[at] ?? 0)
@@ -246,8 +256,9 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       fksByName.delete(key.name);
     }
   }
-  // 原摘要只覆盖五组目录行。文本快照经 JSON.parse 后没有 bigint，避免逐字段调用转换器。
-  const material = { tables, columns, indexes, checks, foreignKeys };
+  // 沿用既有五组目录行摘要。只有声明了条件索引的版本才把核实的条件计入摘要。
+  const material = { tables, columns, indexes, checks, foreignKeys,
+    ...(partialNames.length && { predicates: partialNames.sort().map(name => [name, parsed.indexOptions[name].predicate]) }) };
   const bytes = typeof snapshot === "string" ? JSON.stringify(material)
     : JSON.stringify(material, (_key, value) => typeof value === "bigint" ? value.toString() : value);
   return { version, observedAt: new Date().toISOString(), sha256: createHash("sha256").update(bytes).digest("hex") };

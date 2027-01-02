@@ -8,6 +8,8 @@
     "sheet": "/components/sheet/index",
     "ai-task-workbench": "/components/ai-native/ai-task-workbench/index",
     "ai-order-explanation": "/components/ai-native/ai-order-explanation/index",
-    "ai-entry-actions": "/components/ai-native/ai-entry-actions/index"
+    "ai-entry-actions": "/components/ai-native/ai-entry-actions/index",
+    "claim-materials": "/components/claim-materials/index",
+    "order-dispatch": "/components/order-dispatch/index"
   }
 }

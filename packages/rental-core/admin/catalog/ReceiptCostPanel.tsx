@@ -1,4 +1,6 @@
 import { CostAsOf } from "./CostAsOf";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { AssetPeriodLink } from "./AssetPeriodLink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { InputNumber } from "antd";
@@ -49,7 +51,9 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
     live.current.assertTarget(original);
   };
   const key = ["rental-core", "receipt-cost", scopeKey, target?.claimId, target?.acquisitionRevision];
+  const [form] = Form.useForm<Values>(), [editing, setEditing] = useState<{ target: CostTarget; view: ReceiptCostView; action: ReceiptCostAction; serial: number }>();
   const query = useQuery({ queryKey: key, enabled: Boolean(target), retry: false, staleTime: 0, refetchOnMount: "always",
+    refetchInterval: false, gcTime: 0, refetchOnWindowFocus: !editing, refetchOnReconnect: !editing,
     queryFn: async ({ signal }) => {
       if (!target) throw new DOMException("Aborted", "AbortError");
       check(target);
@@ -61,7 +65,6 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
     } });
   const view = target && !query.isFetching && !query.isError ? query.data : undefined;
   const snapshot = useRef(view); snapshot.current = view;
-  const [form] = Form.useForm<Values>(), [editing, setEditing] = useState<{ target: CostTarget; view: ReceiptCostView; action: ReceiptCostAction; serial: number }>();
   const serial = useRef(0);
   const editor = editing && editing.target === target && editing.view === view ? editing : undefined;
   const blocked = Boolean(pending.pending || pending.blocked || pending.unavailable);
@@ -125,8 +128,12 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
         setEditing(undefined); await refresh(); }} />} />}
     <Drawer open={Boolean(target)} onClose={() => edit.dismiss(() => { setEditing(undefined); onClose(); })} title={t("实收取得成本")}>
       {target && <><p>{t("接收关联标识")} · {target.claimId}</p><p>{t("实收份额金额")} · {target.amount === null ? t("待核实") : money(target.amount, target.currency)}</p>
+        {!editor && <ActionButton label={t("刷新记录")} onAction={refresh} pending={query.isFetching} />}
         <QueryState loading={query.isFetching || query.isLoading} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
           {view && <><p>{view.record ? t(statuses[view.record.status]) : t("尚未登记成本")}</p>{view.record && facts(view.record)}
+            {view.record?.status === "confirmed" && view.record.source.assetId && !editor && <AssetPeriodLink payments
+              assetId={view.record.source.assetId} month={businessDateKey(view.record.fields.serviceFrom, target.timeZone).slice(0, 7)}
+              check={() => check(target)} />}
             <CostAsOf key={JSON.stringify(key)} queryKey={key} id={target.claimId} timeZone={target.timeZone} render={facts}
               read={async (at, signal) => { check(target); const result = await api.receiptCostAt(target.claimId, at, { signal }); check(target); return result; }} />
             {RECEIPT_COST_ACTIONS.filter(action => allowed(target, view, action)).map(action =>
@@ -140,7 +147,8 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
         </QueryState></>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={editor && t(actions[editor.action])} onClose={() => edit.dismiss(() => setEditing(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       {editor && <Form form={form} {...edit.formProps} layout="vertical" preserve={false}>
         {(editor.action === "save" || editor.action === "correct") && <>
           <p>{t("实收份额金额")} · {money(editor.target.amount!, editor.target.currency)}</p>

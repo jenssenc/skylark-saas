@@ -1,6 +1,7 @@
 import { ConflictException } from "@nestjs/common";
 import { RentalInventoryMode, RENTAL_PRICING_UNIT_CODES, type RentalIncrementalPricingSnapshot, type RentalOrderLine,
-  type RentalOrder, type RentalOrderExchangePricingSegment, type RentalPricingRate } from "./contracts";
+  type RentalOrder, type RentalOrderChange, type RentalReservation, type RentalOrderExchangePricingSegment, type RentalPricingRate } from "./contracts";
+import { exchangeBasis } from "./exchange-inspection";
 import { isValidTimeZone } from "./business-day";
 import { roundMoney } from "./money";
 
@@ -111,4 +112,55 @@ export function currentExchangePricingIds(order: Pick<RentalOrder, "allocations"
     ids.set(allocation.orderLineId, exchangeId);
   }
   return ids;
+}
+
+/** 只有整行换货能接续已释放的原预占。沿实际分配和交接批号追到仍在手的替换件，
+ * 同型号、同数量或同一行号都不能单独证明客户仍持有整行。价格仍由原计价收据复核。 */
+export function assertExtensionReleases(order: RentalOrder, workspaceId: string, released: RentalReservation[], changes: RentalOrderChange[]) {
+  const remaining = new Map(released.map(row => [row.id, row]));
+  const changed = () => new ConflictException("换货交接与原预占不一致，请核对换出和换入实物后再续租");
+  const held = new Map<string, string>();
+  const current = currentExchangePricingIds(order);
+  const replaced = new Set<string>();
+  const byChange = new Map(changes.map(row => [row.id, row]));
+  for (const part of order.allocations) {
+    if (part.status !== "returned") continue;
+    const { exchangeId, returnReceipt: receipt, reservationId } = part.metadata ?? {};
+    if (!exchangeId || !receipt || receipt.batchId !== "exchange:" + exchangeId)
+      throw new ConflictException("已有部分归还，不能按整单自动续租，请人工处理剩余商品");
+    const change = byChange.get(exchangeId);
+    const original = reservationId && remaining.get(reservationId);
+    const { orderLineId, quantity } = part;
+    if (!change || change.tenantId !== order.tenantId || change.workspaceId !== workspaceId || change.orderId !== order.id
+      || !current.has(orderLineId) || held.has(exchangeId) || part.orderId !== order.id
+      || change.request.type !== "post_pickup_exchange" || change.request.allocationId !== part.id
+      || change.request.orderLineId !== orderLineId || exchangeBasis(change)?.linePricing?.orderLineId !== orderLineId
+      || !change.appliedAt || receipt.returnedAt !== change.appliedAt || receipt.sourceAllocationId !== part.id
+      || receipt.orderLineId !== orderLineId || receipt.quantity !== quantity || !original || original.status !== "released"
+      || original.orderLineId !== orderLineId || original.itemGroupId !== part.itemGroupId
+      || original.quantity !== quantity || original.releasedQuantity !== quantity) throw changed();
+    remaining.delete(original.id);
+    replaced.add(orderLineId);
+    held.set(exchangeId, orderLineId);
+  }
+  if (remaining.size) throw new ConflictException("原库存已有释放记录，请核对剩余商品和交接凭据后再续租");
+  // 再次换出会更新 exchangeId，上一笔换入的实际凭据仍在 pickupReceipt 中。
+  for (const part of order.allocations) {
+    const pickup = part.metadata?.pickupReceipt;
+    if (pickup?.basis !== "exchange" || !held.has(pickup.batchId)) continue;
+    const change = byChange.get(pickup.batchId)!;
+    const line = order.lines.find(row => row.id === part.orderLineId);
+    if (!line || part.orderId !== order.id || held.get(change.id) !== line.id || pickup.orderLineId !== line.id || pickup.sourceAllocationId !== part.id
+      || pickup.pickedUpAt !== change.appliedAt || pickup.quantity !== line.quantity || part.quantity !== line.quantity
+      || change.request.type !== "post_pickup_exchange" || part.itemGroupId !== change.request.replacementItemGroupId
+      || part.assetId !== change.request.replacementAssetId || part.id === change.request.allocationId
+      || (part.status !== "returned" && (part.status !== "picked_up" || part.metadata?.exchangeId !== change.id
+        || part.itemGroupId !== line.itemGroupId))) throw changed();
+    if (part.status === "returned") {
+      const next = byChange.get(part.metadata?.exchangeId ?? "");
+      if (!next || next.sequence <= change.sequence) throw changed();
+    } else if (!replaced.delete(line.id)) throw changed();
+    held.delete(change.id);
+  }
+  if (held.size || replaced.size) throw changed();
 }

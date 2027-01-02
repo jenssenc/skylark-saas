@@ -1,0 +1,177 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen {{themeClass}}">
+  <nav-bar title="我的配送与回收"></nav-bar>
+  <view class="section dispatch">
+    <view class="actions" wx:if="{{!editor.action}}">
+      <picker wx:if="{{places.length > 1}}" range="{{places}}" value="{{siteIndex}}" disabled="{{busy || loading}}" bindchange="onSite">
+        <view class="btn btn--outline">{{places[siteIndex]}}</view>
+      </picker>
+      <button class="btn" disabled="{{busy || loading}}" bindtap="onReload">重新读取</button>
+    </view>
+    <view class="actions" wx:if="{{orderNo && !editor.action}}">
+      <text selectable="true">仅看订单 {{orderNo}} 所在路线</text>
+      <button class="btn btn--small" disabled="{{busy || loading}}" bindtap="onClearOrder">清除订单筛选</button>
+    </view>
+    <view class="notice" wx:if="{{loading}}">正在核对当前获派任务…</view>
+    <view class="notice notice--danger" wx:if="{{error && !editor.action}}">{{error}}</view>
+    <view class="notice" wx:if="{{blocked}}">{{blocked}}</view>
+    <view class="card" wx:if="{{receipt}}"><text selectable="true">{{receipt}}</text></view>
+    <view class="card" wx:if="{{pending}}">
+      <view class="subtitle">{{pendingAction}}结果待核</view>
+      <text selectable="true">原操作号 {{pending}}</text>
+      <button class="btn btn--primary" disabled="{{busy || loading}}" bindtap="onRecover">仅核对原操作</button>
+    </view>
+    <block wx:if="{{!viewing && site}}">
+      <view class="actions">
+        <view class="subtitle">{{activeOnly ? '占用中的路线' : '全部获派路线'}}</view>
+        <button class="btn btn--small" disabled="{{busy || loading}}" bindtap="onFilter">{{activeOnly ? '查看全部' : '只看占用中'}}</button>
+      </view>
+      <view class="card" wx:for="{{rows}}" wx:key="id">
+        <view class="subtitle">{{item.title}}</view>
+        <text selectable="true">{{item.facts}}</text>
+        <button class="btn btn--secondary" data-id="{{item.id}}" bindtap="onOpen">查看任务</button>
+      </view>
+      <view wx:if="{{loaded && !rows.length}}" class="notice">本地点当前筛选下暂无获派路线。</view>
+      <view wx:if="{{page > 1 || more}}" class="actions">
+        <button class="btn" disabled="{{loading || busy || page <= 1}}" bindtap="onPage">上一页</button>
+        <text>第 {{page}} 页</text>
+        <button class="btn" disabled="{{loading || busy || !more}}" data-more="{{true}}" bindtap="onPage">下一页</button>
+      </view>
+    </block>
+    <button wx:if="{{viewing && !editor.action}}" class="btn" disabled="{{loading || busy}}" bindtap="onList">返回任务清单</button>
+    <block wx:if="{{title}}">
+      <view class="card">
+        <view class="subtitle">{{title}}</view>
+        <text selectable="true">{{facts}}</text>
+        <view class="note">{{purpose}}</view>
+        <view class="notice" wx:if="{{proofWarning}}">{{proofWarning}}</view>
+        <view class="notice" wx:if="{{missingManifest}}">本修订缺少可核实的装载清单，请联系调度员核对原计划。</view>
+        <view class="notice" wx:if="{{missingReturnLoad}}">返仓物品与原冻结清单无法核对，请重新读取任务，确认前保留原记录。</view>
+        <view class="notice" wx:if="{{missingReturnIncident}}">返仓起因原件待核，请核对原异常修订。</view>
+      </view>
+      <view class="card" wx:if="{{returnIncidentFacts}}">
+        <view class="subtitle">{{returnIncidentTitle}}</view>
+        <text selectable="true">{{returnIncidentFacts}}</text>
+        <view class="note">涉及数量沿原异常修订核对，实际返仓数量见原返仓清单。</view>
+      </view>
+      <view class="card" wx:if="{{incidentFacts}}">
+        <view class="subtitle">当前异常与实物保管</view>
+        <text selectable="true">{{incidentFacts}}</text>
+        <view class="note">涉及数量沿本次异常记录，费用、案件及库存处置须分别核对原单。</view>
+      </view>
+      <view class="card" wx:if="{{returnLoadFacts}}">
+        <view class="subtitle">中止返仓实物清单</view>
+        <text selectable="true">{{returnLoadFacts}}</text>
+        <view class="note">返仓登记后仍须独立接收和原订单验收，库存恢复沿原验收结果核对。</view>
+      </view>
+      <view class="card" wx:if="{{reliefFacts}}">
+        <view class="subtitle">原救援安排与待接管清单</view>
+        <text selectable="true">{{reliefFacts}}</text>
+        <view class="note">安排保留原路线和订单。实际接收人按原安排核对实物后确认接管。</view>
+      </view>
+      <view class="card" wx:for="{{stops}}" wx:key="number" wx:for-item="stop">
+        <view class="subtitle">{{stop.title}}<text wx:if="{{stop.current}}" class="tag"> · 当前站</text></view>
+        <text selectable="true">{{stop.facts}}</text>
+        <view wx:for="{{stop.items}}" wx:key="id" class="note"><text selectable="true">{{item.text}}</text></view>
+        <block wx:if="{{!editor.action}}">
+          <button class="btn" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOrder">查看原订单</button>
+          <button wx:for="{{stop.followUps}}" wx:key="revision" wx:for-item="followUp" class="btn"
+            data-stop="{{stop.number}}" data-revision="{{followUp.revision}}" disabled="{{busy || loading}}" bindtap="onFollowUp">{{followUp.title}}</button>
+          <block wx:if="{{!blocked && !pending}}">
+            <button wx:if="{{stop.recoverable}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onReadOriginal">按本站原号读取交接收据</button>
+            <button wx:if="{{stop.pickup && canPickup}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOriginal">原订单领取与检查</button>
+            <button wx:if="{{stop.receive && canReturn}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOriginal">按本站回收量办理原单验收</button>
+          </block>
+        </block>
+      </view>
+      <view wx:if="{{followUpView && !editor.action}}" class="card">
+        <view class="subtitle">原异常后续核对</view>
+        <text selectable="true">{{followUpView.facts}}</text>
+        <view class="note" wx:for="{{followUpView.items}}" wx:key="id"><text selectable="true">{{item.text}}</text></view>
+        <view class="subtitle">原检查与事后依据</view>
+        <text selectable="true">{{followUpView.inspection}}</text>
+        <view class="subtitle">本批原案件</view>
+        <text selectable="true">{{followUpView.claims}}</text>
+        <view class="subtitle">原订单通知核对</view>
+        <text selectable="true">{{followUpView.notification}}</text>
+        <block wx:if="{{followUpView.canReadNotification}}">
+          <view class="field">已持有的原通知号</view>
+          <input class="entry" maxlength="191" value="{{followUpNotificationId}}" disabled="{{busy || loading}}" bindinput="onFollowUpNotificationInput" />
+          <button class="btn" disabled="{{busy || loading || !followUpNotificationId}}" bindtap="onFollowUpNotification">只读核对原通知</button>
+        </block>
+        <view class="actions">
+          <button class="btn" data-stop="{{followUpView.stop}}" disabled="{{busy || loading}}" bindtap="onOrder">回原订单核对检查与案件</button>
+          <button class="btn" disabled="{{busy || loading}}" bindtap="onCloseFollowUp">收起后续核对</button>
+        </view>
+      </view>
+      <view wx:if="{{!editor.action && !pending && !blocked}}" class="actions">
+        <button wx:for="{{actions}}" wx:key="value" class="btn {{index === 0 ? 'btn--primary' : ''}}" disabled="{{busy}}" data-action="{{item.value}}" bindtap="onEdit">{{item.name}}</button>
+      </view>
+    </block>
+    <view id="task-editor" class="card" wx:if="{{editor.action && !pending && !blocked}}">
+      <view class="subtitle">{{editor.title}}</view>
+      <view class="note" wx:if="{{!busy}}">当前内容尚未提交，须联网核对原任务后确认登记。离开页面会清除本次输入，已提交的操作按原号核对。</view>
+      <text wx:if="{{editor.orderId}}" selectable="true">原订单 {{editor.orderId}}</text>
+      <block wx:if="{{editor.action === 'incident'}}">
+        <picker range="{{editor.incidentChoices}}" value="{{incidentIndex}}" range-key="name" disabled="{{busy}}" bindchange="onKind">
+          <view class="btn">{{editor.incidentChoices[incidentIndex].name}}</view>
+        </picker>
+        <view class="field">实物保管情况</view>
+        <textarea class="entry" auto-height="true" maxlength="500" value="{{editor.custody}}" disabled="{{busy}}" data-field="custody" bindinput="onValue"/>
+        <view class="field">联系尝试</view>
+        <input class="entry" placeholder="拒收或客户不在时必填" maxlength="500" value="{{editor.contactAttempt}}" disabled="{{busy}}" data-field="contactAttempt" bindinput="onValue"/>
+        <view class="field">位置依据</view>
+        <input class="entry" placeholder="人员或车辆故障时必填" maxlength="191" value="{{editor.positionReference}}" disabled="{{busy}}" data-field="positionReference" bindinput="onValue"/>
+      </block>
+      <view class="note" wx:if="{{editor.action === 'depart' && !editor.checks.length}}">本趟只有上门回收，出发时无送出物品。</view>
+      <view class="note" wx:if="{{editor.action === 'relief_accept'}}">原故障位置依据 {{editor.positionReference}}。逐项核实实际接管物品和数量，异常请先联系调度人员。</view>
+      <view class="note" wx:if="{{editor.action === 'relief_accept' && !editor.checks.length}}">原救援安排清单无随车物品，请核对原位置和本次接管凭证。</view>
+      <view class="note" wx:if="{{editor.action === 'backhaul'}}">逐项填写实际返仓数量。缺失的份额请填 0，已损坏且仍在车上的物品须计入清点。</view>
+      <view class="note" wx:for="{{editor.checks}}" wx:key="id">
+        <text selectable="true">{{item.title}}</text>
+        <view class="actions" wx:if="{{editor.action === 'depart' || editor.action === 'handover' || editor.action === 'relief_accept'}}">
+          <text>已核对物品与本次数量</text>
+          <switch disabled="{{busy}}" data-index="{{index}}" checked="{{item.checked}}" bindchange="onCheck" />
+        </view>
+        <input wx:else class="entry" type="number" maxlength="10" value="{{item.actual}}" disabled="{{busy}}" data-index="{{index}}" data-field="actual"
+          placeholder="{{editor.action === 'backhaul' ? '实际返仓数量（必填）' : '涉及数量，未涉及可留空'}}" bindinput="onValue" />
+      </view>
+      <view class="note" wx:for="{{editor.returns}}" wx:key="stop">
+        <text selectable="true">第 {{item.stop}} 站 · 原订单 {{item.orderId}}</text>
+        <input class="entry" placeholder="本站原归还操作号" disabled="{{busy}}" maxlength="191" value="{{item.reference}}" data-index="{{index}}" data-field="original" bindinput="onValue"/>
+      </view>
+      <block wx:if="{{editor.collection}}">
+        <view class="field">本批客户现场签字</view>
+        <view wx:if="{{signatureId}}" class="note"><text selectable="true">本批签字已上传，待登记回收 · {{signatureId}}</text></view>
+        <view wx:elif="{{uploadPending}}" class="note">
+          <text selectable="true">签字原上传待核 · {{uploadPending}}</text>
+          <button class="btn" loading="{{busy}}" disabled="{{busy}}" bindtap="onUpload">核验原上传</button>
+        </view>
+        <block wx:else>
+          <canvas class="signature" canvas-id="collectionSignature" style="width:{{signatureWidth}}px;height:160px" disable-scroll="true"
+            bindtouchstart="onSignStart" bindtouchmove="onSignMove" bindtouchend="onSignEnd" bindtouchcancel="onSignEnd"/>
+          <view class="actions"><button class="btn" disabled="{{busy}}" bindtap="onClearSign">重签</button>
+            <button class="btn btn--secondary" disabled="{{busy || !signatureDrawn}}" bindtap="onUpload">上传签字</button></view>
+        </block>
+      </block>
+      <block wx:elif="{{editor.action === 'handover' || editor.action === 'warehouse' || editor.action === 'backhaul' || editor.action === 'incident' || editor.action === 'relief_accept'}}">
+        <view class="field">{{editor.action === 'handover' ? '原领取或检查操作号' : '本次凭证编号'}}</view>
+        <input class="entry" data-field="reference" maxlength="191" disabled="{{busy}}" value="{{editor.reference}}" bindinput="onValue"/>
+      </block>
+      <view class="field">办理依据或原因</view>
+      <textarea class="entry" maxlength="500" auto-height="true" disabled="{{busy}}" data-field="reason" value="{{editor.reason}}" bindinput="onValue"/>
+      <view class="note">实际发生时间默认取本次点按确认的时刻。{{editor.editableTime ? '补登请按营业时区填写。' : '当前设备无法按营业时区补登。'}}</view>
+      <block wx:if="{{editor.editableTime}}">
+        <view class="actions">
+          <picker mode="date" value="{{editor.date}}" disabled="{{busy}}" data-field="date" bindchange="onValue"><view class="btn">{{editor.date || '日期'}}</view></picker>
+          <picker mode="time" value="{{editor.time}}" disabled="{{busy}}" data-field="time" bindchange="onValue"><view class="btn">{{editor.time || '时分'}}</view></picker>
+          <input class="entry" placeholder="秒" type="number" maxlength="2" value="{{editor.seconds}}" disabled="{{busy}}" data-field="seconds" bindinput="onValue"/>
+        </view>
+        <button class="btn btn--small" wx:if="{{editor.date || editor.time || editor.seconds}}" disabled="{{busy}}" bindtap="onResetTime">改用当前时刻</button>
+      </block>
+      <view wx:if="{{error}}" class="notice notice--danger">{{error}}</view>
+      <view class="actions"><button class="btn" disabled="{{busy}}" bindtap="onClose">关闭</button>
+        <button class="btn btn--primary" disabled="{{busy}}" loading="{{busy}}" bindtap="onSubmit">{{editor.title}}</button></view>
+    </view>
+  </view>
+</view>

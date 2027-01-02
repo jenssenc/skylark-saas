@@ -1,0 +1,60 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen {{themeClass}}"><nav-bar title="周期协议"></nav-bar>
+  <view class="section cycles">
+    <view class="muted">{{location}}</view><button class="btn" disabled="{{loading || busy}}" bindtap="onReload">按当前范围重新读取</button>
+    <view wx:if="{{pending}}" class="card"><text selectable="true">{{pending}}</text><button class="btn" disabled="{{busy || loading}}" bindtap="onOriginal">仅查询已保存的原操作</button></view>
+    <view wx:if="{{terminationPending}}" class="card"><text selectable="true">{{terminationPending}}</text><button class="btn" disabled="{{busy || loading}}" bindtap="onTerminationOriginal">仅查询原终止操作</button></view>
+    <view wx:if="{{terminationReceipt}}" class="card"><text selectable="true">{{terminationReceipt}}</text></view>
+    <view wx:if="{{error}}" class="card"><text>{{error}}</text></view><view wx:if="{{loading}}" class="muted">正在读取原件…</view>
+    <block wx:if="{{title}}">
+      <view class="card"><view class="subtitle">{{title}}</view><text selectable="true">{{facts}}</text><view wx:if="{{review}}" class="note">{{review}}</view></view>
+      <view class="card"><view class="subtitle">原周期商品</view><text selectable="true">{{items}}</text></view>
+      <view wx:if="{{orderId}}" class="card"><view class="subtitle">提前终止通知与复核</view>
+        <text selectable="true">{{terminationHistory}}</text>
+        <view class="note">通知与撤回由原客户本人办理。经办核对冻结条款、整单实际交回和原单未结事项后登记交回复核。收退款、押金、预授权与企业债权继续沿原单办理。买断尚未配置。</view>
+        <button wx:if="{{canReviewTermination}}" class="btn" loading="{{busy}}" disabled="{{busy || pending || terminationPending}}" bindtap="onTerminationReview">读取原交回复核依据</button>
+        <view wx:for="{{terminationSections}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view>
+        <view wx:if="{{terminationSections.length && !terminationReady}}" class="note">本次原依据尚不允许登记，请核对有效通知、整单归还和待还原件。</view>
+        <block wx:if="{{terminationReady}}"><checkbox-group bindchange="onTerminationAccept">
+          <label class="check"><checkbox value="contract" checked="{{terminationContract}}" disabled="{{busy || pending || terminationPending}}" />已核对冻结的终止条款与原交回依据</label>
+          <label class="check"><checkbox value="outstanding" checked="{{terminationOutstanding}}" disabled="{{busy || pending || terminationPending}}" />已确认原欠费、退款、押金和企业债权继续按原单办理</label>
+        </checkbox-group>
+          <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || terminationPending || !terminationContract || !terminationOutstanding}}" bindtap="onTerminationRecord">登记交回复核</button>
+        </block>
+      </view>
+      <view wx:if="{{preparedNote}}" class="card"><text>{{preparedNote}}</text><text selectable="true">{{preparedFacts}}</text></view>
+      <view wx:if="{{rescheduleHistoryNote || reschedules.length}}" class="card"><view class="subtitle">原改期记录</view>
+        <view wx:if="{{rescheduleHistoryNote}}" class="note">{{rescheduleHistoryNote}}</view>
+        <view wx:for="{{reschedules}}" wx:key="id" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.facts}}</text></view>
+      </view>
+      <view wx:if="{{canPrepare}}" class="card"><view class="subtitle">经办准备改期</view>
+        <view class="note">先在原报价流程取得同客户、地点、商品与保障条件的新报价。本入口仅准备提案，不代替客户确认，也不办理收退款。</view>
+        <input placeholder="新报价编号" value="{{quoteId}}" data-field="quoteId" maxlength="191" disabled="{{busy || pending || terminationPending}}" bindinput="onPrepareField" />
+        <textarea placeholder="改期原因（最多400字）" value="{{reason}}" data-field="reason" maxlength="400" disabled="{{busy || pending || terminationPending}}" bindinput="onPrepareField" />
+        <button class="btn" disabled="{{busy || pending || terminationPending || !quoteId}}" bindtap="onPreparePreview">沿原协议核对新报价</button>
+        <text wx:if="{{offerFacts}}" selectable="true">{{offerFacts}}</text>
+        <checkbox-group wx:if="{{offerReady}}" bindchange="onAcceptPrepare"><label><checkbox value="prepare" checked="{{accepted}}" disabled="{{busy || pending || terminationPending}}" />已核对区间、逐期调整、金额与原因，请客户本人确认</label></checkbox-group>
+        <button wx:if="{{offerReady}}" class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || terminationPending || !accepted || !reason}}" bindtap="onPrepare">准备提案，等待本人确认</button>
+      </view>
+      <view class="card"><view class="subtitle">原账期计划</view><view wx:for="{{periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
+      <view wx:if="{{renewalNote || renewals.length}}" class="card"><view class="subtitle">周期续约申请</view>
+        <view wx:if="{{renewalNote}}" class="note">{{renewalNote}}</view>
+        <view wx:for="{{renewals}}" wx:key="id" class="entry">
+          <view class="strong">{{item.title}}</view><text selectable="true">{{item.facts}}</text>
+          <view wx:for="{{item.periods}}" wx:for-item="period" wx:key="key" class="entry"><view>{{period.title}}</view><text selectable="true">{{period.text}}</text></view>
+        </view>
+      </view>
+      <view wx:for="{{fulfillment}}" wx:key="title" class="card"><view class="subtitle">{{item.title}}</view>
+        <view wx:for="{{item.lines}}" wx:for-item="line" class="entry"><text selectable="true">{{line}}</text></view>
+      </view>
+      <view wx:if="{{funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{funding}}</text></view>
+      <view wx:if="{{balance}}" class="card"><view class="subtitle">到期租金与收退明细</view><text selectable="true">{{balance}}</text></view>
+      <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!bills.length}}" class="note">本次未返回已出账记录。</view>
+        <view wx:for="{{bills}}" wx:key="id" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
+      <button wx:if="{{orderId && canOrder}}" class="btn btn--primary" bindtap="onOrder">核对原订单</button>
+    </block>
+    <view wx:for="{{rows}}" wx:key="id" class="card"><view class="subtitle">{{item.title}}</view><text selectable="true">{{item.text}}</text><button class="btn" data-id="{{item.id}}" bindtap="onOpen">核对原协议</button></view>
+    <view wx:if="{{loaded && !title && !rows.length}}" class="note">当前地点暂无可读取的周期协议。</view>
+    <view wx:if="{{pages}}" class="actions"><button class="btn" disabled="{{loading || page <= 1}}" data-page="{{page - 1}}" bindtap="onPage">上一页</button><view>{{page}} / {{pages}}</view><button class="btn" disabled="{{loading || page >= pages}}" data-page="{{page + 1}}" bindtap="onPage">下一页</button></view>
+  </view>
+</view>

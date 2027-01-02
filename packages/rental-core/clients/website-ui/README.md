@@ -64,3 +64,5 @@ createRoot(document.getElementById("root")!).render(
 原验证入口为 [组件与定向行为冒烟](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/scripts/storefront-render-cases.tsx>)、[租户与本人订单兼容](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/tests/tenant-website-resolve.test.cjs>)和[企业消费者](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/tests/enterprise-consumers.test.cjs>)。前端类型／内存构建与离线 fixture 只验证对应源码链路。浏览器、真实业务 HTTP／数据库、支付及生产发布沿各自验收处理。
 
 普通报价展示实际采用的原营销名称和客户说明，订单费用沿原冻结名称及金额；新展示文案不回写历史，也不扩展客户订单的原字段投影。页面只读Core已计算的金额和文案，不重选规则，也不以说明替代资格与价格结果。
+
+[本人检查费用](<components/OrderFees.tsx>)沿原订单读取已核定费用、回应和复核记录。确认或提出异议时须带该项的所见版本，旧版缺少版本时保留查看。复核调零的已回应项只读。浏览器按商户、本人、空间、订单隔离待核的检查项和操作号，断线后沿[原收据](<components/order-fee-response.ts>)查回，不保存异议内容或金额。费用确认不发起收款。

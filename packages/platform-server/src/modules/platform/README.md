@@ -11,7 +11,7 @@
 | HTTP 输入 | [Controller](platform-management.controller.ts) 与 [DTO](platform-management.dto.ts) 接收原字段和路径参数 |
 | 接口声明 | [公共管理政策](../../platform-http-policy.ts) 与 [同源 OpenAPI](../../platform-openapi.ts) 登记租户、人员和角色路径；[组织与安全声明](platform-settings-http-policy.ts) 及 [schema](platform-settings-openapi.ts) 提供对应查询和输入定义 |
 | 应用服务 | [PlatformManagementService](platform-management.service.ts) 取得当前主体，锁定原会话、租户、账号和角色，执行事务并在返回前复验权限 |
-| 主体围栏 | [PlatformPrincipalAuthority](platform-principal.authority.ts) 验证 operator audience、原会话有效期、签名空间证据和当前持久化权限 |
+| 主体围栏 | [PlatformPrincipalAuthority](platform-principal.authority.ts) 验证 operator audience、原会话有效期、签名空间证据和当前持久化权限。调用方锁定角色授权行后，可在原事务经 `/principal` 的 `lockPlatformPermissionRowsForRead` 或 `lockPlatformPermissionRowsForUpdate` 对权限主键排序，分批取共享锁或独占锁。持锁后仍须复验授权 |
 | 可信 SaaS 管理 | [assertTrustedPlatformSaasManagement](platform-saas-management.authority.ts) 从正式子出口 `@rental-os/platform-server/saas-management-authority` 接收已经认证的闭合 binding，在原调用方 Native 事务内通过同一身份仓储重读账号；保留 active、SaaS、首次改密限制和冻结的最小返回值 |
 | 仓储与持久化 | [PlatformManagementRepository](platform-management.repository.ts) 通过 [存储端口](platform-management.store.ts) 读取及维护公共表，写入和原审计在同一 Serializable 事务 |
 | 组织范围 | [原数据投影](../../common/platform-data-permission.ts) 和 [启用组织子树](../../common/organization-location-scope.ts) 将读取限制在当前租户及受权组织范围 |

@@ -19,8 +19,9 @@
       <view class="card">
         <view class="notice notice--warning">{{pendingText}}</view>
         <view class="btn-row mt-16">
-          <button class="btn btn--primary" hover-class="btn-hover" bindtap="onPay">去补款</button>
-          <button class="btn btn--secondary" hover-class="btn-hover" bindtap="onActivate" disabled="{{submitting}}">已补款，使续租生效</button>
+          <button wx:if="{{pendingAction === 'pay' && !blockedReason}}" class="btn btn--primary" hover-class="btn-hover" bindtap="onPay" disabled="{{submitting}}">核对整单待付</button>
+          <button wx:elif="{{pendingAction === 'activate' && !blockedReason}}" class="btn btn--primary" hover-class="btn-hover" bindtap="onActivate" disabled="{{submitting}}">核对并生效</button>
+          <button class="btn btn--secondary" hover-class="btn-hover" bindtap="onReload" disabled="{{submitting}}">刷新原单</button>
         </view>
       </view>
     </view>

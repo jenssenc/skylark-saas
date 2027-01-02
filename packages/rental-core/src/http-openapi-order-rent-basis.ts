@@ -1,11 +1,13 @@
-import { objectOf, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
+import { objectOf, queryParam, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
+import { ASSET_ACCOUNTING_ISSUES } from "./asset-accounting";
 import { ASSET_RENT_METHOD, ASSET_RENT_PENDING } from "./order-asset-rent";
-import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
+import { LOT_RENT_METHOD, RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ, RENT_CASH_PENDING } from "./confirmed-rent-cash";
-import { RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
+import { RENT_CASH_ALLOCATION_STATES, RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 import { EXCHANGE_ATTRIBUTION_PENDING, EXCHANGE_RENT_METHOD } from "./exchange-rent-attribution";
 import { EXTENSION_RENT_METHOD, EXTENSION_RENT_PENDING } from "./extension-rent-attribution";
+import { ASSET_COMPENSATION_SCHEMA } from "./http-openapi-asset-compensation";
 
 const id: SchemaObject = { type: "string" };
 const amount: SchemaObject = { type: "number", minimum: 0, multipleOf: 0.01 };
@@ -52,13 +54,31 @@ export const ORDER_RENT_BASIS_OPERATION: ContractOperation = {
   permissions: [RENTAL_REVENUE_VIEW], responseSchema: "OrderRentBasis"
 };
 
+const lotQuantity: SchemaObject = { ...count, maximum: 10_000_000 };
+const lotId: SchemaObject = { type: "string", format: "uuid" };
+const lotRevision: SchemaObject = { ...count, maximum: 2 };
+const lotEvidence: SchemaObject = { type: "string", minLength: 1, maxLength: 1000 };
+const lotMapping = object({ evidence: lotEvidence, portions: { type: "array", minItems: 1, maxItems: 400,
+  items: object({ allocationId: id, lotId, revision: lotRevision, quantity: lotQuantity }) } });
+const previewFields = { quoteLine: { ...count, maximum: 200 }, previewToken: token, method: { type: "string", enum: [LOT_RENT_METHOD] } as SchemaObject,
+  lotEvidence, amount, feeStartAt: instant, feeEndAt: instant,
+  assets: { type: "array", minItems: 1, maxItems: 30, items: object({ assetId: id, assetNo: { ...id, nullable: true }, lotId, lotRevision,
+    weightMillis: count, amount, roundingCent: { type: "integer", enum: [0, 1] },
+    slices: { type: "array", minItems: 1, maxItems: 400, items: object({ allocationId: id, startAt: instant, endAt: instant,
+      pickedUpAt: instant, returnedAt: instant, quantity: lotQuantity, pickupBatchId: id, returnId: id,
+      returnKind: { type: "string", enum: ["return_receipt", "carrier_handoff", "return_disposition"] } }) }
+  }) } as SchemaObject };
 export const ORDER_RENT_CONFIRMATION_SCHEMAS: Record<string, SchemaObject> = {
-  ConfirmRentInput: object({ quoteLine: count, previewToken: token, operationId: operation, reason, confirmed: { type: "boolean", enum: [true] } }),
-  ConfirmedRent: { type: "array", maxItems: 200, items: object({
+  LotRentPreviewInput: object({ quoteLine: previewFields.quoteLine, lotMapping }),
+  LotRentPreview: object(previewFields),
+  ConfirmRentInput: objectOf({ quoteLine: previewFields.quoteLine, previewToken: token, operationId: operation, reason,
+    confirmed: { type: "boolean", enum: [true] }, lotMapping }, ["quoteLine", "previewToken", "operationId", "reason", "confirmed"], false),
+  ConfirmedRent: { type: "array", maxItems: 200, items: { oneOf: [object({
     orderId: id, orderLineId: id, quoteId: id, quoteLine: count, currency: id, orderUpdatedAt: instant, previewToken: token,
     method: { type: "string", enum: [ASSET_RENT_METHOD] }, amount, feeStartAt: instant, feeEndAt: instant,
     assets: { type: "array", maxItems: 400, items: assetShare }, actorId: id, reason, recordedAt: instant
-  }) },
+  }), object({ ...previewFields, orderId: id, orderLineId: id, quoteId: id, currency: id, orderUpdatedAt: instant,
+    actorId: id, reason, recordedAt: instant })] } },
   RentConfirmationReceipt: { oneOf: [
     object({ status: { type: "string", enum: ["unknown"] } }),
     object({ status: { type: "string", enum: ["committed"] }, orderId: id, quoteLine: count, operationId: operation, previewToken: token }),
@@ -76,13 +96,15 @@ const cashEvent = { id, action: cashAction, amount, at: instant, origin: corpora
 const cashEventSchema = (extra: Record<string, SchemaObject> = {}) => objectOf({ ...cashEvent, ...extra },
   ["id", "action", "amount", "at", ...Object.keys(extra)], false);
 const cashTarget = object({ kind: { type: "string", enum: ["exchange", "extension"] }, id });
-const optionalTarget = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields).filter(key => !["target", "origin", "voided"].includes(key)), false);
+const optionalTarget = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields).filter(key => !["target", "origin", "voided", "reductionCode"].includes(key)), false);
 const entryHeader = { id, sequence: { ...count, maximum: RENT_CASH_ENTRY_LIMIT }, actorId: id, operationId: operation,
   quoteLine: count, target: cashTarget, eventId: id, origin: corporateOrigin, amount, reason, recordedAt: instant };
 const allocate: SchemaObject = { type: "string", enum: ["allocate"] }, reverse: SchemaObject = { type: "string", enum: ["reverse"] };
 const evidence: SchemaObject = { type: "string", minLength: 1, maxLength: 191 };
-const sheet = object({
+const sheet = objectOf({
   canAllocate: { type: "boolean" }, canReverse: { type: "boolean" }, sourceReversed: { type: "boolean" },
+  allocationStatus: { type: "string", enum: [...RENT_CASH_ALLOCATION_STATES],
+    description: "当前有效收退流水逐笔归属状态。外层 pending 只表示无法按单行自动归属。完整归属不代表订单结清。" },
   entries: { type: "array", maxItems: RENT_CASH_ENTRY_LIMIT, items: { oneOf: [
     optionalTarget({ ...entryHeader, kind: allocate, evidence, action: cashAction, eventAt: instant, eventAmount: amount }),
     optionalTarget({ ...entryHeader, kind: reverse, allocationId: id })
@@ -91,7 +113,7 @@ const sheet = object({
   lines: { type: "array", maxItems: RENT_CASH_TARGET_LIMIT, items: optionalTarget({ quoteLine: count, target: cashTarget,
     amount: cashSigned, collected: amount, refunded: amount, voided: amount, collectable: amount, refundable: amount,
     assets: { type: "array", maxItems: 400, items: cashAsset } }) }
-});
+}, ["canAllocate", "canReverse", "sourceReversed", "entries", "events", "lines"], false);
 const cashCommandHeader = { operationId: operation, orderUpdatedAt: instant,
   expectedSequence: { type: "integer", minimum: 0, maximum: RENT_CASH_ENTRY_LIMIT } as SchemaObject, reason };
 ORDER_RENT_CONFIRMATION_SCHEMAS.RentCashCommand = { oneOf: [
@@ -117,6 +139,34 @@ ORDER_RENT_CONFIRMATION_SCHEMAS.ConfirmedRentCash = { oneOf: [
 ] };
 const exchangeHeader = { exchangeId: id, orderLineId: id, quoteLine: count };
 const signedAmount: SchemaObject = { type: "number", multipleOf: 0.01 };
+const monthKey: SchemaObject = { type: "string", pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$" };
+const nullableSigned = { ...signedAmount, nullable: true };
+const monthlyAmounts: SchemaObject = { type: "array", items: object({ month: monthKey, amount: signedAmount }) };
+const accountingCash = object({ collected: amount, refunded: amount, voided: amount, net: signedAmount });
+const accountingFields: Record<string, SchemaObject> = {
+  orderId: id, orderUpdatedAt: instant, observedAt: instant, currency: id, timeZone: id,
+  originalNet: nullableAmount, confirmedOriginal: nullableAmount, pendingOriginal: nullableAmount,
+  confirmedAdjustments: nullableSigned, confirmedRent: nullableSigned,
+  fees: { type: "array", items: object({ code: id, type: id, amount: signedAmount, linked: { type: "boolean" } }) },
+  pendingLines: { type: "array", maxItems: 200, items: object({ quoteLine: count, amount: nullableAmount, reason: id }) },
+  lines: { type: "array", maxItems: RENT_CASH_TARGET_LIMIT, items: optionalTarget({ quoteLine: count, orderLineId: id,
+    target: cashTarget, reductionCode: id, recordedAt: instant, recordedMonth: monthKey, feeStartAt: instant, feeEndAt: instant, amount: signedAmount,
+    assets: { type: "array", maxItems: 400, items: object({ assetId: id, assetNo: { ...id, nullable: true }, amount: signedAmount,
+      months: { type: "array", maxItems: 600, items: object({ month: monthKey, amount: signedAmount, weightMillis: count,
+        roundingCent: { type: "integer", enum: [-1, 0, 1] } }) }, cash: { ...accountingCash, nullable: true },
+      cashEntries: { type: "array", nullable: true, items: object({ eventId: id, allocationId: { ...id, nullable: true },
+        reversalId: { ...id, nullable: true }, metric: { type: "string", enum: ["received", "refunded", "voided"] },
+        amount, occurredAt: instant, recordedAt: instant }) } }) }
+  }) },
+  serviceMonths: monthlyAmounts, recordedMonths: monthlyAmounts,
+  cash: { ...object({ source: accountingCash, attributed: accountingCash, unassigned: accountingCash,
+    movements: { type: "array", items: object({ eventId: id, at: instant, month: monthKey, amount,
+      kind: { type: "string", enum: ["receipt", "refund", "allocation", "reversal"] } }) }
+  }), nullable: true },
+  issues: { type: "array", items: { type: "string", enum: [...ASSET_ACCOUNTING_ISSUES] } }
+};
+ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = objectOf({ ...accountingFields,
+  cashDetail: ref("ConfirmedRentCash"),compensations: { type: "array",items: ASSET_COMPENSATION_SCHEMA } }, Object.keys(accountingFields), false);
 ORDER_RENT_CONFIRMATION_SCHEMAS.OrderExchangeRentAdjustments = object({
   orderId: id, currency: id, orderUpdatedAt: instant,
   adjustments: { type: "array", maxItems: 100, items: { oneOf: [
@@ -220,6 +270,9 @@ export const ORDER_RENT_CONFIRMATION_OPERATIONS: ContractOperation[] = [
   { method: "get", path: confirmation + "/exchange-adjustments", tag: "RentalCore", operationId: "originalExchangeRentAdjustments",
     summary: "沿已确认原租金行核对原换货已生效费用、已入账核减及待核依据",
     permissions: [RENTAL_REVENUE_VIEW], responseSchema: "OrderExchangeRentAdjustments" },
+  { method: "get", path: confirmation + "/accounting", tag: "RentalCore", operationId: "orderAssetAccounting",
+    parameters: [{ in: "path", name: "id", schema: id, required: true }, queryParam("includeCash", { type: "boolean" })],
+    summary: "按原报价、确认归属与本单收退款核对服务月、登记月和未归属差额", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "AssetAccounting" },
   { method: "get", path: confirmation + "/cash", tag: "RentalCore", operationId: "confirmedOriginalRentCash",
     summary: "沿原实收、实退与已确认权重核对租金现金归属", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "ConfirmedRentCash" },
   { method: "post", path: confirmation + "/cash/commands", tag: "RentalCore", operationId: "reconcileOriginalRentCash",
@@ -229,8 +282,11 @@ export const ORDER_RENT_CONFIRMATION_OPERATIONS: ContractOperation[] = [
     summary: "按当前财务、订单和资产授权读取本人原现金归属收据", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "RentCashReceipt" },
   { method: "get", path: confirmation, tag: "RentalCore", operationId: "confirmedOriginalRent",
     summary: "按当前授权读取已确认的原租金分摊", permissions: [RENTAL_REVENUE_VIEW], responseSchema: "ConfirmedRent" },
+  { method: "post", path: confirmation + "/lot-preview", tag: "RentalCore", operationId: "previewLotRent",
+    summary: "按原交接数量及有效批次试算租金份额，不写入确认记录", permissions: [RENTAL_REVENUE_CONFIRM],
+    requestSchema: "LotRentPreviewInput", responseSchema: "LotRentPreview" },
   { method: "post", path: confirmation + "/confirm", tag: "RentalCore", operationId: "confirmOriginalRent",
-    summary: "在原订单事务核对预览版本并确认逐件归集", permissions: [RENTAL_REVENUE_CONFIRM],
+    summary: "在原订单事务核对预览版本并确认单件或批次归集", permissions: [RENTAL_REVENUE_CONFIRM],
     requestSchema: "ConfirmRentInput", responseSchema: "RentConfirmationReceipt" },
   { method: "get", path: confirmation + "/operations/{operationId}", tag: "RentalCore", operationId: "rentConfirmationReceipt",
     summary: "按当前授权核本人原租金确认收据", permissions: [RENTAL_REVENUE_VIEW], responseSchema: "RentConfirmationReceipt" }

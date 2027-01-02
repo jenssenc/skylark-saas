@@ -1,0 +1,76 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen {{themeClass}}">
+  <nav-bar title="用料与外协"></nav-bar>
+  <view class="section materials">
+    <view wx:if="{{mode === 'loading'}}" class="muted">正在核对工单与材料…</view>
+    <button wx:else class="btn btn--outline btn--block" disabled="{{busy}}" bindtap="refresh">重新读取原工单</button>
+    <view class="notice notice--danger" wx:if="{{error}}">{{error}}</view>
+    <view class="card" wx:if="{{result}}"><text selectable="true">{{result}}</text></view>
+    <block wx:if="{{mode === 'ready'}}">
+      <view class="card">
+        <view class="subtitle">{{workNo}} · 修订 {{revision}}</view>
+        <text>原工单成本 · {{cost}}</text>
+        <text class="muted">领用和采购引用原单据。关联或撤销均不再扣库存，也不改变已确认成本。</text>
+      </view>
+      <view class="notice" wx:if="{{blocked}}">{{blocked}}
+        <button wx:if="{{other}}" bindtap="other" class="btn btn--outline" disabled="{{busy}}">返回原工单核对</button>
+      </view>
+      <view class="card" wx:elif="{{pending}}">
+        <view class="subtitle">材料登记结果待核</view><text selectable="true">{{pending}}</text>
+        <button class="btn btn--primary btn--block" bindtap="submit" disabled="{{busy}}">核对原操作</button>
+      </view>
+      <view class="card" wx:elif="{{kinds.length}}">
+        <view class="subtitle">办理关联</view>
+        <view class="buttons">
+          <button class="btn {{kind === item.kind ? 'btn--primary' : 'btn--outline'}}" wx:for="{{kinds}}" wx:key="kind" data-kind="{{item.kind}}" disabled="{{busy}}" bindtap="choose">{{item.name}}</button>
+        </view>
+        <block wx:if="{{kind}}">
+          <picker wx:if="{{projects.length > 1 && kind !== 'void'}}" range="{{projects}}" value="{{project + 1}}" disabled="{{busy}}" data-name="project" bindchange="onField">
+            <view class="choice">{{projects[project + 1]}} ›</view>
+          </picker>
+          <block wx:if="{{kind === 'consume'}}">
+            <input class="choice" maxlength="191" placeholder="按来源单号筛选" value="{{document}}" data-name="document" bindinput="onField" disabled="{{busy}}" />
+            <button class="btn btn--outline" bindtap="onSearch" disabled="{{busy}}">查询最近 200 条流水</button>
+          </block>
+          <view class="buttons" wx:if="{{kind === 'purchase'}}">
+            <button class="btn btn--outline" bindtap="onSearch" disabled="{{busy || !offset}}">返回首页</button>
+            <button class="btn btn--outline" bindtap="onNext" disabled="{{busy || !next}}">下一页</button>
+          </view>
+          <block wx:if="{{kind === 'consume' || kind === 'purchase' || kind === 'void'}}">
+            <picker wx:if="{{choices.length > 1}}" range="{{choices}}" value="{{source + 1}}" data-name="source" disabled="{{busy}}" bindchange="onField">
+              <view class="choice">{{choices[source + 1]}} ›</view>
+            </picker>
+            <text wx:elif="{{!busy && !error}}" class="muted">本页没有可关联的记录</text>
+            <input wx:if="{{kind !== 'void'}}" class="choice" type="number" maxlength="10" value="{{quantity}}" data-name="quantity" placeholder="本次实际用量" bindinput="onField" disabled="{{busy || source < 0}}" />
+          </block>
+          <block wx:if="{{kind === 'outsource'}}">
+            <input class="choice" maxlength="191" placeholder="受托服务商编号" value="{{providerId}}" data-name="providerId" bindinput="onField" disabled="{{busy}}" />
+            <input class="choice" maxlength="200" placeholder="受托服务商名称" value="{{providerName}}" data-name="providerName" bindinput="onField" disabled="{{busy}}" />
+            <input class="choice" maxlength="191" placeholder="授权委托单号" value="{{authorizationReference}}" data-name="authorizationReference" bindinput="onField" disabled="{{busy}}" />
+            <textarea class="choice" auto-height maxlength="500" placeholder="交给服务商的任务说明" value="{{task}}" data-name="task" bindinput="onField" disabled="{{busy}}" />
+          </block>
+          <input wx:if="{{kind === 'evidence'}}" class="choice" maxlength="120" placeholder="凭证用途" value="{{purpose}}" data-name="purpose" bindinput="onField" disabled="{{busy}}" />
+          <view class="entry" wx:if="{{kind !== 'void' && attachments.length}}">
+            <view class="subtitle">原工单附件</view>
+            <checkbox-group bindchange="onFiles">
+              <label wx:for="{{attachments}}" wx:key="*this"><checkbox value="{{item}}" disabled="{{busy}}" />{{item}}</label>
+            </checkbox-group>
+          </view>
+          <textarea class="choice" auto-height maxlength="500" placeholder="办理原因" value="{{reason}}" data-name="reason" bindinput="onField" disabled="{{busy}}" />
+          <button class="btn btn--primary btn--block" bindtap="submit" disabled="{{busy}}">{{kind === 'void' ? '撤销关联' : '核对并登记'}}</button>
+        </block>
+      </view>
+      <view class="card">
+        <view class="subtitle">{{before ? '更早记录' : '材料记录'}} · {{zone}}</view>
+        <text wx:if="{{!history.length}}" class="muted">暂无关联记录</text>
+        <view wx:for="{{history}}" wx:key="revision" class="entry">
+          <view class="subtitle">{{item.title}}</view>
+          <text selectable="true">{{item.detail}}</text>
+          <button wx:if="{{item.preview}}" class="btn btn--outline" data-revision="{{item.revision}}" bindtap="preview" disabled="{{busy}}">核对交给服务商的内容</button>
+        </view>
+        <view wx:if="{{preview}}" class="notice"><view class="subtitle">受托任务</view><text selectable="true">{{preview}}</text></view>
+        <button wx:if="{{older}}" class="btn btn--outline btn--block" disabled="{{busy}}" bindtap="older">更早记录</button>
+      </view>
+    </block>
+  </view>
+</view>

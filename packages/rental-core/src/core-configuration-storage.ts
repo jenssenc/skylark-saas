@@ -37,6 +37,7 @@ export type RentalCoreConfigurationStorage<TTransaction extends RentalCoreConfig
   };
 
 export interface RentalCoreConfigurationContacts<TTransaction extends RentalCoreConfigurationTransaction> {
+  industryEntitlement?: import("./industry-entitlements").RentalIndustryEntitlement<TTransaction>;
   getRequestTenantId(): string | undefined;
   getRequestWorkspaceId(): string | undefined;
   getRequestStaffLocationIds(): string[] | undefined;

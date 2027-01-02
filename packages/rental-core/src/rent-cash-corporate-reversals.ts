@@ -1,38 +1,31 @@
 /** Apply current original corporate reversals to a verified attribution history.
  * No history is deleted: reverse dependent refund attribution, then the original
  * collection attribution before assigning replacement funds. */
-import { apportionAssetRent } from "./order-asset-rent";
+import { reconciledCashPartsByLine, splitAssetCash } from "./asset-cash-portions";
 import { rentCashTargetKey, type RentCashBasis, type RentCashReconciliation } from "./rent-cash-reconciliation";
 
 export function reflectCorporateCashReversals(bases: readonly RentCashBasis[],
   sheet: Omit<RentCashReconciliation, "canAllocate" | "canReverse">) {
-  const reversed = new Set(sheet.entries.flatMap(row => row.kind === "reverse" ? [row.allocationId] : []));
   const revoked = new Set(sheet.events.filter(row => row.origin && row.reversal).map(row => row.id));
-  const active = sheet.entries.filter(row => row.kind === "allocate" && !reversed.has(row.id) && revoked.has(row.eventId));
+  if (!revoked.size) return { ...sheet, sourceReversed: false };
+  const parts = reconciledCashPartsByLine(sheet);
+  const records = new Map(bases.map(basis => [rentCashTargetKey(basis), basis]));
+  let sourceReversed = false;
   const lines = sheet.lines.map(line => {
-    const voided = active.filter(row => rentCashTargetKey(row) === rentCashTargetKey(line))
-      .reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+    const key = rentCashTargetKey(line), assigned = parts.get(key) ?? [];
+    const voided = assigned.reduce((sum, part) => sum + (revoked.has(part.event.id) ? Math.round(part.amount * 100) : 0), 0);
     if (!voided) return line;
-    const basis = bases.find(row => rentCashTargetKey(row) === rentCashTargetKey(line))!;
-    const shares = apportionAssetRent(voided / 100, basis.assets);
-    if (!shares) throw new Error("企业核销冲销分摊无法核对");
-    // Retain original cash attribution and its rounded cents. A reversal can
-    // expose an unfunded refund; show that deficit instead of inventing cash.
-    let tail = 0;
-    const assets = line.assets.map(asset => {
-      const requested = Math.round(shares.get(asset.assetId)!.amount * 100), accepted = Math.min(requested, Math.round(asset.collected * 100));
-      tail += requested - accepted;
-      return { ...asset, voided: accepted / 100, net: (Math.round(asset.net * 100) - accepted) / 100 };
-    });
-    for (const asset of [...assets].sort((a, b) => a.assetId < b.assetId ? -1 : 1)) {
-      const moved = Math.min(tail, Math.round((asset.collected - asset.voided) * 100));
-      asset.voided = (Math.round(asset.voided * 100) + moved) / 100;
-      asset.net = (Math.round(asset.net * 100) - moved) / 100;
-      tail -= moved;
-    }
-    if (tail) throw new Error("企业核销冲销尾差无法核对");
+    sourceReversed = true;
+    const basis = records.get(key);
+    const totals = basis && splitAssetCash(basis, new Map(line.assets.map(row => [row.assetId, row])), assigned);
+    // 只冲原笔实际分得的份额。无法还原到分时保留原行及可撤销的操作，逐件金额待核。
+    const assets = totals && [...totals.values()].reduce((sum, row) => sum + row.voided, 0) === voided
+      ? line.assets.map(asset => {
+        const { received, refunded, voided } = totals.get(asset.assetId)!;
+        return { ...asset, voided: voided / 100, net: (received - refunded - voided) / 100 };
+      }) : [];
     return { ...line, voided: voided / 100, collectable: 0, refundable: 0, assets };
   });
-  return { ...sheet, sourceReversed: active.length > 0, lines,
+  return { ...sheet, sourceReversed, lines,
     events: sheet.events.map(row => revoked.has(row.id) ? { ...row, remaining: 0 } : row) };
 }

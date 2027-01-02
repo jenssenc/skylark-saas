@@ -50,9 +50,12 @@ export const rentCashReceiptSchema = z.discriminatedUnion("status", [
 ]);
 export type RentCashReceipt = z.infer<typeof rentCashReceiptSchema>;
 
+export const RENT_CASH_ALLOCATION_STATES = ["no_movements", "unassigned", "partial", "complete", "reversed", "unverified"] as const;
 export interface RentCashReconciliation {
   canAllocate: boolean;
   canReverse: boolean;
+  /** 只描述本次可核的有效收退流水。旧宿主不返回此字段，不能从单行自动归属状态推断。 */
+  allocationStatus?: typeof RENT_CASH_ALLOCATION_STATES[number];
   /** A financial reversal invalidates current attribution without rewriting it. */
   sourceReversed?: boolean;
   entries: RentCashEntry[];
@@ -62,6 +65,19 @@ export interface RentCashReconciliation {
 }
 
 const cents = (value: number) => Math.round(value * 100);
+
+/** 已归属取决于每一笔有效收退的余量。相同金额的收款和退款不能用净额相抵，已撤销的分配也不计。 */
+export function rentCashAllocationStatus(sheet: Pick<RentCashReconciliation, "events" | "sourceReversed">,
+  scopeComplete: boolean): NonNullable<RentCashReconciliation["allocationStatus"]> {
+  if (!scopeComplete) return "unverified";
+  if (sheet.sourceReversed) return "reversed";
+  const events = sheet.events.filter(event => !event.reversal);
+  if (!events.length) return "no_movements";
+  if (events.some(({ amount, remaining }) => !(amount > 0 && remaining >= 0 && remaining <= amount)
+    || !Number.isSafeInteger(cents(amount)) || cents(amount) / 100 !== amount || cents(remaining) / 100 !== remaining)) return "unverified";
+  if (events.every(event => event.remaining === 0)) return "complete";
+  return events.some(event => event.remaining < event.amount) ? "partial" : "unassigned";
+}
 
 /** Fold all entries in original order. Reversal restores availability without
  * mutating evidence or allowing a refund to outlive its line's collections. */

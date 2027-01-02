@@ -9,6 +9,7 @@ import type {
 import type { FileStorageOwner } from "@rental-os/platform-server/files";
 import type { RentalAcquisitionFileApplication } from "./file-application-acquisition";
 import type { RentalAssetControlFileApplication } from "./file-application-asset-control";
+import type { RentalFileStorageApplication } from "./file-application-runtime";
 
 export const RENTAL_FILES_LEDGER = Symbol.for("rental-core.http.files.ledger");
 export const RENTAL_FILES_STORAGE = Symbol.for("rental-core.http.files.storage");
@@ -21,6 +22,7 @@ export interface RentalFileLedgerHttpApplication {
 }
 
 export interface RentalFileStorageHttpApplication {
+  assertOfflinePaymentProof?: RentalFileStorageApplication["assertOfflinePaymentProof"];
   readonly acquisitionEvidence?: Pick<RentalAcquisitionFileApplication, "create" | "complete" | "list" | "observe" | "download" | "reconcile">;
   readonly assetControlEvidence?: Pick<RentalAssetControlFileApplication, "create" | "complete" | "list" | "observe" | "download" | "reconcile">;
   createUploadSession(tenantId: string, input: CreateFileUploadSessionRequest, owner?: FileStorageOwner): Promise<FileUploadSessionSummary>;

@@ -17,6 +17,7 @@ import { createRentalCustomerApplications, type RentalCustomerApplicationDatabas
 import { createRentalIntegrationFoundation, createRentalIntegrationApplications, createRentalExchangeInspectionMedia,
   type RentalIntegrationFoundationDependencies } from "./application-integrations";
 import { createRentalApplicationParticipants, type RentalApplicationParticipantDependencies } from "./application-participants";
+import { createPreventiveScan } from "./preventive-automatic";
 import { RentalOrderConfirmationService } from "./postgres-order-confirmation";
 import { RentalExchangePreviewService } from "./postgres-exchange-preview";
 import { createRentalClientApplications, type RentalClientApplicationDatabase } from "./application-client";
@@ -28,6 +29,20 @@ import { createRentalCategoryApplications, type RentalCategoryApplicationDepende
 import { assertPublishedRentalCategoryIdentities, rentalCategoryIdentityOptions,
   type RentalCategoryIdentityReader } from "./category-identity";
 import { createRentalIndustryEntitlement } from "./industry-entitlements";
+import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-application";
+import { RecurringRentalApplication } from "./recurring-rental-application";
+import { RentalForecastApplication } from "./forecast-application";
+import { PreventiveMaintenanceApplication } from "./preventive-maintenance-application";
+import { TransportDispatchApplication } from "./transport-dispatch-application";
+import type { DispatchExternalAdapters } from "./transport-dispatch-adapters";
+import { InspectionClaimsApplication } from "./inspection-claims-application";
+import { InspectionClaimMaterialsApplication } from "./inspection-claim-materials-application";
+import { RentalInsuranceApplication } from "./rental-insurance-application";
+import type { RentalInsuranceProvider } from "./rental-insurance-ports";
+
+export type * from "./transport-dispatch-adapters";
+export type * from "./rental-insurance-ports";
+export type * from "./insurance-claim-ports";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -58,6 +73,8 @@ export interface RentalApplicationParticipants {
   allocationFailures?: ParticipantInput["failureEvents"];
   knowledge?: IntegrationInput["knowledge"];
   notificationDraftRetention?: RentalNotificationDraftRetention;
+  dispatch?: DispatchExternalAdapters;
+  insurance?: RentalInsuranceProvider;
 }
 
 /** 固定各工厂的具名实例类型，避免声明生成跨模块展开私有作业及文件清理状态。
@@ -78,6 +95,14 @@ export interface RentalApplication {
   readonly workers: ReturnType<typeof createRentalApplicationParticipants<Transaction>>;
   readonly orderConfirmation: RentalOrderConfirmationService<Transaction>;
   readonly client: ReturnType<typeof createRentalClientApplications>;
+  readonly waitlist: WaitlistApplication;
+  readonly cycles: RecurringRentalApplication;
+  readonly forecast: RentalForecastApplication;
+  readonly preventive: PreventiveMaintenanceApplication;
+  readonly dispatch: TransportDispatchApplication;
+  readonly claims: InspectionClaimsApplication;
+  readonly claimMaterials: InspectionClaimMaterialsApplication;
+  readonly insurance: RentalInsuranceApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -121,7 +146,7 @@ export function createRentalApplication(input: {
     throw new Error("启用 AI 的 Rental 应用缺少原出箱、事务事件或通知草稿读取器");
   }
   const { database, configuration, participants } = input;
-  const authSource = new RentalPostgresAuthenticationRepository(database, input.authSessionExtension);
+  const authSource = new RentalPostgresAuthenticationRepository(database, input.authSessionExtension, "postgres");
   const tenantAppearance = new TenantAppearanceProfileService(database);
   const accountAppearance = new AccountAppearanceService(database);
   const subscriptions = new SubscriptionService(database, {
@@ -131,9 +156,12 @@ export function createRentalApplication(input: {
     },
     labels: tenantId => rentalCategoryIdentityOptions(database, tenantId)
   });
+  const industryEntitlement = createRentalIndustryEntitlement<Transaction>(subscriptions);
   const foundation = createRentalDomainFoundation<Transaction>({ database, configuration, events: participants.events,
     receiptCommitted: input.receiptCommitted,
-    industryEntitlement: createRentalIndustryEntitlement<Transaction>(subscriptions) });
+    industryEntitlement, waitlistDispatch: (tx, log) => waitlist.dispatch(tx, log),
+    // 发送认领沿原通知事务回查异常、站点和收件人，不能用同一订单的其他消息代替。
+    dispatchIncident: (tx, log, recipient) => dispatch.notifications.beforeDispatch(tx, log, recipient) });
   const workerAuthority = typeof input.workerAuthority === "function" ? input.workerAuthority(foundation) : input.workerAuthority;
   const officialCalendarSources = new OfficialCalendarSourceService(database);
   const auth = new RentalAuthService(authSource, configuration, foundation.capabilities,
@@ -144,7 +172,7 @@ export function createRentalApplication(input: {
   const integrationFoundation = createRentalIntegrationFoundation({ database, configuration, secrets, operationLog,
     coreFacts: foundation.coreFacts, businessFacts: foundation.businessFacts,
     customerOperations: customers.customerOperations, funding: foundation.funding, fileAuthority: auth,
-    fileCleanupAuthority: input.fileCleanupAuthority,
+    fileCleanupAuthority: input.fileCleanupAuthority, claimMaterialEntitlement: industryEntitlement,
     readInspectionMedia: participants.readInspectionMedia, failureEvents: participants.failures,
     knowledge: participants.knowledge });
   const primary = createRentalPrimaryApplications<Transaction>({ ...foundation, database,
@@ -153,10 +181,6 @@ export function createRentalApplication(input: {
     notifications: integrationFoundation.notifications, secrets,
     notificationDraftRetention: participants.notificationDraftRetention });
   const integrations = createRentalIntegrationApplications({ foundation: integrationFoundation, core: primary.core });
-  const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
-    idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
-    corporateSettlement: customers.corporateSettlement, payments: integrations.payments,
-    authority: workerAuthority, failureEvents: participants.allocationFailures });
   const orderConfirmation = new RentalOrderConfirmationService<Transaction>(database, primary.core, primary.business,
     foundation.coreFacts, foundation.businessFacts, foundation.receipts, foundation.capabilityHooks,
     customers.corporate, customers.customerOperations, foundation.serviceCapacities,
@@ -168,6 +192,28 @@ export function createRentalApplication(input: {
     payments: integrations.payments, files: integrations.files, documents: integrations.documents,
     failures: input.aiMode === "disabled" ? null : participants.failures!, secrets,
     wechatTransport: integrations.wechatTransport, operationLog });
+  const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
+    industryEntitlement, workerAuthority);
+  const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
+  const claimMaterials = new InspectionClaimMaterialsApplication({ database, foundation, integrations, client, entitlement: industryEntitlement });
+  const claims = new InspectionClaimsApplication({ database, foundation, claimMaterials, entitlement: industryEntitlement,
+    chargeWriter: { core: primary.core, failureEvents: participants.failures },
+    insuranceClaimPartnerSources: (tx, tenantId, orderId, caseId) =>
+      primary.core.partnerAgreements(tenantId).insuranceClaimSources(tx, tenantId, orderId, caseId)
+  }, participants.insurance);
+  const insurance = new RentalInsuranceApplication({ database, foundation, entitlement: industryEntitlement }, participants.insurance);
+  const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
+  const preventive = new PreventiveMaintenanceApplication(preventiveServices);
+  const dispatchServices = { database, authSource, foundation, primary, clientAuth: client.auth, fileAccess: integrations.fileAccess,
+    entitlement: industryEntitlement, external: participants.dispatch };
+  const dispatch: TransportDispatchApplication = new TransportDispatchApplication(dispatchServices);
+  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive, preventiveServices,
+    dispatch, dispatchServices }, industryEntitlement);
+  const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
+    idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
+    corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
+    scanPreventive: createPreventiveScan(preventiveServices, authSource),
+    authority: workerAuthority, failureEvents: participants.allocationFailures });
   const exchangePreview = new RentalExchangePreviewService<Transaction>(primary.core, primary.business,
     workers.allocation, database, foundation.serviceCapacities);
   const enterprise = createRentalEnterpriseApplications({ database, customerApplications: customers,
@@ -181,7 +227,11 @@ export function createRentalApplication(input: {
   const aiSources = createRentalAiApplicationSources<Transaction>({ core: primary.core, memberships: customers.memberships,
     confirmation: orderConfirmation, quoteFacts: foundation.businessFacts, originalResults: foundation.idempotent });
   return Object.freeze({ database, configuration, foundation, authSource, auth, tenantAppearance, accountAppearance,
-    secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client,
+    secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client, waitlist,
+    cycles, forecast,
+    preventive,
+    dispatch,
+    claims, claimMaterials, insurance,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

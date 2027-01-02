@@ -15,7 +15,7 @@ const text = (maxLength: number): SchemaObject => ({ type: "string", minLength: 
 const obj = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
 const source = obj({ workOrderId: id, workNo: id, type: { type: "string", enum: [...RENTAL_WORK_ORDER_TYPES] },
   assetId: { ...id, nullable: true }, itemGroupId: id, locationId: id, quantity: { type: "integer", minimum: 1 },
-  reviewedAt: instant, reviewedBy: id, updatedAt: instant });
+  reviewedAt: instant, reviewedBy: { ...text(191), description: "原工单的验收人显示名或主体编号，仅供核对。" }, updatedAt: instant });
 const classification = obj({ allocations: { type: "array", minItems: 1, maxItems: 2,
   items: obj({ classification: { type: "string", enum: ["capital", "expense"] }, amount }) },
   evidence: text(1000), serviceFrom: instant, serviceTo: instant });

@@ -138,6 +138,7 @@ export function createRentalGovernanceApi(request: AdminRuntime["request"]) {
     saveBusinessSettings: (data: SaveTenantRentalBusinessSettingsRequest) =>
       request<TenantRentalBusinessSettings>("/rental/v1/business-settings", {
         method: "put",
+        ...(data.waitlist && { retryAuthentication: false }),
         data,
       }),
     calendarRangePreview: (year: number, data: PreviewRentalCalendarRangeOverrideRequest) =>

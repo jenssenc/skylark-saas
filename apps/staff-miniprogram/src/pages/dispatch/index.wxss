@@ -1,0 +1,13 @@
+.dispatch { padding-bottom: calc(48rpx + env(safe-area-inset-bottom)); }
+.dispatch .card, .dispatch .notice { min-width: 0; margin-top: 20rpx; overflow-wrap: anywhere; }
+.dispatch text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.dispatch .subtitle { margin-bottom: 12rpx; }
+.dispatch .note { margin-top: 20rpx; padding-top: 16rpx; border-top: 1rpx solid var(--line); }
+.dispatch .field { margin-top: 24rpx; font-weight: var(--fw-semibold); }
+.dispatch .tag { color: var(--primary); }
+.dispatch .btn { height: auto; min-height: 80rpx; margin-top: 14rpx; padding: 12rpx 20rpx; white-space: normal; line-height: 1.4; }
+.dispatch .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12rpx; margin-top: 12rpx; }
+.dispatch .actions .btn, .dispatch .actions picker { min-width: 0; flex: 1 1 190rpx; }
+.dispatch .entry { width: 100%; min-width: 0; margin-top: 14rpx; min-height: 80rpx; padding: 16rpx; box-sizing: border-box; border: 1rpx solid var(--line); border-radius: 12rpx; color: var(--text); background: var(--surface); }
+.dispatch .actions .entry { flex: 0 1 108rpx; }
+.dispatch .signature { display: block; max-width: 100%; margin-top: 16rpx; background: #fff; border: 1rpx solid var(--line); }

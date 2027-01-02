@@ -35,6 +35,8 @@ export interface SessionState {
   expiresAt: number;
   customer: SessionCustomer;
   services: SessionService[];
+  /** 当前绑定可能已经停止对外发布，只用于原服务接续，不并入可切换列表。 */
+  boundService?: SessionService;
   serviceCode: string;
   /** 本人是否已在本租户绑定微信身份（小程序内微信支付需要）。刷新响应未带该字段时沿用本人上一值。 */
   wechatBound: boolean;
@@ -92,6 +94,7 @@ export function refreshToken(): string {
 export function currentService(): SessionService | undefined {
   const session = currentSession();
   if (!session) return undefined;
+  if (session.boundService?.code === session.serviceCode) return session.boundService;
   return session.services.find((row) => row.code === session.serviceCode);
 }
 
@@ -118,14 +121,14 @@ export function bumpContext(_reason: string): number {
   return contextVersionCounter;
 }
 
-function toServices(response: ClientMembershipSessionResponse): SessionService[] {
-  return response.workspaces.map((row) => ({
+function toService(row: NonNullable<ClientMembershipSessionResponse["workspace"]>): SessionService {
+  return {
     code: row.workspaceCode,
     name: row.workspaceName,
     categoryCode: row.categoryCode,
     membershipStatus: row.membershipStatus,
-    isDefault: (row as { isDefault?: boolean }).isDefault
-  }));
+    isDefault: row.isDefault
+  };
 }
 
 /**
@@ -136,10 +139,10 @@ export function saveSession(response: ClientMembershipSessionResponse, serviceCo
   restore();
   const previous = state;
   const customerChanged = !previous || previous.customer.customerId !== response.customer.customerId
-    || previous.tenantCode !== PUBLIC_CONFIG.tenantCode;
-  const services = toServices(response);
-  const bound = response.workspace?.workspaceCode;
-  const resolvedService = (bound && services.some((row) => row.code === bound) ? bound : undefined)
+    || previous.customer.customerType !== response.customer.customerType || previous.tenantCode !== PUBLIC_CONFIG.tenantCode;
+  const services = response.workspaces.map(toService);
+  const boundService = response.workspace?.workspaceCode ? toService(response.workspace) : undefined;
+  const resolvedService = boundService?.code
     ?? services.find((row) => row.code === serviceCode)?.code
     ?? services[0]?.code
     ?? serviceCode;
@@ -155,6 +158,7 @@ export function saveSession(response: ClientMembershipSessionResponse, serviceCo
       loginIdentifierMasked: response.customer.loginIdentifierMasked
     },
     services,
+    boundService,
     serviceCode: resolvedService,
     wechatBound: response.wechatBound ?? (!customerChanged && previous ? previous.wechatBound : false),
     savedAt: Date.now()

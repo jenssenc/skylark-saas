@@ -1,2 +1,8 @@
 .head .title { font-size: var(--font-page-title); }
 .bottom-bar .btn { min-width: 0; padding: 0 28rpx; }
+.cancel-reference { display: block; word-break: break-all; }
+.fee-item + .fee-item { border-top: 1rpx solid var(--border); }
+.fee-item .cell { align-items: flex-start; }
+.fee-item .muted { white-space: pre-wrap; word-break: break-all; }
+.fee-history { padding-bottom: 18rpx; }
+.fee-history__entry { padding: 12rpx 0; }

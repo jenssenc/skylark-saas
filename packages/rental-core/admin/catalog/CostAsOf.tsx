@@ -12,6 +12,7 @@ export function CostAsOf<T extends { id: string; status: string; recordedAt: str
   const { t } = useLocale(), [at, setAt] = useState<string>();
   const valid = Boolean(at && businessInstantValid(at) && Date.parse(at) <= Date.now());
   const history = useQuery({ queryKey: [...queryKey, "confirmed-at", at], enabled: valid, retry: false, staleTime: 0, refetchOnMount: "always",
+    refetchInterval: false, gcTime: 0,
     queryFn: async ({ signal }) => {
       const result = await read(at!, signal);
       if (signal.aborted || result.knownAt !== new Date(at!).toISOString() ||

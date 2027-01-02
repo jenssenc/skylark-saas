@@ -23,7 +23,8 @@ export class RentalOperatingLotApplication {
     context.current(); const original = value as Original | undefined, receipt = original?.receipt;
     if (!original || original.tenantId !== context.tenantId || original.workspaceId !== context.workspaceId || original.actorId !== context.actorId
       || original.id !== context.id || !receipt || receipt.id !== context.id || receipt.action !== context.action || receipt.operationId !== context.operationId) return undefined;
-    const revision = await this.core.operatingLotReceiptRevision(context.tenantId, context.id, true);
+    const revision = await this.core.operatingLotReceiptRevision(context.tenantId, context.id, true,
+      receipt.status === "committed" ? receipt : undefined);
     if (receipt.status === "committed") {
       if (!Number.isSafeInteger(receipt.revision) || receipt.revision < 1 || revision === null || revision < receipt.revision || !Array.isArray(receipt.createdIds) || receipt.createdIds.length < 1 || receipt.createdIds.length > 10
         || new Set(receipt.createdIds).size !== receipt.createdIds.length

@@ -45,6 +45,7 @@ type RequestScope = {
   anonymous: boolean;
   identityOnly: boolean;
   paymentCallback: boolean;
+  providerCallbackUrl?: string;
   ai: boolean;
   signal: AbortSignal;
   identity: NonNullable<ReturnType<typeof getRequestIdentity>>;
@@ -103,6 +104,7 @@ export function createRentalHttpRequestScope(input: {
       || Boolean(isClientPublicRoute?.(request.method.toUpperCase(), matchableRequestPath(request.url))) !== scope.anonymous
       || Boolean(policy.isIdentityRoute?.(request)) !== scope.identityOnly
       || Boolean(policy.isPaymentCallbackRoute?.(request)) !== scope.paymentCallback
+      || (policy.isProviderCallbackRoute?.(request) ? request.url : undefined) !== scope.providerCallbackUrl
       || Boolean(ai?.isRoute(request)) !== scope.ai
       || routesToPlatform(request) !== scope.platform) throw ended();
   };
@@ -120,11 +122,14 @@ export function createRentalHttpRequestScope(input: {
         const anonymous = Boolean(isClientPublicRoute?.(request.method.toUpperCase(), matchableRequestPath(request.url)));
         const identityOnly = Boolean(policy.isIdentityRoute?.(request));
         const paymentCallback = Boolean(policy.isPaymentCallbackRoute?.(request));
+        const providerCallback = Boolean(policy.isProviderCallbackRoute?.(request));
         const aiRequest = Boolean(ai?.isRoute(request));
-        if (Number(identityOnly) + Number(anonymous) + Number(paymentCallback) + Number(aiRequest) > 1)
-          throw new Error("原身份、公开客户、AI 与支付回调范围不能混用");
+        if (Number(identityOnly) + Number(anonymous) + Number(paymentCallback) + Number(aiRequest) + Number(providerCallback) > 1
+          || providerCallback && (platform || request.staffApiRequest || Reflect.ownKeys(identity).length))
+          throw new Error("原身份、公开客户、AI、支付和渠道回执的范围不能混用");
         if (paymentCallback && !callbackAccess) throw new ServiceUnavailableException("Rental 缺少已验签支付回调接点");
-        const run = <T>(consume: () => Promise<T>) => platform || identityOnly ? consume()
+        // 渠道验签前尚无租户。仅对应接收器可在验签后打开独立的原单事务。
+        const run = <T>(consume: () => Promise<T>) => platform || identityOnly || providerCallback ? consume()
           : paymentCallback ? callbackAccess!.run(consume) : anonymous ? publicAccess!.run(consume)
             : aiRequest ? ai!.access.run(consume) : access.run(consume);
         await input.runRequest(() => run(async () => {
@@ -136,6 +141,7 @@ export function createRentalHttpRequestScope(input: {
             platform, active: true, claimed: false, processing: false, sourcePending: false,
             method: request.method.toUpperCase(), path: matchableRequestPath(request.url),
             staff: request.staffApiRequest === true, anonymous, identityOnly, paymentCallback, ai: aiRequest,
+            providerCallbackUrl: providerCallback ? request.url : undefined,
             signal: cancellation.signal, identity, resume: AsyncLocalStorage.snapshot(),
             stop(error = ended()) {
               if (!scope!.active) return;
@@ -232,6 +238,9 @@ export function createRentalHttpRequestScope(input: {
         if ((route.review.ingress === "payment-callback") !== scope.paymentCallback) {
           throw new ServiceUnavailableException("Rental 支付回调范围与实际处理器不一致");
         }
+        if ((route.review.ingress === "provider-callback") !== (scope.providerCallbackUrl !== undefined)) {
+          throw new ServiceUnavailableException("Rental 渠道回执与实际验签处理器不一致");
+        }
         if (Boolean(ai?.isHandler(context.getClass(), context.getHandler())) !== scope.ai)
           throw new ServiceUnavailableException("Rental AI 数据范围与实际处理器不一致");
         const native = route.review.response === "buffered-native"
@@ -287,7 +296,7 @@ export function createRentalHttpRequestScope(input: {
               assertActive(request, scope);
               const consumeResponse = native ? () => native.run(consume) : consume;
               const authorizedConsume = scope.ai ? () => ai!.withRequest(request, consumeResponse, scope.signal) : consumeResponse;
-              const result = scope.identityOnly ? consumeResponse() : scope.paymentCallback
+              const result = scope.identityOnly || scope.providerCallbackUrl !== undefined ? consumeResponse() : scope.paymentCallback
                 ? callbackAccess!.withRequest(request, consumeResponse) : scope.anonymous
                 ? publicAccess!.withRequest(request, consumeResponse, route.review.kind === "buffered-read" ? { bufferedRead: true } : undefined)
                 : (scope.ai ? ai!.access : access).withRequest(request, authorizedConsume, route.review.kind === "buffered-read" ? { bufferedRead: true }

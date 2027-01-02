@@ -6,7 +6,6 @@ import { RentalCoreOrderStatus, type RentalOrder, type RentalOrderChangePreview,
 import type { EnterpriseExchangeChoicesQuery, EnterpriseExchangeChoices } from "./exchange-choices";
 import type { RentalExchangeIntent, RentalExchangePreviewTransaction, RentalExchangePreviewCore, RentalExchangePreviewBusiness, RentalExchangePreviewAllocation, RentalExchangePreviewStorage, RentalExchangePreviewCapacity } from "./exchange-preview-ports";
 export type { RentalExchangeIntent, RentalExchangePreviewTransaction, RentalExchangePreviewCore, RentalExchangePreviewBusiness, RentalExchangePreviewAllocation, RentalExchangePreviewStorage, RentalExchangePreviewCapacity } from "./exchange-preview-ports";
-import type { BusinessContext } from "./postgres-business-runtime";
 import { exchangePickupInspectionRequirements } from "./exchange-inspection";
 import { exchangeServiceConfirmationHash } from "./service-catalog";
 import { serviceCancellationAmounts } from "./service-cancellation";
@@ -18,11 +17,6 @@ export class RentalExchangePreviewService<TTransaction extends RentalExchangePre
   constructor(private readonly core: RentalExchangePreviewCore<TTransaction>, private readonly business: RentalExchangePreviewBusiness<TTransaction>,
     private readonly allocation: RentalExchangePreviewAllocation<TTransaction>, private readonly prisma: RentalExchangePreviewStorage<TTransaction>,
     private readonly serviceCapacities?: RentalExchangePreviewCapacity<TTransaction>) {}
-
-  private async context(tenantId: string): Promise<BusinessContext> {
-    // Core owns the committed combination; separate getters can cross an adoption revision.
-    return this.business.refreshWorkspaceContext(tenantId, await this.core.readBusinessContext(tenantId));
-  }
 
   private exchangeable(order: RentalOrder, allocationId: string) {
     const allocation = order.allocations.find(row => row.id === allocationId), line = order.lines.find(row => row.id === allocation?.orderLineId);
@@ -69,7 +63,8 @@ export class RentalExchangePreviewService<TTransaction extends RentalExchangePre
     if (allocation.quantity !== activeQuantity) throw new ConflictException("本轮只能整行换货，不能拆换部分数量");
     if (["consumable", "bundle"].includes(line.inventoryMode)) throw new ConflictException("一次性耗材和套装暂不支持取货后换货");
 
-    const context = (await this.context(tenantId));
+    // 提交已锁经办人和原订单。另起配置事务会等待本人的锁，也不能将未提交配置写入共享缓存。
+    const context = await this.core.readBusinessContext(tenantId, tx);
     const replacementGroup = context.groups.find((row) => row.id === replacementItemGroupId);
     if (!replacementGroup || replacementGroup.status !== "enabled") throw new ConflictException("换货目标商品不存在或已停用");
     if (replacementGroup.inventoryMode !== line.inventoryMode) throw new ConflictException("换货前后库存方式必须一致");
@@ -81,7 +76,7 @@ export class RentalExchangePreviewService<TTransaction extends RentalExchangePre
     if (replacementGroup.inventoryMode === "serialized" && !replacementAssetId) throw new BadRequestException("序列化商品换货必须选择具体资产");
     if (replacementGroup.inventoryMode !== "serialized" && replacementAssetId) throw new BadRequestException("数量库存换货不能提交序列化资产");
     const candidates = replacementGroup.inventoryMode === "serialized"
-      ? await this.allocation.exchangeAssetCandidates(tenantId, order, replacementGroup.id, exchangeLocationId, tx)
+      ? await this.allocation.exchangeAssetCandidates(tenantId, order, replacementGroup.id, exchangeLocationId, tx, replacementAssetId, replacementGroup)
       : [];
     const selectedCandidate = replacementAssetId ? candidates.find((row) => row.assetId === replacementAssetId) : undefined;
     if (replacementAssetId && (!selectedCandidate || !selectedCandidate.available)) {
@@ -133,7 +128,7 @@ export class RentalExchangePreviewService<TTransaction extends RentalExchangePre
       : undefined;
     const currentVersion = quoted.currentVersion && "version" in quoted.currentVersion ? String(quoted.currentVersion.version) : undefined;
     const executionBasis = await this.business.captureExchangeExecutionBasis(tenantId, context, priceBasis, appliedAt, quoted.priced,
-      { itemGroupId: replacementGroup.id, fulfillmentMode: order.fulfillmentMode });
+      { itemGroupId: replacementGroup.id, fulfillmentMode: order.fulfillmentMode }, tx);
     const pickupInspection = exchangePickupInspectionRequirements({ orderId, expectedUpdatedAt: order.updatedAt,
       orderLineId, allocationId, replacementItemGroupId, replacementAssetId, locationId: exchangeLocationId, basis: executionBasis });
     const preview: RentalOrderChangePreview = {

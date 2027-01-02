@@ -1,5 +1,6 @@
 /** Applicant drafts are private; merchant review atomically binds a verified first admin.
  * Does not grant credit, category access, payment authority or automatic claim rights. */
+import { postgresUtc } from "./postgres-utc";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -343,8 +344,8 @@ export class EnterpriseApplicationService {
           await this.customers.updateReview(tenantId, review.id, { status: "approved", reason: input.reason.trim(), reviewedBy: user.id, reviewedAt: new Date() }, tx);
         }
         const relation = await this.customers.saveEnterpriseRelation(tenantId, corporateCustomerId!, row.applicantCustomerId, { role: "admin", status: "active", effectiveFrom: new Date(), reason: input.reason, createdBy: actor }, tx);
-        await tx.$executeRaw`INSERT INTO enterprise_corporate_portals ("tenantId","corporateCustomerId",enabled,revision,"updatedAt") VALUES (${tenantId},${corporateCustomerId},true,1,LOCALTIMESTAMP(3)) ON CONFLICT ("tenantId","corporateCustomerId") DO UPDATE SET enabled=true,revision=enterprise_corporate_portals.revision+1,"updatedAt"=LOCALTIMESTAMP(3)`;
-        for (const action of ["portal:enter","members:read","members:manage","administrators:manage","invites:manage","policy:manage","approvals:review","orders:read","finance:read","requests:manage","audit:read","export:create"]) await tx.$executeRaw`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${tenantId},${corporateCustomerId},${relation.id},${action},${relation.updatedAt}) ON CONFLICT ("tenantId","corporateCustomerId","membershipId",action) DO UPDATE SET "membershipUpdatedAt"=EXCLUDED."membershipUpdatedAt"`;
+        await tx.$executeRaw`INSERT INTO enterprise_corporate_portals ("tenantId","corporateCustomerId",enabled,revision,"updatedAt") VALUES (${tenantId},${corporateCustomerId},true,1,(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')) ON CONFLICT ("tenantId","corporateCustomerId") DO UPDATE SET enabled=true,revision=enterprise_corporate_portals.revision+1,"updatedAt"=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')`;
+        for (const action of ["portal:enter","members:read","members:manage","administrators:manage","invites:manage","policy:manage","approvals:review","orders:read","finance:read","requests:manage","audit:read","export:create"]) await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_portal_grants ("tenantId","corporateCustomerId","membershipId",action,"membershipUpdatedAt") VALUES (${tenantId},${corporateCustomerId},${relation.id},${action},${postgresUtc(relation.updatedAt)}) ON CONFLICT ("tenantId","corporateCustomerId","membershipId",action) DO UPDATE SET "membershipUpdatedAt"=EXCLUDED."membershipUpdatedAt"`);
       }
       await tx.$executeRaw`UPDATE enterprise_workflow_requests SET state=${state},"corporateCustomerId"=${corporateCustomerId},"decisionReason"=${input.reason.trim()},revision=revision+1,"updatedAt"=LOCALTIMESTAMP(3) WHERE "tenantId"=${tenantId} AND id=${id}`;
       return { id, state, revision: row.revision + 1, corporateCustomerId };

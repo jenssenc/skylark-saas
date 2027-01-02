@@ -81,7 +81,7 @@ const TABS: GovernanceTabDefinition[] = [
       </span>
     ),
     permitted: (permissions) => permissions.canManageNotifications,
-    render: ({ permissions, settings }) => <NotificationsTab permissions={permissions} settings={settings} />,
+    render: ({ permissions, settings, saveTab, saving }) => <NotificationsTab permissions={permissions} settings={settings} saveTab={saveTab} saving={saving} />,
   },
 ];
 
@@ -156,6 +156,8 @@ function RentalGovernanceBody() {
       configVersion: _version,
       updatedAt: _updatedAt,
       updatedBy: _updatedBy,
+      // 非候补页签不回写可能过时的提醒频率，原接口会沿用当前经营空间的策略。
+      waitlist: _waitlist,
       ...current
     } = settings.data;
     return saveSettings.mutateAsync({ ...current, ...patch });

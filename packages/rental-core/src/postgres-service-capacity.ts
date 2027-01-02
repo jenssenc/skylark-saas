@@ -139,17 +139,18 @@ export class RentalServiceCapacityService<TTransaction extends RentalServiceCapa
    * hold under a read grant. Stored reservations remain counted until the formal
    * maintenance/write path settles them; a timestamp never proves a release.
    * No price/quantity is derived here, and observation never reserves capacity. */
-  async readAvailabilityForQuote(tenantId: string, snapshots: RentalQuoteServiceSnapshot[]) {
+  async readAvailabilityForQuote(tenantId: string, snapshots: RentalQuoteServiceSnapshot[], transaction?: TTransaction) {
     const identity = this.contacts.getRequestIdentity();
+    const staffObservation = transaction && !("$transaction" in transaction) && identity?.audience === "staff";
     if (!identity?.userId || identity.tenantId !== tenantId || !identity.workspaceId || identity.isSaasAdmin
-      || identity.staffApi || !['client', 'operator'].includes(identity.audience ?? '')) throw new ForbiddenException('服务容量读取缺少原业务身份');
+      || !staffObservation && (identity.staffApi || !['client', 'operator'].includes(identity.audience ?? ''))) throw new ForbiddenException('服务容量读取缺少原业务身份');
     if (!Array.isArray(snapshots) || snapshots.length > 20 || snapshots.some(row => !row.serviceId || !row.serviceLocationId
       || typeof row.requiresCapacity !== 'boolean' || !Number.isSafeInteger(row.capacityQuantity) || row.capacityQuantity < 1
       || !Number.isFinite(Date.parse(row.scheduledStartAt)) || !Number.isFinite(Date.parse(row.scheduledEndAt))
       || Date.parse(row.scheduledStartAt) >= Date.parse(row.scheduledEndAt))) throw new BadRequestException('原服务发生项不可用');
-    const workspaceId = await this.contacts.resolveWorkspaceId(this.prisma, tenantId);
+    const workspaceId = await this.contacts.resolveWorkspaceId(transaction ?? this.prisma, tenantId);
     if (workspaceId !== identity.workspaceId) throw new ForbiddenException('服务容量读取空间已变化');
-    return this.prisma.$transaction(async tx => {
+    const observe = async (tx: TTransaction) => {
       const observations = [], required = new Map<string, { capacity: NonNullable<Awaited<ReturnType<RentalServiceCapacityService['findCapacity']>>>; quantity: number }>();
       let available = true;
       for (const snapshot of snapshots) {
@@ -185,7 +186,8 @@ export class RentalServiceCapacityService<TTransaction extends RentalServiceCapa
       if (await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException('服务容量读取空间已变化');
       return { available, fingerprint: requestFingerprint(JSON.parse(JSON.stringify(observations))),
         reservation: 'not_attempted' as const, maintenance: 'not_attempted' as const };
-    }, { isolationLevel: "RepeatableRead" });
+    };
+    return transaction ? observe(transaction) : this.prisma.$transaction(observe, { isolationLevel: "RepeatableRead" });
   }
 
   /** 报价只校验，不增量写容量。过期软预留先惰性释放，避免假性不足。 */

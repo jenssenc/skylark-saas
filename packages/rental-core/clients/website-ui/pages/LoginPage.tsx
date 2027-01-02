@@ -8,6 +8,8 @@ import { useAuth } from "../AuthContext";
 import { authApi } from "../data/authClient";
 import { websiteTransientStorage } from "../host";
 import { useToast } from "../components/Toast";
+import { validId, waitlistLoginParams } from "../waitlist/entry";
+import { cycleReturnParams } from "../cycles/entry";
 import { safeDocumentHref } from "@rental-os/shared";
 import {
   parseEnterpriseRoute,
@@ -46,16 +48,30 @@ export function LoginPage() {
     language,
     bootstrap,
   } = useSite();
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, session } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
   const [params] = useSearchParams();
   const domainBound = enterpriseDomainBound;
-  const redirect =
+  const target =
     safeCustomerReturn(params.get("redirect"), tenantCode ?? "", domainBound) ??
     "/orders";
+  // 仍由原回跳白名单核对路径，只为已登记的本人订单接续服务编码。
+  const service = params.get("service");
+  let redirect = target;
+  if (target === "/account" && params.get("section") === "waitlist") redirect = "/account?" + waitlistLoginParams(params, false);
+  else if (target === "/account" && params.get("section") === "cycles") redirect = "/account?" + cycleReturnParams(params);
+  else if (target.startsWith("/orders/") && params.getAll("service").length === 1 && validId(service))
+    redirect = target + "?" + new URLSearchParams({ service });
+  // 旧会话仍可能有效。仅在本人主动重新登录成功后接续原单或候补，切换账号则回本人列表。
+  const renewing = params.get("reauth") === "1" && (target.startsWith("/orders/") || params.get("redirect") === "/orders"
+    || (target === "/account" && ["waitlist", "cycles"].includes(params.get("section") ?? "")));
+  const [previousCustomer] = useState(session?.customer.customerId);
+  const [renewed, setRenewed] = useState(false);
   const returnToTarget = () => {
-    if (parseEnterpriseRoute(redirect)) window.location.assign(redirect);
+    if (renewing && previousCustomer && previousCustomer !== session?.customer.customerId)
+      navigate(href("/orders"), { replace: true });
+    else if (parseEnterpriseRoute(redirect)) window.location.assign(redirect);
     else navigate(href(redirect), { replace: true });
   };
   const en = language === "en";
@@ -88,8 +104,8 @@ export function LoginPage() {
   const submittedSmsChallenge = useRef<string | null>(null);
 
   useEffect(() => {
-    if (isAuthenticated) returnToTarget();
-  }, [isAuthenticated]);
+    if (isAuthenticated && (!renewing || renewed)) returnToTarget();
+  }, [isAuthenticated, renewing, renewed]);
   useEffect(
     () => {
       active.current = true;
@@ -324,6 +340,7 @@ export function LoginPage() {
               ? "Account created. Sign in with a new login code."
               : "账户已创建，请获取登录验证码继续。",
           );
+          return;
         }
       } else if (loginMode === "password") {
         if (!phoneValid(phone)) throw new Error(t("requiredPhone"));
@@ -349,6 +366,7 @@ export function LoginPage() {
           verificationToken: verified.verificationToken,
         }, current);
       }
+      if (renewing && current()) setRenewed(true);
     } catch (e: any) {
       if (current()) setError(smsDispatched && !(e?.status >= 400 && e?.status < 500)
         ? en ? "The SMS sign-in result is unconfirmed. Check your current session or use password sign-in; do not verify the same code again."
@@ -366,7 +384,9 @@ export function LoginPage() {
           <PageHeading
             title={isRegister ? t("loginRegister") : t("loginCta")}
             description={
-              isRegister ? t("registerSubtitle") : t("loginSubtitle")
+              isRegister ? t("registerSubtitle") : renewing
+                ? (en ? "Sign in with the same account to return to your original request." : "请使用原账号登录，成功后返回原页面。")
+                : t("loginSubtitle")
             }
           />
           {!isRemote && (

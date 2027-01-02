@@ -10,7 +10,7 @@ export type OrderFilterKey = "all" | "unpaid" | "pickup" | "renting" | "finished
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger";
 
 export interface FundingFacts {
-  rental: { payable: number; collected: number; refunded: number; balance: number; pendingExtensionAmount?: number };
+  rental: { payable: number; collected: number; refunded: number; balance: number; pendingExtensionAmount?: number; due?: number; excess?: number };
   deposit?: { requiredAmount: number; collected: number; refunded: number; balance: number };
   preauthorization?: { requiredAmount: number; frozen: number; released: number; balance: number };
 }
@@ -58,9 +58,25 @@ export const ORDER_FILTERS: Array<{ key: OrderFilterKey; label: string }> = [
 const CANCELLABLE = new Set(["draft", "reserved", "pickup_overdue", "ready_for_pickup"]);
 const EXTENDABLE = new Set(["ready_for_pickup", "renting"]);
 
-function fundingSub(facts: OrderFacts): string[] {
+/** 新响应由原资金账裁定。旧版只有余额和待生效增量时才合并，缺失金额不生成付款入口。 */
+export function rentalDisplayBalance(funding?: FundingFacts, pending = false): number | undefined {
+  const rental = funding?.rental;
+  if (!rental) return;
+  const { due, excess, balance, pendingExtensionAmount: delta } = rental;
+  if (due !== undefined && (!Number.isFinite(due) || due < 0)) return;
+  if (excess !== undefined && (!Number.isFinite(excess) || excess < 0)) return;
+  if (due !== undefined && due > 0) return excess ? undefined : due;
+  if (due === 0 && excess !== undefined) return excess > 0 ? -excess : 0;
+  if (!Number.isFinite(balance) || (delta === undefined ? pending : !Number.isFinite(delta))) return;
+  // 兼容只有原单余额的历史快照，用整数分抵减已到账的申请款。
+  const base = Math.round(balance * 100), extra = Math.round(Math.max(0, delta ?? 0) * 100);
+  if (!Number.isSafeInteger(base) || !Number.isSafeInteger(extra) || !Number.isSafeInteger(base + extra)) return;
+  const legacy = (base + extra) / 100;
+  return due === 0 && legacy > 0 ? undefined : legacy;
+}
+
+function fundingSub(facts: OrderFacts, balance?: number): string[] {
   const sub: string[] = [];
-  const balance = facts.funding?.rental.balance;
   if (balance !== undefined) {
     if (balance > 0) sub.push("待补款");
     if (balance < 0) sub.push("待退款");
@@ -73,12 +89,12 @@ function fundingSub(facts: OrderFacts): string[] {
 
 export function presentOrder(facts: OrderFacts): OrderPresentation {
   const status = String(facts.status ?? "").toLowerCase();
-  const balance = facts.funding?.rental.balance;
+  const balance = rentalDisplayBalance(facts.funding, facts.pendingExtension);
   const owes = balance !== undefined && balance > 0;
   const now = facts.now ?? Date.now();
   const effectiveEnd = facts.effectiveEndAt ?? facts.endAt;
   const overdue = status === "renting" && effectiveEnd ? Date.parse(effectiveEnd) < now : false;
-  const sub = fundingSub(facts);
+  const sub = fundingSub(facts, balance);
   const actions: OrderAction[] = [];
   const push = (code: OrderAction["code"], label: string) => actions.push({ code, label });
 
@@ -157,7 +173,7 @@ export function presentOrder(facts: OrderFacts): OrderPresentation {
 
   if (owes) push("pay", "去付款");
   if (CANCELLABLE.has(status)) push("cancel", "取消订单");
-  if (EXTENDABLE.has(status)) push("extend", "申请续租");
+  if (EXTENDABLE.has(status)) push("extend", facts.pendingExtension ? "核对续租" : "申请续租");
   if (["reserved", "ready_for_pickup", "pickup_overdue", "renting"].includes(status)) push("guide", "取还指引");
   push("contact", "联系商户");
 

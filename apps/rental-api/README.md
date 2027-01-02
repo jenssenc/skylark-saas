@@ -2,6 +2,10 @@
 
 普通入口使用同一所选 Prisma Client 连接 Zelo 公共能力与 Rental 业务。授权、订单、库存、原收据和后台所用接口仍走原处理器。新装 AI 是显式选择；普通入口不会加载 AI 或 MCP。
 
+在多 Core 组合中，固定宿主可将同一份 `businessParticipants` 传入 [rentalCrmCollaborationModule](../crm-api/src/rental-collaboration.ts) 的第二个参数。需要同时启用平台外部接入时，可从 [bootstrapRentalCrmExternalIntegrations](../crm-api/src/rental-external-integrations-main.ts) 的同名选项传入。平台网络策略与 Webhook 设置各自生效。单独启用平台接入不会启用承运、地图、承保或理赔。
+
+自营配送和普通损坏争议可以直接使用默认入口。接入已获准的服务时，固定宿主源码可通过 [bootstrapRental({ businessParticipants })](src/bootstrap.ts) 或 [RentalAppModule.register](src/app.module.ts) 传入从 `@rental-os/rental-api/assembly` 导出的 `RentalHostBusinessParticipants`。`dispatch.carrier` 与 `dispatch.routing` 分别提供承运和地图服务，`insurance` 与 `insurance.claims` 分别负责承保和理赔。每项沿原业务权限和商户配置启用，[回执接收](src/business-callbacks.ts)复用同一实例并单独核验相应的验签能力。标准启动命令不加载任何供应商代码。缺少真实服务时保留原单与人工安排，不能据此确认到达时间、承保或赔款。
+
 [宿主装配](src/assembly.ts) 同时提供公共企业工作能力配置和本人能力目录，复用当前数据库、原账号、Core 目录及事务内的部署观察。Rental 的目录与能力发现使用同一个[原经营空间权限投影](../../packages/rental-core/src/core-session.ts)，不会把租户管理员的宽权限当成空间业务权限。配置服务不加载 AI Runtime，也不创建模型、任务或默认模板；未贡献标准能力的 Core 返回空目录。实际 AI 执行仍需独立装配与原任务授权。
 
 可选跨Core宿主通过 `composeRentalApplication` 的静态 `receiptCommitted` 将原成功收据交给同一事务参加者，并通过 `extendCoreHttp` / `extendRemoval` 组合公共协作路由与删除前依赖观察。额外租户Core的 `bind(context)` 使用 `context.resolveTransaction` 解析该宿主唯一绑定实例发出的活跃句柄；不能另造绑定运行时或断言请求对象为事务。普通入口不提供这些扩展时保持原服务图，CRM只在独立宿主选择，不进入Rental领域依赖。

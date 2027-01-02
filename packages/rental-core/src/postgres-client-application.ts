@@ -4,6 +4,11 @@ import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import type { Prisma } from "@prisma/client";
 import { clientOwnsRentalOrder } from "./client-order-ownership";
 import {
+  clientFeeItem, clientFeeResponseAction, clientFeeResponseRequest, clientFeeVersionChangedMessage,
+  clientFeeVersionRejection, legacyClientFeeResponseItem, originalClientFeeRejection,
+  originalClientFeeResponse, resolvedClientFeeItem
+} from "./client-fee-response-receipt";
+import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
@@ -24,9 +29,13 @@ import {
   type ClientPublicDocumentKind,
   type ClientPublicDocumentResponse,
   type ClientFeeItemView,
+  type ClientResolvedFeeItemView,
   type ClientFeeItemsResponse,
+  type ClientFeeResponseReceipt,
   type ClientFeeResponseRequest,
   type ClientFeeResponseResult,
+  type ClientFundingBalance,
+  type ClientFundingEvent,
   type ClientMiniProgramPaymentIntentRequest,
   type ClientMyOrdersQuery,
   type ClientMyOrdersResponse,
@@ -64,9 +73,11 @@ import {
   RentalCoreOrderStatus,
   type CreateRentalOrderRequest,
   type CustomerMembershipPlanAssignment,
+  type RentalFundingEvent,
   type RentalOrder,
   type RentalPaymentMethod,
   type RentalQuoteRequest,
+  type RentalOrderExtension,
   type RentalOrderExtensionPreview,
   type RentalPricingRate,
   type RentalRuleConfig,
@@ -105,6 +116,7 @@ import { getRequestIdentity, runWithRequestIdentity } from "@rental-os/platform-
 import { clientCategoryMetadata, clientItemAttributes, hasLegacyClientCategoryProjection } from "./category-client-projection";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { evaluateDeliveryServiceArea } from "./client-delivery-service-area";
+import { extensionRequestKey } from "./service-occurrence";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { acknowledgeRentalPublicEmptyResult, enterRentalPublicTarget } from "./application-public-access";
 
@@ -137,6 +149,18 @@ function readWebsiteJsonList(value: unknown, required: string[]): Array<Record<s
     if (required.every((key) => entry[key])) out.push(entry);
   }
   return out.length ? out : undefined;
+}
+
+/** 线下凭证、自由填写的原因和内部操作号只供原经办端核账。旧版客户仍按支付单号核对到账。 */
+function clientFundingEvent(context: ClientRequestContext, orderId: string, event: RentalFundingEvent): ClientFundingEvent {
+  if (event.tenantId !== context.tenantId || event.workspaceId !== context.workspaceId || event.orderId !== orderId)
+    throw new NotFoundException("订单不存在");
+  const { instrument, action, amount, balanceAfter, provider, at } = event;
+  const posted = instrument === "rental" && action === "initiate"
+    && (provider === "alipay" || provider === "wechat_pay" || provider === "stripe")
+    && /^payment:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(event.idempotencyKey);
+  return { orderId, instrument, action, amount, balanceAfter, provider, at,
+    ...(posted && { idempotencyKey: event.idempotencyKey }) };
 }
 
 export class ClientApiService {
@@ -1145,7 +1169,8 @@ export class ClientApiService {
    * HTTP route. The caller must use current ClientGuard and prove the originating
    * request/explicit selection; the reference itself grants no authority. */
   async createQuoteForOriginalOperation(context: ClientRequestContext, input: ClientCreateQuoteRequest, reference: string,
-    prepared?: { inputHash: string; configurationHash: string }, beforePersist?: (native: Prisma.TransactionClient) => Promise<void>) {
+    prepared?: { inputHash: string; configurationHash: string }, beforePersist?: (native: Prisma.TransactionClient) => Promise<void>,
+    transactionScope?: import("./postgres-business-facts").RentalQuoteTransactionScope<Prisma.TransactionClient>) {
     context = structuredClone(context); input = structuredClone(input);
     prepared = prepared && structuredClone(prepared);
     const key = this.clientQuoteOriginalKey(context, reference);
@@ -1165,7 +1190,7 @@ export class ClientApiService {
         this.clientQuoteOriginalKey(context, reference);
         await beforePersist(native);
         this.clientQuoteOriginalKey(context, reference);
-      } : undefined);
+      } : undefined, transactionScope);
     this.clientQuoteOriginalKey(context, reference);
     if (quote.tenantId !== context.tenantId || quote.request.customerId !== context.customerId
       || requestFingerprint(quote.request) !== requestFingerprint(normalized)) throw new ConflictException('报价原操作依据不一致');
@@ -1612,36 +1637,106 @@ export class ClientApiService {
     const items: ClientFeeItemView[] = [];
     for (const record of records) {
       record.exceptions.forEach((exception, index) => {
-        // 只展示已批准且需要本人响应的费用：待审核建议额不能显示成应收，被拒绝的异常不显示。
-        if (exception.reviewStatus !== "approved" || !(Number(exception.approvedChargeAmount ?? 0) > 0)) return;
-        const status = exception.customerResponseStatus;
-        if (!status || status === "not_required") return;
-        items.push({
-          inspectionId: record.id,
-          exceptionIndex: index,
-          stage: record.stage,
-          code: exception.code,
-          description: exception.description,
-          amount: Number(exception.approvedChargeAmount),
-          currency,
-          reviewedAt: exception.reviewedAt,
-          responseStatus: status,
-          responseReason: exception.customerResponseReason,
-          respondedAt: exception.customerRespondedAt,
-          adjustments: (exception.adjustmentHistory ?? []).map((row) => ({ fromAmount: row.fromAmount, toAmount: row.toAmount, reason: row.reason, adjustedAt: row.adjustedAt })),
-          history: (exception.customerResponseHistory ?? []).map((row) => ({ decision: row.decision, reason: row.reason, respondedAt: row.respondedAt })),
-          evidenceCount: exception.evidenceAttachments?.length ?? 0
-        });
+        const item = clientFeeItem(orderId, currency, { inspectionId: record.id, exceptionIndex: index, stage: record.stage }, exception);
+        if (item) items.push(item);
       });
     }
     return items;
   }
 
+  private async feeOrder(context: ClientRequestContext, orderId: string, tx?: Prisma.TransactionClient) {
+    const order = tx ? await this.core.lockOrderForUpdate(context.tenantId, orderId, tx) : await this.assertClientOrder(context, orderId);
+    const scope = await (tx ?? this.prisma).rentalOrder.findFirst({ where: {
+      id: orderId, tenantId: context.tenantId, workspaceId: context.workspaceId
+    }, select: { id: true } });
+    if (!scope || order.id !== orderId || !this.clientOwnsOrder(context, order)) throw new NotFoundException("订单不存在");
+    return order;
+  }
+
+  private async resolvedFeeItems(context: ClientRequestContext, orderId: string, currency: string,
+    records: Awaited<ReturnType<RentalCoreService["listInspections"]>>): Promise<ClientResolvedFeeItemView[]> {
+    const candidates = new Map<string, { source: { inspectionId: string; exceptionIndex: number; stage: "pickup" | "return" };
+      exception: unknown; history: unknown; own: Set<number> }>();
+    for (const record of records) {
+      record.exceptions.forEach((exception, exceptionIndex) => {
+        if (exception.reviewStatus !== "approved" || exception.approvedChargeAmount !== 0
+          || exception.customerResponseStatus !== "not_required" || !exception.adjustmentHistory?.length
+          || !exception.customerResponseHistory?.some(value => value.operator === "client:" + context.customerId)) return;
+        candidates.set(JSON.stringify([record.id, exceptionIndex]), {
+          source: { inspectionId: record.id, exceptionIndex, stage: record.stage }, exception,
+          history: exception.customerResponseHistory, own: new Set()
+        });
+      });
+    }
+    if (!candidates.size) return [];
+    // 只有调零候选才批读原回应收据，普通无损订单沿原读取成本。
+    const inspectionIds = [...new Set([...candidates.values()].map(value => value.source.inspectionId))];
+    const receipts = await this.prisma.rentalOrderIdempotencyRecord.findMany({ where: {
+      tenantId: context.tenantId, workspaceId: context.workspaceId, orderId,
+      action: clientFeeResponseAction, status: "succeeded",
+      OR: inspectionIds.map(id => ({ response: { path: ["inspectionId"], equals: id } }))
+    }, select: { response: true, requestHash: true } });
+    for (const receipt of receipts) {
+      const snapshot = receipt.response;
+      if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) continue;
+      const candidate = candidates.get(JSON.stringify([snapshot.inspectionId, snapshot.exceptionIndex]));
+      if (!candidate) continue;
+      const original = originalClientFeeResponse({ orderId, ...candidate.source }, context.customerId,
+        snapshot, receipt.requestHash, candidate.history);
+      if (original) candidate.own.add(original.historyIndex);
+    }
+    const resolved: ClientResolvedFeeItemView[] = [];
+    for (const candidate of candidates.values()) {
+      const item = resolvedClientFeeItem(orderId, currency, candidate.source, candidate.exception, candidate.own);
+      if (item) resolved.push(item);
+    }
+    return resolved;
+  }
+
   async feeItems(context: ClientRequestContext, orderId: string): Promise<ClientFeeItemsResponse> {
-    const order = await this.assertClientOrder(context, orderId);
+    const order = await this.feeOrder(context, orderId);
     const records = await this.core.listInspections(context.tenantId, orderId);
     const items = this.feeItemsOf(orderId, order.currency ?? "CNY", records);
-    return { apiVersion: CLIENT_API_VERSION, orderId, items, pendingCount: items.filter((row) => row.responseStatus === "pending").length };
+    const resolvedItems = await this.resolvedFeeItems(context, orderId, order.currency ?? "CNY", records);
+    await this.feeOrder(context, orderId);
+    return { apiVersion: CLIENT_API_VERSION, orderId, items, resolvedItems,
+      pendingCount: items.filter((row) => row.responseStatus === "pending").length };
+  }
+
+  private async originalFeeAnswer(context: ClientRequestContext, target: { orderId: string; inspectionId: string; exceptionIndex: number },
+    snapshot: unknown, requestHash: string, currency?: string, tx?: Prisma.TransactionClient) {
+    const row = await (tx ?? this.prisma).rentalInspectionRecord.findFirst({ where: {
+      tenantId: context.tenantId, workspaceId: context.workspaceId, orderId: target.orderId, id: target.inspectionId
+    }, select: { exceptions: true, stage: true } });
+    const item = Array.isArray(row?.exceptions) ? row.exceptions[target.exceptionIndex] : undefined;
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    const original = originalClientFeeResponse(target, context.customerId, snapshot, requestHash, item.customerResponseHistory);
+    if (!original) return;
+    const frozen = "item" in original ? original.item : undefined;
+    const restored = !frozen && currency && row && (row.stage === "pickup" || row.stage === "return")
+      ? legacyClientFeeResponseItem(target.orderId, currency, { ...target, stage: row.stage }, item, original.historyIndex) : undefined;
+    return { ...original, item: frozen ?? restored };
+  }
+
+  async feeResponseReceipt(context: ClientRequestContext, orderId: string, inspectionId: string, exceptionIndex: number,
+    operationKey: string): Promise<ClientFeeResponseReceipt> {
+    if (!Number.isSafeInteger(exceptionIndex) || exceptionIndex < 0 || !operationKey.trim() || operationKey.length > 191)
+      throw new BadRequestException("请核对原费用序号和操作号");
+    await this.feeOrder(context, orderId);
+    const target = { orderId, inspectionId, exceptionIndex };
+    const receipt = await this.idempotent.readReceipt<ClientFeeResponseReceipt>({ tenantId: context.tenantId,
+      action: clientFeeResponseAction, orderId, key: operationKey, hideOtherOrders: true,
+      replay: async (snapshot, proof) => {
+        const rejection = proof.status === "succeeded"
+          && originalClientFeeRejection(target, context.customerId, snapshot, proof.requestHash);
+        if (rejection) return { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "rejected", ...rejection };
+        const original = proof.status === "succeeded" && await this.originalFeeAnswer(context, target, snapshot, proof.requestHash);
+        return original ? { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "committed",
+          decision: original.decision, respondedAt: original.respondedAt }
+          : { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "unknown" };
+      } });
+    await this.feeOrder(context, orderId);
+    return receipt ?? { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "unknown" };
   }
 
   /**
@@ -1650,25 +1745,56 @@ export class ClientApiService {
    */
   async respondToFee(context: ClientRequestContext, orderId: string, inspectionId: string, exceptionIndex: number, input: ClientFeeResponseRequest, requestContext?: ClientOrderRequestContext): Promise<ClientFeeResponseResult> {
     this.requireActiveMembership(context);
-    const order = await this.assertClientOrder(context, orderId);
-    if (!Number.isInteger(exceptionIndex) || exceptionIndex < 0) throw new BadRequestException("异常序号无效");
-    const reason = input.reason?.trim();
+    const order = await this.feeOrder(context, orderId);
+    if (!Number.isSafeInteger(exceptionIndex) || exceptionIndex < 0) throw new BadRequestException("异常序号无效");
+    const reason = typeof input.reason === "string" ? input.reason.trim() : "";
     if (!reason) throw new BadRequestException(input.decision === "disputed" ? "提出异议必须填写原因" : "请填写确认说明");
+    if (!["confirmed", "disputed"].includes(input.decision) || reason.length > 1000
+      || input.expectedVersion !== undefined && (typeof input.expectedVersion !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedVersion))) throw new BadRequestException("费用回应内容或版本无效");
     const operator = `client:${context.customerId}`;
-    const outcome = await this.idempotent.executeWithReplayFlag({
+    const target = { orderId, inspectionId, exceptionIndex };
+    const request = clientFeeResponseRequest(target, input);
+    const requestHash = requestFingerprint(request);
+    const key = idempotencyKeyOf(requestContext);
+    const fallbackKey = `client:inspection-exception.customer-response:${inspectionId}:${exceptionIndex}:${input.decision}${input.expectedVersion ? ":" + input.expectedVersion : ""}`;
+    type FeeOutcome = {
+      inspectionId: string; exceptionIndex: number; item?: ClientFeeItemView
+    } | ReturnType<typeof clientFeeVersionRejection>;
+    const restore = async (snapshot: unknown, currency: string, tx?: Prisma.TransactionClient): Promise<FeeOutcome | undefined> => {
+      if (input.expectedVersion !== undefined && originalClientFeeRejection(target, context.customerId, snapshot, requestHash))
+        return clientFeeVersionRejection(context.customerId, { ...request, expectedVersion: input.expectedVersion });
+      const original = await this.originalFeeAnswer(context, target, snapshot, requestHash, currency, tx);
+      return original ? { inspectionId, exceptionIndex, item: original.item } : undefined;
+    };
+    const outcome = await this.idempotent.executeWithReplayFlag<FeeOutcome>({
       tenantId: context.tenantId,
-      action: "order.inspection-exception.customer-response",
-      key: idempotencyKeyOf(requestContext),
-      fallbackKey: `client:inspection-exception.customer-response:${inspectionId}:${exceptionIndex}:${input.decision}`,
-      request: { orderId, inspectionId, exceptionIndex, decision: input.decision, reason },
+      action: clientFeeResponseAction,
+      key,
+      fallbackKey,
+      request,
       orderId,
       run: async (tx) => {
-        await this.assertClientOrder(context, orderId);
+        const currentOrder = await this.feeOrder(context, orderId, tx);
+        // 等待订单锁期间同号可能已提交，先核原结果，兼容没有版本字段的存量请求。
+        const original = await this.idempotent.readReceipt<FeeOutcome>({ tenantId: context.tenantId,
+          action: clientFeeResponseAction, orderId, key: key?.trim() || fallbackKey,
+          replay: async (snapshot, proof) => {
+            if (proof.requestHash !== requestHash) throw new ConflictException("相同原操作号的费用回应内容不一致");
+            return proof.status === "succeeded" ? restore(snapshot, currentOrder.currency ?? "CNY", tx) : undefined;
+          } }, tx);
+        if (original) return original;
         const row = await tx.rentalInspectionRecord.findFirst({ where: { id: inspectionId, tenantId: context.tenantId, workspaceId: context.workspaceId, orderId } });
         if (!row) throw new NotFoundException("检查记录不存在");
+        if (!Array.isArray(row.exceptions)) throw new ConflictException("检查异常原件格式无效");
         const exceptions = structuredClone(row.exceptions as unknown as Array<Record<string, unknown>>);
         const exception = exceptions[exceptionIndex];
         if (!exception) throw new NotFoundException("检查异常不存在");
+        if (row.stage !== "pickup" && row.stage !== "return") throw new ConflictException("检查阶段无效");
+        const source: Pick<ClientFeeItemView, "inspectionId" | "exceptionIndex" | "stage"> = { inspectionId, exceptionIndex, stage: row.stage };
+        const current = clientFeeItem(orderId, currentOrder.currency ?? "CNY", source, exception);
+        if (input.expectedVersion !== undefined && current?.responseVersion !== input.expectedVersion)
+          return clientFeeVersionRejection(context.customerId, { ...request, expectedVersion: input.expectedVersion });
         const error = validateInspectionCustomerResponse({
           reviewStatus: exception.reviewStatus as "pending" | "approved" | "rejected",
           approvedChargeAmount: Number(exception.approvedChargeAmount ?? 0),
@@ -1680,24 +1806,27 @@ export class ClientApiService {
         const history = Array.isArray(exception.customerResponseHistory) ? (exception.customerResponseHistory as Array<Record<string, unknown>>) : [];
         history.push({ decision: input.decision, reason, operator, respondedAt });
         Object.assign(exception, { customerResponseStatus: input.decision, customerResponseReason: reason, customerRespondedBy: operator, customerRespondedAt: respondedAt, customerResponseHistory: history });
+        const item = clientFeeItem(orderId, currentOrder.currency ?? "CNY", source, exception);
+        if (!item) throw new ConflictException("费用公开依据不完整，请先核对原检查记录");
         await tx.rentalInspectionRecord.update({ where: { id: inspectionId, tenantId: context.tenantId, workspaceId: context.workspaceId, orderId, revision: row.revision },
           data: { exceptions: exceptions as Prisma.InputJsonValue, revision: { increment: 1 } } });
         // 所选宿主未启用 AI 时不登记 AI 出箱；原检查事实和业务收据仍在同一事务提交。
         if (this.failures !== null) await this.failures.inspection(tx, { tenantId: context.tenantId, workspaceId: context.workspaceId }, inspectionId);
-        return { inspectionId, exceptionIndex };
+        return { inspectionId, exceptionIndex, customerId: context.customerId, historyIndex: history.length - 1, respondedAt,
+          ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}), item };
       },
-      replay: async () => {
-        await this.assertClientOrder(context, orderId);
-        const row = await this.prisma.rentalInspectionRecord.findFirst({ where: { id: inspectionId, tenantId: context.tenantId, workspaceId: context.workspaceId, orderId } });
-        const exception = (row?.exceptions as unknown as Array<Record<string, unknown>> | undefined)?.[exceptionIndex];
-        return exception && exception.customerResponseStatus === input.decision ? { inspectionId, exceptionIndex } : undefined;
+      replay: async snapshot => {
+        await this.feeOrder(context, orderId);
+        return restore(snapshot, order.currency ?? "CNY");
       }
     });
-    await Promise.all([this.core.persist(context.tenantId), this.business.persist(context.tenantId)]);
-    const records = await this.core.listInspections(context.tenantId, orderId);
-    const item = this.feeItemsOf(orderId, order.currency ?? "CNY", records).find((row) => row.inspectionId === outcome.result.inspectionId && row.exceptionIndex === outcome.result.exceptionIndex);
-    if (!item) throw new NotFoundException("检查异常不存在");
-    return { apiVersion: CLIENT_API_VERSION, item, replayed: outcome.replayed };
+    await this.feeOrder(context, orderId);
+    if ("status" in outcome.result) throw new ConflictException({ statusCode: 409,
+      code: "fee_version_changed", message: clientFeeVersionChangedMessage });
+    if (!outcome.replayed) await Promise.all([this.core.persist(context.tenantId), this.business.persist(context.tenantId)]);
+    if (!outcome.result.item) throw new ConflictException({ statusCode: 409, code: "fee_response_snapshot_unavailable",
+      message: "本人原回应已提交，旧费用快照缺少安全恢复依据，请按原操作号核对收据" });
+    return { apiVersion: CLIENT_API_VERSION, item: outcome.result.item, replayed: outcome.replayed };
   }
 
   async fulfillment(context: ClientRequestContext, orderId: string): Promise<ClientFulfillmentView> {
@@ -1932,9 +2061,11 @@ export class ClientApiService {
     return (await this.priceExtension(context, orderId, input)).preview;
   }
 
-  private async occupyExtensionServices(context: ClientRequestContext, orderId: string, extension: { id: string; serviceSnapshots?: unknown[] }, tx: Prisma.TransactionClient) {
+  private async occupyExtensionServices(context: ClientRequestContext, orderId: string, extension: RentalOrderExtension, tx: Prisma.TransactionClient) {
     if (!extension.serviceSnapshots?.length) return;
-    await this.serviceCapacities.reserveForOrder(context.tenantId, { id: orderId, serviceSnapshots: extension.serviceSnapshots, reservations: [] } as never, `client-extension:${extension.id}`, tx);
+    // 容量预留与原续租发生项共用同一把键，配送核对和服务履约都按这份原件读取。
+    await this.serviceCapacities.reserveForOrder(context.tenantId,
+      { id: orderId, serviceSnapshots: extension.serviceSnapshots, reservations: [] }, extensionRequestKey(extension.id), tx);
     await this.serviceCapacities.confirmForOrder(context.tenantId, orderId, new Date().toISOString(), tx);
   }
 
@@ -1999,9 +2130,13 @@ export class ClientApiService {
     return { order: this.orderView(outcome.result.order), extension: outcome.result.extension, replayed: outcome.replayed };
   }
 
-  async funding(context: ClientRequestContext, orderId: string) {
+  async funding(context: ClientRequestContext, orderId: string): Promise<ClientFundingBalance> {
     await this.assertClientOrder(context, orderId);
-    return this.fundingService.listEvents(context.tenantId, context.workspaceId, orderId);
+    const result = await this.fundingService.listEvents(context.tenantId, context.workspaceId, orderId);
+    if (result.orderId !== orderId) throw new NotFoundException("订单不存在");
+    const { balanceBasis, simulationAllowed, rental, deposit, preauthorization, events } = result;
+    return { orderId, balanceBasis, simulationAllowed, rental, deposit, preauthorization,
+      events: events.map(event => clientFundingEvent(context, orderId, event)) };
   }
 
   async simulateFunding(context: ClientRequestContext, orderId: string, input: ClientPaymentSimulationRequest, requestContext?: ClientOrderRequestContext) {
@@ -2012,10 +2147,11 @@ export class ClientApiService {
     const needsMethod = ["initiate", "append", "refund", "fail"].includes(input.action);
     const paymentMethod = needsMethod ? parseRentalOfflinePaymentMethod(input.paymentMethod) : undefined;
     // 模拟请求逐字段投影，不能把调用方附带的 Provider/已核验标志带入内部入账口。
-    return this.fundingService.recordEvent(context.tenantId, context.workspaceId, orderId, {
+    const event = await this.fundingService.recordEvent(context.tenantId, context.workspaceId, orderId, {
       instrument: input.instrument, action: input.action, amount: input.amount, reason: input.reason,
       failureCode: input.failureCode, idempotencyKey: key, paymentMethod
     }, `client:${context.customerId}`);
+    return clientFundingEvent(context, orderId, event);
   }
 
   async createPaymentIntent(context: ClientRequestContext, orderId: string, input: ClientPaymentIntentRequest) {
@@ -2041,6 +2177,11 @@ export class ClientApiService {
     // openid 只来自服务端可信绑定（微信手机号登录或绑定动作），绝不接受客户端自报。
     const identity = this.wechat ? await this.wechat.identityForSession(context) : undefined;
     return this.payments.createMiniProgramPaymentIntent(context.tenantId, context.workspaceId, orderId, input, identity);
+  }
+
+  async readRentalPaymentIntent(context: ClientRequestContext, orderId: string, originalKey: string) {
+    await this.assertClientOrder(context, orderId);
+    return this.payments.readRentalPaymentIntent(context.tenantId, context.workspaceId, orderId, originalKey);
   }
 
   async getPaymentIntent(context: ClientRequestContext, orderId: string, intentId: string): Promise<ClientPaymentIntentResponse> {

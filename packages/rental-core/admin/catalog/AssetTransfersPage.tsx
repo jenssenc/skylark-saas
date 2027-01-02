@@ -10,6 +10,7 @@ import { ActionButton, Alert, App, Button, Checkbox, DataTableStatus, DataTableT
 import type { RentalAssetTransfer } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { useOrderEditor } from "../orders/useOrderEditor";
+import { RENTAL_ORDER_PAGES } from "../orders/pages";
 import { RENTAL_CATALOG_PAGES, rentalAssetLocation } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 import { createAssetTransferRecovery, type AssetTransferAction } from "./asset-transfer-operation";
@@ -25,7 +26,18 @@ export function AssetTransfersPage(context: RentalCatalogPageContext) {
 function TransfersBody(context: RentalCatalogPageContext) {
   const { api, scopeKey, currentScopeKey } = context, host = useCorePageHost(), { t, locale } = useLocale(), { message } = App.useApp();
   const client = useQueryClient(), [search, setSearch] = useSearchParams(), assetFilter = search.get("assetId") ?? undefined;
-  const [status, setStatus] = useState<string>("in_transit"), [detailId, setDetailId] = useState(search.get("transferId") ?? undefined);
+  const linkedTransfer = search.get("transferId") ?? undefined;
+  const [status, setStatus] = useState<string | undefined>(linkedTransfer ? undefined : "in_transit");
+  const [detailId, setDetailId] = useState(linkedTransfer);
+  useEffect(() => { setDetailId(linkedTransfer); }, [linkedTransfer, assetFilter]);
+  const closeDetails = () => {
+    setDetailId(undefined);
+    if (linkedTransfer) {
+      const next = new URLSearchParams(search);
+      next.delete("transferId");
+      setSearch(next, { replace: true });
+    }
+  };
   const [editor, setEditor] = useState<Editor>(), [form] = Form.useForm<Values>(), sequence = useRef(0);
   const active = useRef(false), live = useRef({ host, scopeKey }); live.current = { host, scopeKey };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
@@ -49,7 +61,8 @@ function TransfersBody(context: RentalCatalogPageContext) {
     queryFn: async ({ signal }) => { assertRead(); const [transfers, options] = await Promise.all([
       api.assetTransfers(assetFilter, { signal }), api.assetTransferOptions({ signal })]); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return { transfers, options }; } });
-  const data = canRead() && !query.isError ? query.data : undefined, selected = data?.transfers.find(row => row.id === detailId);
+  const data = canRead() && !query.isError && !query.isPlaceholderData ? query.data : undefined;
+  const selected = data?.transfers.find(row => row.id === detailId && (!assetFilter || row.assetId === assetFilter));
   const snapshot = useRef(data); snapshot.current = query.isFetching ? undefined : data;
   const zone = data?.options.timeZone;
   const format = (value?: string) => value && zone ? new Intl.DateTimeFormat(locale, { timeZone: zone, dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
@@ -100,6 +113,15 @@ function TransfersBody(context: RentalCatalogPageContext) {
     const target = rentalAssetLocation(row.assetId), page = live.current.host.pages.get(corePageKey(target.coreId, target.pageId));
     if (page && live.current.host.canAccess(target.coreId, page.definition.permissions)) live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target));
   };
+  const transport = { coreId: "rental", pageId: RENTAL_ORDER_PAGES.dispatch.id };
+  const canSeeTransport = () => live.current.host.pages.has(corePageKey(transport.coreId, transport.pageId))
+    && live.current.host.canAccess(transport.coreId, RENTAL_ORDER_PAGES.dispatch.permissions);
+  const openTransport = (row: RentalAssetTransfer) => {
+    assertRead();
+    if (!canSeeTransport() || !snapshot.current?.transfers.includes(row)) return;
+    const query = new URLSearchParams({ locationId: row.fromLocationId, tab: "sources", source: "transfer", assetId: row.assetId, transferId: row.id });
+    live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, transport) + "?" + query);
+  };
   return <CorePage title={t("车辆调拨")} summary={zone} actions={actions}>
     {!canRead() ? <Alert type="warning" title={t("调拨读取受限")} /> : <div className={styles.workspace}>
       <Alert type="info" title={t("在途车辆持续阻租，签收后才迁移地点")}
@@ -129,13 +151,19 @@ function TransfersBody(context: RentalCatalogPageContext) {
           </div> }
         ]} /></ListSection>}
       </QueryState>
-      <Drawer open={Boolean(selected)} onClose={() => setDetailId(undefined)} title={t("调拨详情")}>
+      {linkedTransfer && detailId === linkedTransfer && data && !query.isFetching && !selected && <Alert type="warning"
+        title={t("当前范围未核到原调拨，请核对资产和两端地点。")}
+        action={<Button onClick={closeDetails}>{t("返回清单")}</Button>} />}
+      <Drawer open={Boolean(selected)} onClose={closeDetails} title={t("调拨详情")}>
         {selected && <div className={styles.workspace}><RecordFacts items={[
           { key: "asset", label: t("车辆或资产"), value: selected.assetNo }, { key: "from", label: t("来源地点"), value: selected.fromLocationName },
           { key: "to", label: t("目的地点"), value: selected.toLocationName }, { key: "status", label: t("状态"), value: t(statuses[selected.status]) },
           { key: "start", label: t("实际调出"), value: format(selected.dispatchedAt) }, { key: "plan", label: t("预计到达"), value: format(selected.plannedArrivalAt) },
           { key: "end", label: t("实际结束"), value: format(selected.endedAt) }, { key: "reason", label: t("调出原因"), value: selected.reason }
-        ]} /><Button disabled={query.isFetching} onClick={() => openAsset(selected)}>{t("资产详情")}</Button>
+        ]} /><div className={styles.controls}>
+          <Button disabled={query.isFetching} onClick={() => openAsset(selected)}>{t("资产详情")}</Button>
+          {canSeeTransport() && <Button disabled={query.isFetching} onClick={() => openTransport(selected)}>{t("核对调拨运输记录")}</Button>}
+        </div>
           <ListSection title={t("操作历史")}><QueryState loading={history.isLoading} error={history.error} onRetry={() => history.refetch({ throwOnError: true })}>
             <Table rowKey="id" dataSource={history.data} pagination={{ pageSize: 10 }} columns={[
               { title: t("动作"), render: (_value, row) => t(names[row.action]) }, { title: t("原因"), dataIndex: "reason" },

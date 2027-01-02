@@ -22,8 +22,10 @@ export class RentalAssetTransferApplication {
     if (!ASSET_TRANSFER_ACTIONS.includes(action) || !/^[A-Za-z0-9_-]{1,128}$/u.test(operationId)
       || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(targetId)) throw new BadRequestException("调拨原操作引用无效");
     const identity = structuredClone(getRequestIdentity()), workspaceId = identity?.workspaceId ?? "";
+    const locations = structuredClone(getRequestLocationIds());
     const current = () => {
-      if (actorId !== identity?.userId || !isDeepStrictEqual(identity, getRequestIdentity())) throw new ForbiddenException("调拨身份已变化");
+      if (actorId !== identity?.userId || !isDeepStrictEqual(identity, getRequestIdentity())
+        || !isDeepStrictEqual(locations, getRequestLocationIds())) throw new ForbiddenException("调拨身份或地点范围已变化");
       assertAssetTransferAuthority(getRequestIdentity(), tenantId, workspaceId, write ? action === "dispatch" ? "dispatch" : "receive" : "read");
     };
     current(); return { tenantId, workspaceId, actorUserId: actorId, targetId, current,
@@ -43,13 +45,23 @@ export class RentalAssetTransferApplication {
       if (receipt.targetId !== context.targetId || !Number.isSafeInteger(receipt.expectedRevision) || receipt.expectedRevision < 0) return undefined;
       if (action === "dispatch") {
         if (!(await this.core.assetTransferOptions(context.tenantId)).assets.some(row => row.id === context.targetId)) return undefined;
-      } else if (!(await this.core.listAssetTransfers(context.tenantId)).some(row => row.id === context.targetId)) return undefined;
+      } else {
+        const history = await this.core.assetTransferHistory(context.tenantId, context.targetId);
+        if (!history.some(event => event.transferId === context.targetId)) return undefined;
+      }
     } else if (receipt.status === "committed") {
-      const current = (await this.core.listAssetTransfers(context.tenantId, action === "dispatch" ? context.targetId : undefined))
-        .find(row => row.id === receipt.objectId);
-      if (!current || current.tenantId !== context.tenantId || current.workspaceId !== context.workspaceId
-        || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1 || current.revision < receipt.revision
-        || action !== "dispatch" && current.id !== context.targetId) return undefined;
+      // 签收或返源不会覆盖发运原号。按本单的动作修订取证，避免无关调拨耗尽列表上限。
+      const dispatch = action === "dispatch";
+      if (!receipt.objectId || receipt.revision !== (dispatch ? 1 : 2)
+        || !dispatch && receipt.objectId !== context.targetId) return undefined;
+      const history = await this.core.assetTransferHistory(context.tenantId, receipt.objectId);
+      const event = history.find(row => row.revision === receipt.revision);
+      if (!event || event.transferId !== receipt.objectId || event.action !== action || event.operationId !== operationId
+        || event.actorUserId !== context.actorUserId || event.after.tenantId !== context.tenantId
+        || event.after.workspaceId !== context.workspaceId || event.after.id !== receipt.objectId
+        || event.after.revision !== receipt.revision) return undefined;
+      if (dispatch && (event.after.assetId !== context.targetId
+        || !isDeepStrictEqual(original.locationIds, [event.after.fromLocationId, event.after.toLocationId]))) return undefined;
     } else return undefined;
     context.current(); return receipt;
   }

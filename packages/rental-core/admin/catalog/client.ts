@@ -2,13 +2,23 @@
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import type { FileUploadSessionSummary, FileDownloadUrlSummary } from "@rental-os/platform-contracts/files";
 import type {
+  PreventiveAssetQuery, PreventiveAssetSchedule,
+  AssetPeriodView, AssetPeriodTarget, AssetPeriodAction, AssetPeriodCommand, AssetPeriodReceipt,
+  PurchaseReturnQuery, PurchaseReturnView, PurchaseReturnCommand, PurchaseReturnAction, PurchaseReturnReceipt,
+  AssetReport, AssetReportFilter, AssetReportQuery,
+  AssetTimeFilter, AssetTimeQuery, AssetTimeReport, AssetTimeVersion,
+  AssetUtilizationQuery, AssetUtilizationView, CompositionUtilizationView,
+  AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitReadQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
   SerializedAcquisitionCost, OperatingLotCosts, ReceiptCostView, ReceiptCostCommand, ReceiptCostAction, ReceiptCostReceipt,
   AcquisitionCostBasis, AcquisitionList, AcquisitionView, AcquisitionOptions, AcquisitionAction, AcquisitionReceipt, AcquisitionCommand, SaveAcquisition, LinkAcquisition, VoidAcquisitionLink,
   RentalAssetOperatingProfileView, SaveRentalAssetOperatingProfile, RentalAssetOperatingProfileReceipt,
   RentalAssetRentalLineageView, RentalAssetRentalLineageQuery,
   OperatingLotView, OperatingLotList, LotAction, LotCommand, LotReceipt,
   FixedCompositionView, FixedCompositionList, CompositionAction, CompositionReceipt, CompositionMemberSource,
-  RegisterComposition, ReviseComposition,
+  RegisterComposition, ReviseComposition, CompositionAccountingQuery, CompositionAccountingView,
+  CompositionAccountingExportQuery, CompositionAccountingExport,
+  CompositionAccountingTrendQuery, CompositionAccountingTrendView,
+  CompositionAccountingTrendExportQuery, CompositionAccountingTrendExport,
   RentalStockReceivingSourcesQuery, RentalStockReceivingSourcesView,
   RentalAssetTransfer, RentalAssetTransferEvent, RentalAssetTransferReceipt, RentalAssetTransferOptions,
   DispatchRentalAssetTransferRequest, RentalAssetTransferCommand,
@@ -29,6 +39,7 @@ import type {
   CreateAcquisitionEvidenceRequest, AcquisitionEvidenceFile, AcquisitionEvidenceObservation,
   CreateAssetControlEvidenceRequest, AssetControlEvidenceFile, AssetControlEvidenceObservation,
 } from "@rental-os/rental-core";
+import { createRentalStaffDispatchApi } from "@rental-os/rental-core/clients/staff";
 import { createRentalOrderApi } from "../orders/client";
 import { createRentalLocationApi } from "../locations/client";
 import { createRentalWorkOrderApi } from "../work-orders/client";
@@ -43,8 +54,62 @@ export function createRentalCatalogApi(
   const orders = createRentalOrderApi(request);
   const locations = createRentalLocationApi(request);
   const workOrders = createRentalWorkOrderApi(request);
+  // 商品资产端只接 SDK 的原件 GET，沿本页会话守卫读取，不开放调度写入口。
+  const { cost: dispatchCost } = createRentalStaffDispatchApi({
+    request: path => request(path, { retryAuthentication: false }),
+  });
+  const periodPath = (target: AssetPeriodTarget) => "/rental/v1/asset-accounting/" + target.kind + "/" + encodeURIComponent(target.id);
+  const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
+  const purchaseReturns = "/rental/v1/asset-purchase-returns";
   return {
+    dispatchCost,
+    preventiveSchedule: (data: PreventiveAssetQuery, options?: ReadOptions) =>
+      request<PreventiveAssetSchedule>("/rental/v1/preventive/asset-schedule", { ...options, method: "post", data, retryAuthentication: false }),
+    purchaseReturns: (params: PurchaseReturnQuery, options?: ReadOptions) =>
+      request<PurchaseReturnView>(purchaseReturns, { params, ...options }),
+    purchaseReturnCommand: (claimId: string, data: PurchaseReturnCommand) =>
+      request<PurchaseReturnReceipt>(purchaseReturns + "/" + encodeURIComponent(claimId) + "/commands", { method: "post", data, retryAuthentication: false }),
+    purchaseReturnReceipt: (claimId: string, action: PurchaseReturnAction, operationId: string) =>
+      request<PurchaseReturnReceipt>(purchaseReturns + "/" + encodeURIComponent(claimId) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
+    exitSource: (kind: AssetExitKind, id: string, options?: ReadOptions) =>
+      request<AssetExitSource>("/rental/v1/asset-exit-sources/" + kind + "/" + encodeURIComponent(id), options),
+    exits: (params: AssetExitListQuery, options?: ReadOptions) =>
+      request<AssetExitList>("/rental/v1/asset-exits", { params, ...options }),
+    exit: (id: string, options?: ReadOptions, params?: AssetExitReadQuery) => request<AssetExitView>(exitPath(id), { ...options, params }),
+    exitCommand: (id: string, action: AssetExitAction, data: AssetExitCommand) =>
+      request<AssetExitReceipt>(exitPath(id) + "/commands/" + action, { method: "post", data, retryAuthentication: false }),
+    exitReceipt: (id: string, action: AssetExitAction, operationId: string) =>
+      request<AssetExitReceipt>(exitPath(id) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
+    assetReport: (params: AssetReportQuery, options?: ReadOptions) =>
+      request<AssetReport>("/rental/v1/asset-accounting-report", { ...options, params }),
+    assetTimeReport: (params: AssetTimeQuery, options?: ReadOptions) =>
+      request<AssetTimeReport>("/rental/v1/asset-time-report", { ...options, params }),
+    exportAssetTimeReport: (filter: AssetTimeFilter, version: AssetTimeVersion) =>
+      request<AssetTimeReport>("/rental/v1/asset-time-report/export", { params: { ...filter, observedAt: version.observedAt,
+        previewToken: version.previewToken }, retryAuthentication: false }),
+    exportAssetReport: (filter: AssetReportFilter, previewToken: string) =>
+      request<AssetReport>("/rental/v1/asset-accounting-report/export", { params: { ...filter, previewToken }, retryAuthentication: false }),
+    assetPeriod: (target: AssetPeriodTarget, month: string, options?: ReadOptions) =>
+      request<AssetPeriodView>(periodPath(target), { ...options, params: { month } }),
+    exportAssetPeriod: (target: AssetPeriodTarget, month: string, previewToken: string) =>
+      request<AssetPeriodView>(periodPath(target) + "/export", { params: { month, previewToken }, retryAuthentication: false }),
+    assetPeriodCommand: (target: AssetPeriodTarget, data: AssetPeriodCommand) =>
+      request<AssetPeriodReceipt>(periodPath(target) + "/commands", { method: "post", data, retryAuthentication: false }),
+    assetPeriodReceipt: (target: AssetPeriodTarget, action: AssetPeriodAction, operationId: string) =>
+      request<AssetPeriodReceipt>(periodPath(target) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
+    assetUtilization: (params: AssetUtilizationQuery, options?: ReadOptions) =>
+      request<AssetUtilizationView>("/rental/v1/asset-utilization", { ...options, params }),
     fixedCompositions: (params: { after?: string } = {}, options?: ReadOptions) => request<FixedCompositionList>("/rental/v1/fixed-compositions", { params, ...options }),
+    compositionAccounting: (id: string, params: CompositionAccountingQuery, options?: ReadOptions) =>
+      request<CompositionAccountingView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting", { params, ...options }),
+    exportCompositionAccounting: (id: string, params: CompositionAccountingExportQuery, options?: ReadOptions) =>
+      request<CompositionAccountingExport>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/export", { params, ...options }),
+    compositionAccountingTrend: (id: string, params: CompositionAccountingTrendQuery, options?: ReadOptions) =>
+      request<CompositionAccountingTrendView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/trend", { params, ...options }),
+    exportCompositionAccountingTrend: (id: string, params: CompositionAccountingTrendExportQuery, options?: ReadOptions) =>
+      request<CompositionAccountingTrendExport>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/trend/export", { params, ...options }),
+    compositionUtilization: (id: string, params: { startAt: string; endAt: string }, options?: ReadOptions) =>
+      request<CompositionUtilizationView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/utilization", { params, ...options }),
     fixedComposition: (id: string, options?: ReadOptions) => request<FixedCompositionView>(`/rental/v1/fixed-compositions/${encodeURIComponent(id)}`, options),
     fixedCompositionMember: (kind: "asset" | "lot", id: string, options?: ReadOptions) => request<CompositionMemberSource>(`/rental/v1/fixed-composition-members/${kind}/${encodeURIComponent(id)}`, options),
     fixedCompositionCommand: (id: string, action: CompositionAction, data: RegisterComposition | ReviseComposition | { operationId: string; expectedRevision: number; reason: string; confirmed: true }) => request<CompositionReceipt>(`/rental/v1/fixed-compositions/${encodeURIComponent(id)}/commands/${action}`, { method: "post", data }),
@@ -80,6 +145,7 @@ export function createRentalCatalogApi(
     saveAssetOperatingProfile: (assetId: string, data: SaveRentalAssetOperatingProfile) => request<RentalAssetOperatingProfileReceipt>(`/rental/v1/assets/${encodeURIComponent(assetId)}/operating-profile`, { method: "post", data }),
     assetOperatingProfileReceipt: (assetId: string, operationId: string) => request<RentalAssetOperatingProfileReceipt>(`/rental/v1/assets/${encodeURIComponent(assetId)}/operating-profile/operations/${encodeURIComponent(operationId)}`),
     profile: orders.profile,
+    businessSettings: orders.businessSettings,
     itemGroups: orders.itemGroups,
     pricingGroups: orders.pricingGroups,
     locations: orders.locations,

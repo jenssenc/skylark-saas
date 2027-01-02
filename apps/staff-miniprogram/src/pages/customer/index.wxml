@@ -5,8 +5,9 @@
   <block wx:else>
     <view class="section customer-head">
       <view class="avatar-lg customer-avatar">{{initial}}</view>
-      <view class="grow ml-16"><view class="row"><view class="title">{{name}}</view><view class="pill ml-8">{{typeBadge}}</view></view><view class="muted mt-4">{{phoneMasked}}</view><view class="muted small">{{type}} · 合作 {{cooperationCount}} 次</view></view>
+      <view class="grow ml-16"><view class="row"><view class="title">{{name}}</view><view class="pill ml-8">{{typeBadge}}</view></view><view class="muted mt-4">{{phoneMasked}}</view><view class="muted small">{{type}} · {{cooperationCount === null ? '订单数量待核' : '当前可见订单 ' + cooperationCount + ' 笔'}}</view></view>
     </view>
+    <view wx:if="{{canWaitlist}}" class="section"><button class="btn btn--secondary" bindtap="onWaitlist">{{canDelegate ? '受托办理缺货候补' : '查看缺货候补'}}</button></view>
     <view class="customer-tabs">
       <view class="customer-tab {{tab === 'info' ? 'customer-tab--active' : ''}}" data-tab="info" bindtap="onTab">客户信息</view>
       <view class="customer-tab {{tab === 'orders' ? 'customer-tab--active' : ''}}" data-tab="orders" bindtap="onTab">租赁订单</view>

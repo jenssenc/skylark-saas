@@ -27,7 +27,7 @@ export class EnterpriseCommandService {
     const rows = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT p.id FROM customer_profiles p JOIN customer_accounts a ON a."tenantId"=p."tenantId" AND a."customerId"=p.id AND a.status='active'
       JOIN customer_memberships m ON m."tenantId"=p."tenantId" AND m."customerId"=p.id
-      JOIN client_auth_sessions s ON s."tenantId"=p."tenantId" AND s."customerId"=p.id AND s.id=${context.sessionId} AND s."revokedAt" IS NULL AND s."expiresAt">LOCALTIMESTAMP(3)
+      JOIN client_auth_sessions s ON s."tenantId"=p."tenantId" AND s."customerId"=p.id AND s.id=${context.sessionId} AND s."revokedAt" IS NULL AND s."expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
       WHERE p."tenantId"=${context.tenantId} AND p.id=${context.customerId} AND p."customerType"='personal' AND p.status='active' AND p."mergedIntoCustomerId" IS NULL
         AND m.status NOT IN ('exited','closed') AND (${!active} OR m.status='active')`;
     if (!rows.length) throw new ForbiddenException("当前个人会员不可执行此操作");

@@ -76,7 +76,7 @@ const CHARGE_LABELS: Record<string, string> = {
 };
 
 const EXTENSION_LABELS: Record<string, string> = {
-  pending_payment: "待补款",
+  pending_payment: "续租待生效",
   effective: "已生效",
   cancelled: "已取消",
   expired: "已失效"

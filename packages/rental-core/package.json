@@ -1404,6 +1404,11 @@
       "types": "./dist/auth-contracts.d.ts",
       "default": "./dist/auth-contracts.js"
     },
+    "./forecast": {
+      "types": "./dist/forecast.d.ts",
+      "default": "./dist/forecast.js"
+    },
+    "./clients/forecast": "./clients/forecast.ts",
     "./admin/browser": "./admin/browser.ts",
     "./clients/staff": {
       "types": "./dist-clients/clients/staff/index.d.ts",
@@ -1525,6 +1530,18 @@
     "./platform-ai-access-policy": {
       "types": "./dist/platform-ai-access-policy.d.ts",
       "default": "./dist/platform-ai-access-policy.js"
+    },
+    "./rental-insurance": {
+      "types": "./dist/rental-insurance.d.ts",
+      "default": "./dist/rental-insurance.js"
+    },
+    "./rental-insurance-ports": {
+      "types": "./dist/rental-insurance-ports.d.ts",
+      "default": "./dist/rental-insurance-ports.js"
+    },
+    "./rental-insurance-application": {
+      "types": "./dist/rental-insurance-application.d.ts",
+      "default": "./dist/rental-insurance-application.js"
     },
     "./application": {
       "types": "./dist/application.d.ts",
@@ -3598,6 +3615,8 @@
       "auth-contracts": [
         "./dist/auth-contracts.d.ts"
       ],
+      "forecast": ["./dist/forecast.d.ts"],
+      "clients/forecast": ["./clients/forecast.ts"],
       "admin/browser": [
         "admin/browser.ts"
       ],

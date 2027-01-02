@@ -1,0 +1,1205 @@
+/** 固定组合版本只读经营归属、逐笔归属核对、实际履约与交接凭据、三口径投资回报、经营事件履历、跨期趋势、同版受权导出与批量利用率 OpenAPI 合同。
+ * 成员可沿已获权期间条目回到原件，组合层与成员层均按原币和税口径分别汇总，严禁平均利用率推算整套可用率、跨月重复累计整单租金或混入独立经营现金。 */
+import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_METRICS, ASSET_PERIOD_SOURCES, type AssetPayback, type AssetPeriodAmounts } from "./asset-accounting-period";
+import { ASSET_REPORT_BASES } from "./asset-accounting-report";
+import {
+  ASSET_TIME_GAPS,
+  ASSET_TIME_KINDS,
+  type AssetTimeFact,
+  type AssetTimeGap,
+  type AssetTimeSlice,
+  type AssetUtilization,
+  type CompositionUtilizationView,
+} from "./asset-utilization";
+import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
+import {
+  COMPOSITION_ACCOUNTING_GAPS,
+  COMPOSITION_ADJUSTMENT_CHANGE_TYPES,
+  COMPOSITION_ATTRIBUTION_VERDICTS,
+  COMPOSITION_CAPITAL_PAYMENT_STATUSES,
+  COMPOSITION_CASH_TIMING_RELATIONS,
+  COMPOSITION_EVENT_CATEGORIES,
+  COMPOSITION_EVENT_EVIDENCE_STATUSES,
+  COMPOSITION_EVENT_MONTH_FIELDS,
+  COMPOSITION_EVENT_SCOPES,
+  COMPOSITION_EXPORT_SCOPES,
+  COMPOSITION_EXPORT_SECTIONS,
+  COMPOSITION_FINANCIAL_COVERAGE_STATUSES,
+  COMPOSITION_FULFILLMENT_CLASSIFICATIONS,
+  COMPOSITION_FULFILLMENT_COVERAGE_SCOPES,
+  COMPOSITION_HANDOVER_LOAD_STATUSES,
+  COMPOSITION_HOLDING_EVIDENCE_STATUSES,
+  COMPOSITION_INVESTMENT_COVERAGE_KEYS,
+  COMPOSITION_MEMBER_CHANGES,
+  COMPOSITION_MEMBER_HANDOVER_STATUSES,
+  COMPOSITION_ORDER_ATTRIBUTION_COVERAGES,
+  COMPOSITION_ORDER_MONTH_EVENT_TYPES,
+  COMPOSITION_SNAPSHOT_MODES,
+  COMPOSITION_SPLIT_KIT_CATEGORIES,
+  COMPOSITION_TAX_BASES,
+  COMPOSITION_TREND_ACTIVITY_STATUSES,
+  COMPOSITION_TREND_ANOMALIES,
+  COMPOSITION_TREND_CLOSED_STATUSES,
+  COMPOSITION_VERSION_ENDINGS,
+  COMPOSITION_WHOLE_KIT_PROOF_STATUSES,
+  COMPOSITION_WINDOW_COVERAGE_KEYS,
+  type CompositionAccountingEntry,
+  type CompositionAccountingExport,
+  type CompositionAccountingExportFilters,
+  type CompositionAccountingGroup,
+  type CompositionAccountingMember,
+  type CompositionAccountingTrendExport,
+  type CompositionAccountingTrendView,
+  type CompositionAccountingView,
+  type CompositionAttributionRow,
+  type CompositionExitedMemberSummary,
+  type CompositionExpenseBreakdown,
+  type CompositionExportFullScopeReference,
+  type CompositionFilteredAttributionSummary,
+  type CompositionFulfillmentMemberSummary,
+  type CompositionFulfillmentOrder,
+  type CompositionFulfillmentOrderMember,
+  type CompositionFulfillmentSummary,
+  type CompositionGapAdjustment,
+  type CompositionInvestmentGroup,
+  type CompositionInvestmentSummary,
+  type CompositionInvestmentTaxBasisRow,
+  type CompositionMemberChange,
+  type CompositionMemberInvestment,
+  type CompositionMetricCoverage,
+  type CompositionMonthVersion,
+  type CompositionOperatingEvent,
+  type CompositionOrderMemberTaxBasisBreakdown,
+  type CompositionRevisionOperatingSummary,
+  type CompositionSplitKitContributionCurrency,
+  type CompositionSplitKitContributionGroup,
+  type CompositionTrendExportFullScopeReference,
+  type CompositionTrendFulfillmentMonth,
+  type CompositionTrendFulfillmentSummary,
+  type CompositionTrendMonth,
+  type CompositionTrendVersionFulfillmentContribution,
+  type CompositionTrendVersionSlice,
+  type CompositionUnassignedGroup,
+  type CompositionUnassignedMetricBucket,
+  type CompositionVersionTransitionSummary,
+  type CompositionWindowSummary,
+} from "./composition-accounting";
+import { RENTAL_CURRENCY_CODES } from "./contracts";
+import { arrayOf, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
+
+const object = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
+const list = (items: SchemaObject): SchemaObject => ({ type: "array", items });
+const text = (maxLength: number): SchemaObject => ({ type: "string", minLength: 1, maxLength });
+const nullableText = (maxLength: number): SchemaObject => ({ ...text(maxLength), nullable: true });
+const date = { type: "string", format: "date-time" };
+const nullableDate = { ...date, nullable: true };
+const dateKey = { type: "string", pattern: "^[1-9][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" };
+const month = { type: "string", pattern: "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$" };
+const nullableMonth = { ...month, nullable: true };
+const basis = { type: "string", enum: [...ASSET_REPORT_BASES] };
+const snapshotMode = { type: "string", enum: [...COMPOSITION_SNAPSHOT_MODES] };
+const exportScope = { type: "string", enum: [...COMPOSITION_EXPORT_SCOPES] };
+const exportSection = { type: "string", enum: [...COMPOSITION_EXPORT_SECTIONS] };
+const previewToken = { type: "string", pattern: "^[0-9a-f]{64}$" };
+const revision = { type: "integer", minimum: 1, maximum: 200 };
+const taxBasis = { type: "string", enum: [...COMPOSITION_TAX_BASES] };
+const nullableTaxBasis = { ...taxBasis, nullable: true };
+const currency = { type: "string", enum: [...RENTAL_CURRENCY_CODES] };
+const nullableCurrency = { ...currency, nullable: true };
+const amount = { type: "number", multipleOf: 0.01 };
+const nullableAmount = { ...amount, nullable: true };
+const quantity = { type: "integer", minimum: 1, maximum: 10_000_000 };
+const nullableQuantity = { ...quantity, nullable: true };
+const nonNegInt = { type: "integer", minimum: 0 };
+const nullableNonNegInt = { ...nonNegInt, nullable: true };
+const interval = object({ startAt: date, endAt: date });
+const metricEnum = { type: "string", enum: [...ASSET_PERIOD_METRICS] };
+const metrics: (keyof AssetPeriodAmounts)[] = [...ASSET_PERIOD_METRICS, "contribution", "afterDepreciation", "netCash"];
+const amounts = object(Object.fromEntries(metrics.map(key => [key, nullableAmount])));
+const expenseBreakdown = object({
+  maintenanceExpense: nullableAmount,
+  otherExpense: nullableAmount,
+  maintenanceExpensePaid: nullableAmount,
+  otherExpensePaid: nullableAmount,
+  rentReduction: nullableAmount,
+} satisfies Record<keyof CompositionExpenseBreakdown, SchemaObject>);
+const group = object({
+  currency,
+  taxBasis,
+  amounts,
+  expenseBreakdown,
+} satisfies Record<keyof CompositionAccountingGroup, SchemaObject>);
+const unassignedGroup = object({
+  reason: { type: "string", enum: [...COMPOSITION_ACCOUNTING_GAPS] },
+  metric: metricEnum,
+  currency: nullableCurrency,
+  taxBasis,
+  count: { type: "integer", minimum: 1 },
+  amount: nullableAmount,
+} satisfies Record<keyof CompositionUnassignedGroup, SchemaObject>);
+const gaps = list(text(200));
+const entry = object({
+  source: { type: "string", enum: [...ASSET_PERIOD_SOURCES] },
+  sourceId: text(191),
+  key: text(2048),
+  revision: text(128),
+  metric: metricEnum,
+  amount,
+  occurredAt: date,
+  recordedAt: date,
+  month,
+  recordedMonth: month,
+  taxBasis,
+} satisfies Record<keyof CompositionAccountingEntry, SchemaObject>);
+const memberChange = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  unit: text(191),
+  change: { type: "string", enum: [...COMPOSITION_MEMBER_CHANGES] },
+  previousQuantity: nullableQuantity,
+  currentQuantity: nullableQuantity,
+} satisfies Record<keyof CompositionMemberChange, SchemaObject>);
+const monthVersion = object({
+  revision,
+  label: text(200),
+  action: { type: "string", enum: ["register", "revise"] },
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
+  recordedAt: date,
+  monthOverlap: { ...interval, nullable: true },
+  memberCount: { type: "integer", minimum: 1, maximum: 30 },
+  changes: list(memberChange),
+} satisfies Record<keyof CompositionMonthVersion, SchemaObject>);
+
+const gapAdjustmentSchema = object({
+  changeType: { type: "string", enum: [...COMPOSITION_ADJUSTMENT_CHANGE_TYPES] },
+  canAdjust: { type: "boolean" },
+  baselineKind: { type: "string", enum: ["closed", "adjusted"], nullable: true },
+  baselineVersion: { type: "integer", minimum: 0, nullable: true },
+  baselineObservedAt: nullableDate,
+  currentObservedAt: date,
+  baselineGaps: gaps,
+  currentServiceGaps: gaps,
+  addedGaps: gaps,
+  removedGaps: gaps,
+  pendingAmountEntries: nonNegInt,
+} satisfies Record<keyof CompositionGapAdjustment, SchemaObject>);
+
+const memberFields = {
+  source: ref("CompositionMemberSource"),
+  quantity,
+  currency,
+  periodVersion: { type: "integer", minimum: 0, nullable: true },
+  observedAt: nullableDate,
+  changedAfterCutoff: { type: "boolean" },
+  closedSnapshotObservedAt: nullableDate,
+  adjustedSnapshotObservedAt: nullableDate,
+  gapAdjustment: gapAdjustmentSchema,
+  interval: { ...interval, nullable: true },
+  memberExitedAt: nullableDate,
+  lotRestructuredAt: nullableDate,
+  groups: list(group),
+  entries: list(entry),
+  unassigned: list(object({ entry, reason: { type: "string", enum: [...COMPOSITION_ACCOUNTING_GAPS] } })),
+  gaps,
+} satisfies Record<keyof CompositionAccountingMember, SchemaObject>;
+const member = objectOf(memberFields, Object.keys(memberFields).filter(key => key !== "currency"), false);
+
+const paybackSchema = object({
+  status: { type: "string", enum: ["not_applicable", "incomplete", "uncovered", "covered", "uncovered_again"] },
+  investment: nullableAmount,
+  netReturned: nullableAmount,
+  firstCoveredAt: { ...dateKey, nullable: true },
+  remaining: nullableAmount,
+} satisfies Record<keyof AssetPayback, SchemaObject>);
+const nullablePayback = { ...paybackSchema, nullable: true };
+const paybackAtFirstCoveredSchema = {
+  ...object({
+    date: dateKey,
+    investment: amount,
+    netReturned: amount,
+  }),
+  nullable: true,
+};
+
+const windowSummarySchema = object({
+  rent: nullableAmount,
+  rentReduction: nullableAmount,
+  maintenanceExpense: nullableAmount,
+  otherExpense: nullableAmount,
+  contribution: nullableAmount,
+  depreciation: nullableAmount,
+  impairment: nullableAmount,
+  afterDepreciation: nullableAmount,
+  received: nullableAmount,
+  refunded: nullableAmount,
+  voided: nullableAmount,
+  maintenancePaid: nullableAmount,
+  otherExpensePaid: nullableAmount,
+  netOperatingCash: nullableAmount,
+  disposalNetReceived: nullableAmount,
+  postExitCashIncludedCount: nonNegInt,
+  preMembershipCashIncludedCount: nonNegInt,
+  betweenMembershipsCashIncludedCount: nonNegInt,
+  unassignedCount: nonNegInt,
+  outsideIndependentCount: nonNegInt,
+} satisfies Record<keyof CompositionWindowSummary, SchemaObject>);
+
+const metricCoverageItem = object({
+  knownCount: nonNegInt,
+  totalCount: nonNegInt,
+} satisfies Record<keyof CompositionMetricCoverage, SchemaObject>);
+
+const metricCoverageSchema = object(
+  Object.fromEntries(COMPOSITION_INVESTMENT_COVERAGE_KEYS.map(key => [key, metricCoverageItem])),
+);
+const windowCoverageSchema = object(
+  Object.fromEntries(COMPOSITION_WINDOW_COVERAGE_KEYS.map(key => [key, metricCoverageItem])),
+);
+
+const investmentTaxBasisRowSchema = object({
+  taxBasis,
+  includedMemberCount: nonNegInt,
+  capitalConfirmed: nullableAmount,
+  lifetimeRent: nullableAmount,
+  lifetimeExpense: nullableAmount,
+  lifetimeContribution: nullableAmount,
+  compositionWindowRent: nullableAmount,
+  compositionWindowExpense: nullableAmount,
+  compositionWindowContribution: nullableAmount,
+  coverage: object({
+    capitalConfirmed: metricCoverageItem,
+    lifetimeRent: metricCoverageItem,
+    lifetimeExpense: metricCoverageItem,
+    compositionWindowRent: metricCoverageItem,
+    compositionWindowExpense: metricCoverageItem,
+  }),
+} satisfies Record<keyof CompositionInvestmentTaxBasisRow, SchemaObject>);
+
+const exitedMemberSummarySchema = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  unit: text(191),
+  currency: nullableCurrency,
+  activeRevisions: list(revision),
+  firstJoinedAt: date,
+  lastExitedAt: nullableDate,
+  compositionWindow: windowSummarySchema,
+  missingEvidence: gaps,
+} satisfies Record<keyof CompositionExitedMemberSummary, SchemaObject>);
+
+const versionTransitionSummarySchema = object({
+  revision,
+  label: text(200),
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
+  memberCount: { type: "integer", minimum: 1, maximum: 30 },
+  changes: list(memberChange),
+  currencies: list(object({
+    currency,
+    taxBasis,
+    rent: nullableAmount,
+    maintenanceExpense: nullableAmount,
+    otherExpense: nullableAmount,
+    contribution: nullableAmount,
+    netOperatingCash: nullableAmount,
+  })),
+  unassignedCount: nonNegInt,
+  gaps,
+} satisfies Record<keyof CompositionVersionTransitionSummary, SchemaObject>);
+
+const memberInvestmentSchema = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  unit: text(191),
+  quantity,
+  sourceQuantity: quantity,
+  fullMemberIncluded: { type: "boolean" },
+  hadHistoricalPartialQuantity: { type: "boolean" },
+  currency: nullableCurrency,
+  taxBases: list(taxBasis),
+  changedAfterCutoff: { type: "boolean" },
+  memberExitedAt: nullableDate,
+  lotRestructuredAt: nullableDate,
+  hasPreCompositionCapital: { type: "boolean" },
+  hasPreCompositionRent: { type: "boolean" },
+  hasPreCompositionCash: { type: "boolean" },
+  hasPostExitIndependentCash: { type: "boolean" },
+  capitalConfirmed: nullableAmount,
+  capitalPaid: nullableAmount,
+  capitalOutstanding: nullableAmount,
+  capitalPaymentStatus: { type: "string", enum: [...COMPOSITION_CAPITAL_PAYMENT_STATUSES] },
+  lifetimeRent: nullableAmount,
+  lifetimeRentReduction: nullableAmount,
+  lifetimeReceived: nullableAmount,
+  lifetimeRefunded: nullableAmount,
+  lifetimeVoided: nullableAmount,
+  lifetimeMaintenanceExpense: nullableAmount,
+  lifetimeOtherExpense: nullableAmount,
+  lifetimeMaintenancePaid: nullableAmount,
+  lifetimeOtherExpensePaid: nullableAmount,
+  lifetimeDepreciation: nullableAmount,
+  lifetimeImpairment: nullableAmount,
+  lifetimeContribution: nullableAmount,
+  lifetimeAfterDepreciation: nullableAmount,
+  lifetimeNetOperatingCash: nullableAmount,
+  disposalSaleAmount: nullableAmount,
+  disposalNetReceived: nullableAmount,
+  disposalRefunded: nullableAmount,
+  disposalOutstanding: nullableAmount,
+  bookValueRemaining: nullableAmount,
+  bookValueDisposed: nullableAmount,
+  compositionWindow: windowSummarySchema,
+  payback: nullablePayback,
+  paybackAtFirstCovered: paybackAtFirstCoveredSchema,
+  missingEvidence: gaps,
+} satisfies Record<keyof CompositionMemberInvestment, SchemaObject>);
+
+const investmentGroupSchema = object({
+  currency,
+  taxBases: list(taxBasis),
+  hasMixedTaxBasis: { type: "boolean" },
+  totalVersionMemberCount: { type: "integer", minimum: 1, maximum: 30 },
+  includedMemberCount: { type: "integer", minimum: 0, maximum: 30 },
+  excludedMemberIds: list(text(200)),
+  metricCoverage: metricCoverageSchema,
+  windowCoverage: windowCoverageSchema,
+  taxBasisBreakdown: list(investmentTaxBasisRowSchema),
+  capitalConfirmed: nullableAmount,
+  capitalPaid: nullableAmount,
+  capitalOutstanding: nullableAmount,
+  lifetimeRent: nullableAmount,
+  lifetimeRentReduction: nullableAmount,
+  lifetimeReceived: nullableAmount,
+  lifetimeRefunded: nullableAmount,
+  lifetimeVoided: nullableAmount,
+  lifetimeMaintenanceExpense: nullableAmount,
+  lifetimeOtherExpense: nullableAmount,
+  lifetimeMaintenancePaid: nullableAmount,
+  lifetimeOtherExpensePaid: nullableAmount,
+  lifetimeDepreciation: nullableAmount,
+  lifetimeImpairment: nullableAmount,
+  lifetimeContribution: nullableAmount,
+  lifetimeAfterDepreciation: nullableAmount,
+  lifetimeNetOperatingCash: nullableAmount,
+  disposalSaleAmount: nullableAmount,
+  disposalNetReceived: nullableAmount,
+  disposalRefunded: nullableAmount,
+  disposalOutstanding: nullableAmount,
+  bookValueRemaining: nullableAmount,
+  bookValueDisposed: nullableAmount,
+  compositionWindowTotals: windowSummarySchema,
+  wholeCompositionPayback: nullablePayback,
+  wholePaybackAtFirstCovered: paybackAtFirstCoveredSchema,
+  wholePaybackRestrictionReasons: gaps,
+} satisfies Record<keyof CompositionInvestmentGroup, SchemaObject>);
+
+const investmentSummarySchema = object({
+  asOf: date,
+  compositionEstablishedAt: date,
+  snapshotMode: { type: "string", enum: ["current_recomputed_as_of"] },
+  independentFromClosedSnapshot: { type: "boolean" },
+  hasMemberStructureChanges: { type: "boolean" },
+  hasMemberRevisions: { type: "boolean" },
+  hasPostPeriodSourceChanges: { type: "boolean" },
+  members: list(memberInvestmentSchema),
+  exitedMembers: list(exitedMemberSummarySchema),
+  versionTransitions: list(versionTransitionSummarySchema),
+  groups: list(investmentGroupSchema),
+  missingEvidence: gaps,
+} satisfies Record<keyof CompositionInvestmentSummary, SchemaObject>);
+
+const attributionRowSchema = object({
+  id: text(2500),
+  sourceType: { type: "string", enum: [...ASSET_PERIOD_SOURCES] },
+  sourceId: text(191),
+  sourceRevision: text(128),
+  key: text(2048),
+  metric: metricEnum,
+  currency: nullableCurrency,
+  taxBasis,
+  orderId: nullableText(191),
+  orderLineKey: nullableText(191),
+  cashEventId: nullableText(191),
+  allocationId: nullableText(191),
+  reversalId: nullableText(191),
+  serviceStartAt: nullableDate,
+  serviceEndAt: nullableDate,
+  occurredAt: date,
+  recordedAt: date,
+  month,
+  recordedMonth: month,
+  memberKind: { type: "string", enum: ["asset", "lot"] },
+  memberId: text(191),
+  memberLabel: text(200),
+  compositionRevision: { ...revision, nullable: true },
+  coveredRevisions: list(revision),
+  memberPeriodVersion: { type: "integer", minimum: 0, nullable: true },
+  originalAmount: amount,
+  attributedAmount: nullableAmount,
+  unassignedAmount: nullableAmount,
+  outsideAmount: nullableAmount,
+  verdict: { type: "string", enum: [...COMPOSITION_ATTRIBUTION_VERDICTS] },
+  cashTimingRelation: { type: "string", enum: [...COMPOSITION_CASH_TIMING_RELATIONS], nullable: true },
+  reason: nullableText(200),
+  orderHasOtherTargets: { type: "boolean" },
+} satisfies Record<keyof CompositionAttributionRow, SchemaObject>);
+
+const unassignedMetricBucketSchema = object({
+  metric: metricEnum,
+  currency: nullableCurrency,
+  taxBasis,
+  reason: text(200),
+  count: { type: "integer", minimum: 1 },
+  amount: nullableAmount,
+} satisfies Record<keyof CompositionUnassignedMetricBucket, SchemaObject>);
+
+const coverageScopeEnum = { type: "string", enum: [...COMPOSITION_FULFILLMENT_COVERAGE_SCOPES] };
+const handoverLoadStatusEnum = { type: "string", enum: [...COMPOSITION_HANDOVER_LOAD_STATUSES] };
+const holdingEvidenceStatusEnum = { type: "string", enum: [...COMPOSITION_HOLDING_EVIDENCE_STATUSES] };
+const financialCoverageStatusEnum = { type: "string", enum: [...COMPOSITION_FINANCIAL_COVERAGE_STATUSES] };
+const handoverWindowSchema = { ...object({ startAt: date, endAt: date, asOf: date }), nullable: true };
+
+const orderMemberTaxBasisSchema = object({
+  taxBasis,
+  confirmedRent: nullableAmount,
+  attributedRent: nullableAmount,
+  unassignedRent: nullableAmount,
+  receivedCash: nullableAmount,
+  refundedCash: nullableAmount,
+  voidedCash: nullableAmount,
+  netCash: nullableAmount,
+  cashTimingUnknown: { type: "boolean" },
+  unassignedByMetric: list(unassignedMetricBucketSchema),
+} satisfies Record<keyof CompositionOrderMemberTaxBasisBreakdown, SchemaObject>);
+
+const fulfillmentOrderMemberSchema = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  itemGroupId: text(191),
+  requiredQuantity: quantity,
+  deliveredQuantity: nullableNonNegInt,
+  peakConcurrentHeldQuantity: nullableNonNegInt,
+  versionPeakConcurrentHeldQuantity: nullableNonNegInt,
+  monthPeakConcurrentHeldQuantity: nullableNonNegInt,
+  returnedQuantity: nullableNonNegInt,
+  openQuantity: nullableNonNegInt,
+  openingCarryoverQuantity: nullableNonNegInt,
+  newPickedUpQuantityInMonth: nullableNonNegInt,
+  newReturnedQuantityInMonth: nullableNonNegInt,
+  cumulativeReturnedQuantityAsOfCutoff: nullableNonNegInt,
+  endingOpenQuantityAsOfCutoff: nullableNonNegInt,
+  lotRegisteredQuantityAsOfCutoff: nullableNonNegInt,
+  partialLotFinancialUnassigned: { type: "boolean" },
+  pickupBatchIds: list(text(191)),
+  uniquePickupCount: nonNegInt,
+  newPickupCountInMonth: nonNegInt,
+  exchangeInCount: nonNegInt,
+  exchangeOutCount: nonNegInt,
+  exchangeInInMonthCount: nonNegInt,
+  exchangeOutInMonthCount: nonNegInt,
+  handoverStatus: { type: "string", enum: [...COMPOSITION_MEMBER_HANDOVER_STATUSES] },
+  scopedGaps: gaps,
+  registeredBelowRequirement: { type: "boolean" },
+  hasCapacityConflict: { type: "boolean" },
+  memberOriginalRent: nullableAmount,
+  currentMonthRent: nullableAmount,
+  currentMonthRentReduction: nullableAmount,
+  currentMonthAttributedRent: nullableAmount,
+  currentMonthUnassignedRent: nullableAmount,
+  currentMonthReceived: nullableAmount,
+  currentMonthRefunded: nullableAmount,
+  currentMonthVoided: nullableAmount,
+  currentMonthNetCash: nullableAmount,
+  windowAttributedRent: nullableAmount,
+  windowAttributedReceived: nullableAmount,
+  windowAttributedRefunded: nullableAmount,
+  windowAttributedVoided: nullableAmount,
+  windowUnassignedByMetric: list(unassignedMetricBucketSchema),
+  financialsByTaxBasis: list(orderMemberTaxBasisSchema),
+  confirmedRent: nullableAmount,
+  rentReduction: nullableAmount,
+  receivedCash: nullableAmount,
+  refundedCash: nullableAmount,
+  voidedCash: nullableAmount,
+  attributionCoverage: { type: "string", enum: [...COMPOSITION_ORDER_ATTRIBUTION_COVERAGES] },
+  attributedToComposition: { type: "boolean" },
+} satisfies Record<keyof CompositionFulfillmentOrderMember, SchemaObject>);
+
+const integralMillis = { type: "string", pattern: "^(0|[1-9][0-9]*)$" };
+const nullableIntegralMillis = { ...integralMillis, nullable: true };
+
+const fulfillmentOrderSchema = object({
+  orderId: text(191),
+  currency: nullableCurrency,
+  classification: { type: "string", enum: [...COMPOSITION_FULFILLMENT_CLASSIFICATIONS] },
+  coverageScope: coverageScopeEnum,
+  coverageWindow: { ...interval, nullable: true },
+  observationCutoffAt: date,
+  monthEventTypes: list({ type: "string", enum: [...COMPOSITION_ORDER_MONTH_EVENT_TYPES] }),
+  orderOriginalRent: nullableAmount,
+  feeStartAt: nullableDate,
+  feeEndAt: nullableDate,
+  pickupStartAt: nullableDate,
+  returnEndAt: nullableDate,
+  pickupBatchCount: nonNegInt,
+  uniquePickupCount: nonNegInt,
+  uniquePickupAllocationCount: nonNegInt,
+  newPickupCountInMonth: nonNegInt,
+  newPickupBatchCountInMonth: nonNegInt,
+  newPickupAllocationCountInMonth: nonNegInt,
+  openingCarryoverQuantity: nullableNonNegInt,
+  newPickedUpQuantityInMonth: nullableNonNegInt,
+  newReturnedQuantityInMonth: nullableNonNegInt,
+  endingOpenQuantityAsOfCutoff: nullableNonNegInt,
+  coHeldFullQtyMillis: integralMillis,
+  coHeldFullQtyMillisInVersion: integralMillis,
+  coHeldFullQtyMillisInMonth: integralMillis,
+  coHeldFullQtyMillisObserved: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  anyMemberHeldMillisInMonth: nullableIntegralMillis,
+  anyMemberHeldMillisInVersion: nullableIntegralMillis,
+  anyMemberHeldMillisObserved: nullableIntegralMillis,
+  memberQuantityHeldMillisInMonth: nullableIntegralMillis,
+  memberQuantityHeldMillisInVersion: nullableIntegralMillis,
+  firstCoHeldAt: nullableDate,
+  orderFirstCoHeldAt: nullableDate,
+  versionFirstCoHeldAt: nullableDate,
+  monthFirstObservedCoHeldAt: nullableDate,
+  hasPartialReturn: { type: "boolean" },
+  hasStaggeredReturn: { type: "boolean" },
+  hasExchange: { type: "boolean" },
+  crossesVersionBoundary: { type: "boolean" },
+  closedAfterPickup: { type: "boolean" },
+  hasReduction: { type: "boolean" },
+  hasAdjustments: { type: "boolean" },
+  hasNonCompositionLines: { type: "boolean" },
+  issues: gaps,
+  handoverGaps: gaps,
+  requiredMembersCount: nonNegInt,
+  presentMembersCount: nonNegInt,
+  sufficientHandoverMembersCount: nonNegInt,
+  missingMemberLabels: list(text(200)),
+  insufficientQtyMemberLabels: list(text(200)),
+  members: list(fulfillmentOrderMemberSchema),
+  evidenceNotes: list(text(400)),
+} satisfies Record<keyof CompositionFulfillmentOrder, SchemaObject>);
+
+const splitKitCurrencySchema = object({
+  currency: nullableCurrency,
+  taxBasis,
+  memberShareCount: nonNegInt,
+  rentKnownCount: nonNegInt,
+  cashKnownCount: nonNegInt,
+  missingCashCount: nonNegInt,
+  financialCoverageStatus: financialCoverageStatusEnum,
+  confirmedRent: nullableAmount,
+  attributedRent: nullableAmount,
+  receivedCash: nullableAmount,
+  refundedCash: nullableAmount,
+  voidedCash: nullableAmount,
+  netCash: nullableAmount,
+  verifiedPartialNetCash: nullableAmount,
+  unassignedByMetric: list(unassignedMetricBucketSchema),
+} satisfies Record<keyof CompositionSplitKitContributionCurrency, SchemaObject>);
+
+const splitKitContributionGroupSchema = object({
+  category: { type: "string", enum: [...COMPOSITION_SPLIT_KIT_CATEGORIES] },
+  isCrossCutDimension: { type: "boolean" },
+  orderCount: nonNegInt,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  verifiedHoldingOrderCount: nonNegInt,
+  partialHoldingOrderCount: nonNegInt,
+  missingHoldingOrderCount: nonNegInt,
+  observedCoHeldMillis: integralMillis,
+  observedHoldingMillis: integralMillis,
+  observedAnyMemberHeldMillis: nullableIntegralMillis,
+  observedMemberQuantityHeldMillis: nullableIntegralMillis,
+  orderIds: list(text(191)),
+  currencies: list(splitKitCurrencySchema),
+  attributionNote: text(500),
+} satisfies Record<keyof CompositionSplitKitContributionGroup, SchemaObject>);
+
+const fulfillmentMemberSummarySchema = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  itemGroupId: text(191),
+  requiredQuantity: quantity,
+  samePickupBatchCoHeldCount: nonNegInt,
+  multiPickupCoHeldCount: nonNegInt,
+  cumulativeNeverCoHeldCount: nonNegInt,
+  sameOrderAllMembersCount: nonNegInt,
+  sameOrderPartialMembersCount: nonNegInt,
+  soloRentalCount: nonNegInt,
+  verifiedPhysicalSoloCount: nonNegInt,
+  soloConfirmedRent: nullableAmount,
+  soloAttributedRent: nullableAmount,
+  soloUnassignedRent: nullableAmount,
+  sharedConfirmedRent: nullableAmount,
+  sharedAttributedRent: nullableAmount,
+  sharedUnassignedRent: nullableAmount,
+  windowAttributedRent: nullableAmount,
+  handoverCoverage: { type: "string", enum: ["complete", "partial", "missing"] },
+  currency: nullableCurrency,
+  gaps,
+} satisfies Record<keyof CompositionFulfillmentMemberSummary, SchemaObject>);
+
+const fulfillmentSummarySchema = object({
+  verifiedWholeKitCount: nullableNonNegInt,
+  wholeKitProofStatus: { type: "string", enum: [...COMPOSITION_WHOLE_KIT_PROOF_STATUSES] },
+  wholeKitProofLimitation: text(500),
+  coverageScope: coverageScopeEnum,
+  handoverWindow: handoverWindowSchema,
+  observationCutoffAt: date,
+  distinctRentalOrderCount: nonNegInt,
+  cashOnlyHistoricalOrderCount: nonNegInt,
+  newPickupOrderCount: nonNegInt,
+  newUniquePickupCount: nonNegInt,
+  newPickupBatchCount: nonNegInt,
+  newPickupAllocationCount: nonNegInt,
+  carryoverActiveOrderCount: nonNegInt,
+  returnedOrderCount: nonNegInt,
+  partialReturnOrderCount: nonNegInt,
+  exchangedOrderCount: nonNegInt,
+  firstCoHeldInMonthOrderCount: nonNegInt,
+  openingCarryoverQuantity: nullableNonNegInt,
+  newPickedUpQuantityInMonth: nullableNonNegInt,
+  newReturnedQuantityInMonth: nullableNonNegInt,
+  endingOpenQuantityAsOfCutoff: nullableNonNegInt,
+  samePickupBatchCoHeldCount: nonNegInt,
+  multiPickupCoHeldCount: nonNegInt,
+  cumulativeAllMembersNeverCoHeldCount: nonNegInt,
+  allMembersInsufficientQtyCount: nonNegInt,
+  sameOrderAllMembersCount: nonNegInt,
+  sameOrderPartialMembersCount: nonNegInt,
+  soloMemberRentalCount: nonNegInt,
+  incompleteEvidenceOrderCount: nonNegInt,
+  coHeldDurationMillisInMonth: integralMillis,
+  handoverEvidenceLoaded: { type: "boolean" },
+  handoverGapCount: nonNegInt,
+  crossMonthDedupeNote: text(500),
+  splitKitContribution: list(splitKitContributionGroupSchema),
+  orders: list(fulfillmentOrderSchema),
+  memberBreakdown: list(fulfillmentMemberSummarySchema),
+} satisfies Record<keyof CompositionFulfillmentSummary, SchemaObject>);
+
+const operatingEventFields = {
+  id: text(2500),
+  category: { type: "string", enum: [...COMPOSITION_EVENT_CATEGORIES] },
+  scope: { type: "string", enum: [...COMPOSITION_EVENT_SCOPES] },
+  occurredAt: nullableDate,
+  occurredDate: dateKey,
+  recordedAt: nullableDate,
+  month,
+  recordedMonth: nullableMonth,
+  revision: { ...revision, nullable: true },
+  memberKind: { type: "string", enum: ["asset", "lot"], nullable: true },
+  memberId: nullableText(191),
+  memberLabel: nullableText(200),
+  amount: nullableAmount,
+  currency: nullableCurrency,
+  taxBasis: nullableTaxBasis,
+  sourceType: { type: "string", enum: ["composition", ...ASSET_PERIOD_SOURCES, "period_event", "profile"] },
+  sourceId: text(191),
+  sourceRevision: nullableText(128),
+  evidenceStatus: { type: "string", enum: [...COMPOSITION_EVENT_EVIDENCE_STATUSES] },
+  evidenceGaps: gaps,
+  detailCode: text(128),
+  memberChanges: list(memberChange),
+} satisfies Record<keyof CompositionOperatingEvent, SchemaObject>;
+const operatingEventSchema = objectOf(
+  operatingEventFields,
+  Object.keys(operatingEventFields).filter(key => key !== "memberChanges"),
+  false,
+);
+
+const exportFiltersFields = {
+  activeSection: exportSection,
+  memberGap: text(200),
+  eventScope: { type: "string", enum: [...COMPOSITION_EVENT_SCOPES] },
+  eventCategory: { type: "string", enum: [...COMPOSITION_EVENT_CATEGORIES] },
+  eventMember: text(200),
+  eventMonth: month,
+  eventMonthField: { type: "string", enum: [...COMPOSITION_EVENT_MONTH_FIELDS] },
+  eventStatus: { type: "string", enum: [...COMPOSITION_EVENT_EVIDENCE_STATUSES] },
+  attrMember: text(200),
+  attrVerdict: { type: "string", enum: [...COMPOSITION_ATTRIBUTION_VERDICTS] },
+  attrMetric: metricEnum,
+  attrMonth: month,
+  attrTiming: { type: "string", enum: [...COMPOSITION_CASH_TIMING_RELATIONS] },
+  fulClass: { type: "string", enum: [...COMPOSITION_FULFILLMENT_CLASSIFICATIONS] },
+} satisfies Record<keyof CompositionAccountingExportFilters, SchemaObject>;
+const exportFiltersSchema = objectOf(exportFiltersFields, [], false);
+
+const filteredAttributionSummarySchema = {
+  ...object({
+    totalCount: nonNegInt,
+    attributedCount: nonNegInt,
+    unassignedCount: nonNegInt,
+    outsideCount: nonNegInt,
+  } satisfies Record<keyof CompositionFilteredAttributionSummary, SchemaObject>),
+  nullable: true,
+};
+
+export const compositionAccountingSchema = object({
+  id: { type: "string", format: "uuid" },
+  revision,
+  headRevision: revision,
+  label: text(200),
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
+  closedAt: nullableDate,
+  recordedAt: date,
+  month,
+  basis,
+  snapshotMode,
+  startAt: date,
+  endAt: date,
+  timeZone: text(100),
+  observedAt: date,
+  previewToken,
+  canExport: { type: "boolean" },
+  memberChanges: list(memberChange),
+  versionsInMonth: list(monthVersion),
+  members: { ...list(member), minItems: 1, maxItems: 30 },
+  groups: list(group),
+  unassignedSummary: list(unassignedGroup),
+  investment: investmentSummarySchema,
+  attributions: list(attributionRowSchema),
+  fulfillment: fulfillmentSummarySchema,
+  events: list(operatingEventSchema),
+  eventsRangeNote: text(500),
+  gaps,
+} satisfies Record<keyof CompositionAccountingView, SchemaObject>);
+
+const exportFullScopeReferenceSchema = {
+  ...object({
+    totalMembers: nonNegInt,
+    totalOrders: nonNegInt,
+    distinctRentalOrderCount: nonNegInt,
+    wholeKitProofStatus: { type: "string", enum: [...COMPOSITION_WHOLE_KIT_PROOF_STATUSES] },
+    verifiedWholeKitCount: nullableNonNegInt,
+    handoverGapCount: nonNegInt,
+    totalAttributions: nonNegInt,
+    totalEvents: nonNegInt,
+  } satisfies Record<keyof CompositionExportFullScopeReference, SchemaObject>),
+  nullable: true,
+};
+
+export const compositionAccountingExportSchema = object({
+  exportKind: { type: "string", enum: ["composition_accounting"] },
+  exportScope,
+  appliedFilters: exportFiltersSchema,
+  previewObservedAt: date,
+  verifiedAt: date,
+  exportedAt: date,
+  aggregationRule: { type: "string", enum: ["do_not_double_count_composition_and_members"] },
+  traceOnlySections: list(text(100)),
+  filteredSummaryGroups: { ...list(group), nullable: true },
+  filteredAttributionSummary: filteredAttributionSummarySchema,
+  fullScopeReference: exportFullScopeReferenceSchema,
+  view: ref("CompositionAccountingView"),
+} satisfies Record<keyof CompositionAccountingExport, SchemaObject>);
+
+export const compositionAccountingOperation: ContractOperation = {
+  method: "get",
+  path: "/api/rental/v1/fixed-compositions/{id}/accounting",
+  operationId: "fixedCompositionAccounting",
+  tag: "RentalCore",
+  summary: "逐版复核固定组合、历史成员、换入换出、逐笔归属、分期履约与交接凭据、服务期调整、三口径投入回本与真实经营事件履历",
+  permissions: [ASSET_ACCOUNTING_VIEW],
+  responseSchema: "CompositionAccountingView",
+  parameters: [
+    { name: "revision", in: "query", required: true, schema: revision, description: "登记或重组产生的成员版本" },
+    { name: "month", in: "query", required: true, schema: month },
+    { name: "basis", in: "query", schema: { ...basis, default: "current" } },
+  ],
+};
+
+export const compositionAccountingExportOperation: ContractOperation = {
+  method: "get",
+  path: "/api/rental/v1/fixed-compositions/{id}/accounting/export",
+  operationId: "fixedCompositionAccountingExport",
+  tag: "RentalCore",
+  summary: "复核导出权限与全量确定性预览指纹后交付固定组合完整范围或当前页签筛选范围受权导出包",
+  permissions: [ASSET_ACCOUNTING_EXPORT],
+  responseSchema: "CompositionAccountingExport",
+  parameters: [
+    { name: "revision", in: "query", required: true, schema: revision },
+    { name: "month", in: "query", required: true, schema: month },
+    { name: "basis", in: "query", schema: { ...basis, default: "current" } },
+    { name: "previewToken", in: "query", required: true, schema: previewToken, description: "与当前受权预览一致的 64 位稳定来源指纹" },
+    { name: "previewObservedAt", in: "query", schema: date, description: "原预览观察时点（与本次复核时点、导出时点区分记录）" },
+    { name: "exportScope", in: "query", schema: { ...exportScope, default: "full" }, description: "full 导出完整范围，filtered 按当前筛选条件导出" },
+    { name: "activeSection", in: "query", schema: exportSection, description: "当前触发导出的业务页签" },
+    { name: "memberGap", in: "query", schema: text(200), description: "仅 filtered 模式生效：按成员缺口原因或待调类型筛选" },
+    { name: "eventScope", in: "query", schema: { type: "string", enum: [...COMPOSITION_EVENT_SCOPES] } },
+    { name: "eventCategory", in: "query", schema: { type: "string", enum: [...COMPOSITION_EVENT_CATEGORIES] } },
+    { name: "eventMember", in: "query", schema: text(200) },
+    { name: "eventMonth", in: "query", schema: month },
+    { name: "eventMonthField", in: "query", schema: { type: "string", enum: [...COMPOSITION_EVENT_MONTH_FIELDS] } },
+    { name: "eventStatus", in: "query", schema: { type: "string", enum: [...COMPOSITION_EVENT_EVIDENCE_STATUSES] } },
+    { name: "attrMember", in: "query", schema: text(200), description: "仅 filtered 模式生效：逐笔归属成员筛选" },
+    { name: "attrVerdict", in: "query", schema: { type: "string", enum: [...COMPOSITION_ATTRIBUTION_VERDICTS] } },
+    { name: "attrMetric", in: "query", schema: metricEnum },
+    { name: "attrMonth", in: "query", schema: month },
+    { name: "attrTiming", in: "query", schema: { type: "string", enum: [...COMPOSITION_CASH_TIMING_RELATIONS] } },
+    { name: "fulClass", in: "query", schema: { type: "string", enum: [...COMPOSITION_FULFILLMENT_CLASSIFICATIONS] }, description: "仅 filtered 模式生效：履约分类筛选" },
+  ],
+};
+
+const closedStatus = { type: "string", enum: [...COMPOSITION_TREND_CLOSED_STATUSES] };
+const activityStatus = { type: "string", enum: [...COMPOSITION_TREND_ACTIVITY_STATUSES] };
+const trendMemberKey = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: text(191),
+  label: text(200),
+  quantity,
+  unit: text(191),
+  locationId: text(191),
+  itemGroupId: text(191),
+});
+const trendVersionSlice = object({
+  revision,
+  label: text(200),
+  action: { type: "string", enum: ["register", "revise"] },
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
+  recordedAt: date,
+  monthOverlap: { ...interval, nullable: true },
+  retrospectiveRecorded: { type: "boolean" },
+  memberCount: { type: "integer", minimum: 1, maximum: 30 },
+  memberKeys: list(trendMemberKey),
+  changes: list(memberChange),
+  groups: list(group),
+  unassignedCount: nonNegInt,
+  unassignedSummary: list(unassignedGroup),
+  closedStatus,
+  amountOnlyAdjustmentCount: nonNegInt,
+  gapOnlyAdjustmentCount: nonNegInt,
+  amountAndGapAdjustmentCount: nonNegInt,
+  gapAdjustmentCount: nonNegInt,
+  gaps,
+} satisfies Record<keyof CompositionTrendVersionSlice, SchemaObject>);
+
+const trendFulfillmentMonthSchema = object({
+  handoverStatus: handoverLoadStatusEnum,
+  coverageScope: coverageScopeEnum,
+  distinctRentalOrderCount: nonNegInt,
+  newPickupOrderCount: nonNegInt,
+  newPickupBatchCount: nonNegInt,
+  newPickupAllocationCount: nonNegInt,
+  carryoverActiveOrderCount: nonNegInt,
+  openingCarryoverQuantity: nullableNonNegInt,
+  newPickedUpQuantity: nullableNonNegInt,
+  fullReturnOrderCount: nonNegInt,
+  partialReturnOrderCount: nonNegInt,
+  newReturnedQuantity: nullableNonNegInt,
+  exchangedOrderCount: nonNegInt,
+  endingOpenOrderCount: nonNegInt,
+  endingOpenQuantity: nullableNonNegInt,
+  firstCoHeldInMonthOrderCount: nonNegInt,
+  coHeldOrderCount: nonNegInt,
+  coHeldDurationMillis: integralMillis,
+  anyMemberHeldDurationMillis: integralMillis,
+  memberQuantityHeldDurationMillis: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  samePickupBatchCoHeldCount: nonNegInt,
+  multiPickupCoHeldCount: nonNegInt,
+  cumulativeNeverCoHeldCount: nonNegInt,
+  soloMemberRentalCount: nonNegInt,
+  partialMembersSameOrderCount: nonNegInt,
+  insufficientQtyOrderCount: nonNegInt,
+  incompleteEvidenceOrderCount: nonNegInt,
+  cashOnlyHistoricalOrderCount: nonNegInt,
+  handoverGapCount: nonNegInt,
+  gaps,
+} satisfies Record<keyof CompositionTrendFulfillmentMonth, SchemaObject>);
+
+const trendVersionFulfillmentContributionSchema = object({
+  revision,
+  label: text(200),
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  distinctRentalOrderCount: nonNegInt,
+  coHeldOrderCount: nonNegInt,
+  coHeldDurationMillis: integralMillis,
+  anyMemberHeldDurationMillis: integralMillis,
+  memberQuantityHeldDurationMillis: integralMillis,
+  soloRentalOrderCount: nonNegInt,
+  partialMembersOrderCount: nonNegInt,
+  incompleteEvidenceOrderCount: nonNegInt,
+} satisfies Record<keyof CompositionTrendVersionFulfillmentContribution, SchemaObject>);
+
+const trendFulfillmentSummarySchema = object({
+  handoverStatus: handoverLoadStatusEnum,
+  coverageScope: coverageScopeEnum,
+  handoverWindow: handoverWindowSchema,
+  periodDistinctRentalOrderCount: nonNegInt,
+  periodNewPickupOrderCount: nonNegInt,
+  periodUniquePickupBatchCount: nonNegInt,
+  periodUniquePickupAllocationCount: nonNegInt,
+  openingCarryoverOrderCount: nonNegInt,
+  openingCarryoverQuantity: nullableNonNegInt,
+  periodFullReturnOrderCount: nonNegInt,
+  periodPartialReturnOrderCount: nonNegInt,
+  periodExchangedOrderCount: nonNegInt,
+  endingOpenOrderCount: nonNegInt,
+  endingOpenQuantity: nullableNonNegInt,
+  periodFirstCoHeldOrderCount: nonNegInt,
+  periodCoHeldOrderCount: nonNegInt,
+  periodCoHeldDurationMillis: integralMillis,
+  periodAnyMemberHeldDurationMillis: integralMillis,
+  periodMemberQuantityHeldDurationMillis: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  periodSameBatchCoHeldCount: nonNegInt,
+  periodMultiPickupCoHeldCount: nonNegInt,
+  periodCumulativeNeverCoHeldCount: nonNegInt,
+  periodSoloRentalCount: nonNegInt,
+  periodPartialMembersCount: nonNegInt,
+  periodInsufficientQtyCount: nonNegInt,
+  periodIncompleteEvidenceCount: nonNegInt,
+  periodCashOnlyHistoricalOrderCount: nonNegInt,
+  versionContributions: list(trendVersionFulfillmentContributionSchema),
+  handoverGapCount: nonNegInt,
+  gaps,
+  dedupeNote: text(500),
+} satisfies Record<keyof CompositionTrendFulfillmentSummary, SchemaObject>);
+
+const revisionOperatingSummarySchema = object({
+  revision,
+  label: text(200),
+  action: { type: "string", enum: ["register", "revise"] },
+  effectiveFrom: date,
+  effectiveTo: nullableDate,
+  endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
+  observedStartAt: date,
+  observedEndAt: date,
+  effectiveMillis: integralMillis,
+  effectiveOperatingDays: { type: "number", minimum: 0 },
+  trustedMillis: integralMillis,
+  trustedCoverageDays: { type: "number", minimum: 0 },
+  memberCount: { type: "integer", minimum: 1, maximum: 30 },
+  memberKeys: list(trendMemberKey),
+  changes: list(memberChange),
+  groups: list(group),
+  unassignedCount: nonNegInt,
+  unassignedSummary: list(unassignedGroup),
+  fulfillment: object({
+    handoverStatus: handoverLoadStatusEnum,
+    holdingEvidenceStatus: holdingEvidenceStatusEnum,
+    distinctRentalOrderCount: nonNegInt,
+    coHeldOrderCount: nonNegInt,
+    coHeldDurationMillis: integralMillis,
+    anyMemberHeldDurationMillis: integralMillis,
+    memberQuantityHeldDurationMillis: integralMillis,
+    soloRentalOrderCount: nonNegInt,
+    partialMembersOrderCount: nonNegInt,
+    cumulativeNeverCoHeldCount: nonNegInt,
+    incompleteEvidenceOrderCount: nonNegInt,
+  }),
+  gaps,
+} satisfies Record<keyof CompositionRevisionOperatingSummary, SchemaObject>);
+
+const trendMonth = object({
+  month,
+  startAt: date,
+  endAt: date,
+  hasVersionSwitch: { type: "boolean" },
+  isPartialMonth: { type: "boolean" },
+  isCurrentUnfinishedMonth: { type: "boolean" },
+  hasLateRecordedFacts: { type: "boolean" },
+  activityStatus,
+  closedStatus,
+  amountOnlyAdjustmentCount: nonNegInt,
+  gapOnlyAdjustmentCount: nonNegInt,
+  amountAndGapAdjustmentCount: nonNegInt,
+  gapAdjustmentCount: nonNegInt,
+  versions: list(trendVersionSlice),
+  groups: list(group),
+  unassignedCount: nonNegInt,
+  unassignedSummary: list(unassignedGroup),
+  fulfillment: trendFulfillmentMonthSchema,
+  gaps,
+  anomalies: list({ type: "string", enum: [...COMPOSITION_TREND_ANOMALIES] }),
+} satisfies Record<keyof CompositionTrendMonth, SchemaObject>);
+
+export const compositionAccountingTrendSchema = object({
+  id: { type: "string", format: "uuid" },
+  headRevision: revision,
+  label: text(200),
+  status: { type: "string", enum: ["active", "closed"] },
+  closedAt: nullableDate,
+  fromMonth: month,
+  throughMonth: month,
+  basis,
+  snapshotMode,
+  timeZone: text(100),
+  observedAt: date,
+  previewToken,
+  canExport: { type: "boolean" },
+  months: list(trendMonth),
+  totals: list(group),
+  unassignedSummary: list(unassignedGroup),
+  fulfillmentSummary: trendFulfillmentSummarySchema,
+  revisionSummaries: list(revisionOperatingSummarySchema),
+  gaps,
+} satisfies Record<keyof CompositionAccountingTrendView, SchemaObject>);
+
+const trendExportFullScopeReferenceSchema = {
+  ...object({
+    totalMonths: nonNegInt,
+    periodDistinctRentalOrderCount: nonNegInt,
+    handoverGapCount: nonNegInt,
+  } satisfies Record<keyof CompositionTrendExportFullScopeReference, SchemaObject>),
+  nullable: true,
+};
+
+export const compositionAccountingTrendExportSchema = object({
+  exportKind: { type: "string", enum: ["composition_accounting_trend"] },
+  exportScope,
+  appliedFilters: objectOf({ anomaly: { type: "string", enum: [...COMPOSITION_TREND_ANOMALIES] } }, [], false),
+  previewObservedAt: date,
+  verifiedAt: date,
+  exportedAt: date,
+  aggregationRule: { type: "string", enum: ["do_not_double_count_composition_and_members"] },
+  traceOnlySections: list(text(100)),
+  filteredTotals: { ...list(group), nullable: true },
+  fullScopeReference: trendExportFullScopeReferenceSchema,
+  view: ref("CompositionAccountingTrendView"),
+} satisfies Record<keyof CompositionAccountingTrendExport, SchemaObject>);
+
+export const compositionAccountingTrendOperation: ContractOperation = {
+  method: "get",
+  path: "/api/rental/v1/fixed-compositions/{id}/accounting/trend",
+  operationId: "fixedCompositionAccountingTrend",
+  tag: "RentalCore",
+  summary: "同一只读事务按需批读与多截止核对固定组合连续多月经营趋势、跨版本补录、分类型待调整与去重待核异常，最多 24 个月",
+  permissions: [ASSET_ACCOUNTING_VIEW],
+  responseSchema: "CompositionAccountingTrendView",
+  parameters: [
+    { name: "fromMonth", in: "query", required: true, schema: month, description: "起始营业月 YYYY-MM" },
+    { name: "throughMonth", in: "query", required: true, schema: month, description: "截止营业月 YYYY-MM（含），最多跨 24 个月" },
+    { name: "basis", in: "query", schema: { ...basis, default: "current" } },
+  ],
+};
+
+export const compositionAccountingTrendExportOperation: ContractOperation = {
+  method: "get",
+  path: "/api/rental/v1/fixed-compositions/{id}/accounting/trend/export",
+  operationId: "fixedCompositionAccountingTrendExport",
+  tag: "RentalCore",
+  summary: "复核导出权限与同版稳定预览指纹后交付固定组合完整范围或当前筛选范围跨期趋势受权导出包",
+  permissions: [ASSET_ACCOUNTING_EXPORT],
+  responseSchema: "CompositionAccountingTrendExport",
+  parameters: [
+    { name: "fromMonth", in: "query", required: true, schema: month },
+    { name: "throughMonth", in: "query", required: true, schema: month },
+    { name: "basis", in: "query", schema: { ...basis, default: "current" } },
+    { name: "previewToken", in: "query", required: true, schema: previewToken },
+    { name: "previewObservedAt", in: "query", schema: date, description: "原预览观察时点" },
+    { name: "exportScope", in: "query", schema: { ...exportScope, default: "full" }, description: "full 导出全期范围，filtered 按异常筛选条件导出" },
+    { name: "anomaly", in: "query", schema: { type: "string", enum: [...COMPOSITION_TREND_ANOMALIES] }, description: "仅 filtered 模式生效：按月度异常标签筛选" },
+  ],
+};
+
+// --- 固定组合批量历史利用率 ---
+const profileId = { type: "string", pattern: ASSET_PROFILE_ID_PATTERN };
+const uuid = { type: "string", format: "uuid" };
+const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+const integral = { type: "string", pattern: "^(0|[1-9][0-9]*)$" };
+const percent = { type: "number", nullable: true, minimum: 0 };
+const timeIssue = { type: "string", enum: [...ASSET_TIME_GAPS] };
+const timeQuantities = (schema: SchemaObject) => Object.fromEntries(ASSET_TIME_KINDS.map(kind => [kind, schema]));
+const utilTarget = {
+  oneOf: [
+    objectOf({ kind: { type: "string", enum: ["asset"] }, assetId: profileId, locationId: profileId }, ["kind", "assetId"], false),
+    object({ kind: { type: "string", enum: ["stock"] }, itemGroupId: profileId, locationId: profileId }),
+    object({ kind: { type: "string", enum: ["lot"] }, lotId: uuid }),
+  ],
+};
+const utilSource = object({
+  startAt: date,
+  endAt: date,
+  kind: { type: "string", enum: [...ASSET_TIME_KINDS] },
+  quantity: { ...integer, minimum: 1 },
+  sourceId: profileId,
+  locationId: { ...profileId, nullable: true },
+} satisfies Record<keyof AssetTimeFact, SchemaObject>);
+const utilGap = objectOf(
+  { startAt: date, endAt: date, reason: timeIssue, sourceId: profileId } satisfies Record<keyof AssetTimeGap, SchemaObject>,
+  ["startAt", "endAt", "reason"],
+  false,
+);
+const utilSlice = object({
+  startAt: date,
+  endAt: date,
+  quantities: object(timeQuantities(integer)),
+  idle: { ...integer, nullable: true },
+  overlap: { type: "boolean" },
+  issues: arrayOf(timeIssue),
+} satisfies Record<keyof AssetTimeSlice, SchemaObject>);
+const memberUtilizationResult = object({
+  target: utilTarget,
+  unit: { type: "string" },
+  window: object({ startAt: date, endAt: date, asOf: date }),
+  status: { type: "string", enum: ["complete", "partial", "missing", "not_applicable", "conflict"] },
+  utilizationPercent: { ...percent, maximum: 100 },
+  rawPercent: percent,
+  coveredMillis: integer,
+  quantityMillis: object({ ...timeQuantities(integral), idle: { ...integral, nullable: true } }),
+  sources: arrayOf(utilSource),
+  gaps: arrayOf(utilGap),
+  slices: arrayOf(utilSlice),
+} satisfies Record<keyof AssetUtilization, SchemaObject>);
+
+const utilizationMember = object({
+  kind: { type: "string", enum: ["asset", "lot"] },
+  id: profileId,
+  revision: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+  label: text(200),
+  quantity,
+  unit: text(191),
+  result: { ...memberUtilizationResult, nullable: true },
+  gap: { type: "string", enum: ["partial_quantity", "source_changed"], nullable: true },
+});
+
+const utilizationInterval = object({
+  startAt: date,
+  endAt: date,
+  revision,
+  label: text(200),
+  recordedAt: date,
+  members: list(utilizationMember),
+});
+
+export const compositionUtilizationSchema = object({
+  compositionId: uuid,
+  headRevision: revision,
+  window: object({ startAt: date, endAt: date, asOf: date }),
+  timeZone: text(100),
+  intervals: list(utilizationInterval),
+} satisfies Record<keyof CompositionUtilizationView, SchemaObject>);
+
+export const compositionUtilizationOperation: ContractOperation = {
+  method: "get",
+  path: "/api/rental/v1/fixed-compositions/{id}/utilization",
+  operationId: "fixedCompositionUtilization",
+  tag: "RentalCore",
+  summary: "同一受权事务批量读取固定组合各历史成员版本的真实覆盖与原始利用率，统一观察时间与营业时区",
+  permissions: [ASSET_ACCOUNTING_VIEW],
+  responseSchema: "CompositionUtilizationView",
+  parameters: [
+    { name: "startAt", in: "query", required: true, schema: date, description: "含起点，须带时区" },
+    { name: "endAt", in: "query", required: true, schema: date, description: "不含终点，须带时区且不得晚于观察时点" },
+  ],
+};

@@ -1,5 +1,6 @@
 /** Quote approval is authorization only. A separate, explicit applicant command
  * binds the original Core transaction; unknown execution never dispatches again. */
+import { postgresUtc } from "./postgres-utc";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -172,7 +173,7 @@ export class EnterpriseApprovalService {
       const existing = await tx.$queryRaw<Approval[]>`SELECT * FROM enterprise_booking_approvals WHERE "tenantId"=${context.tenantId} AND "quoteId"=${input.quoteId}`;
       if (existing.length) throw new ConflictException("该报价已有申请，请读取原申请；不能用新键替换");
       const id = randomUUID();
-      await tx.$executeRaw`INSERT INTO enterprise_booking_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","quoteId","requestFingerprint",request,quote,basis,amount,currency,purpose,"expiresAt") VALUES (${context.tenantId}, ${id}, ${current.membershipSnapshot!.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${input.quoteId}, ${prepared.requestHash}, CAST(${JSON.stringify(prepared.request)} AS JSONB), CAST(${JSON.stringify(current)} AS JSONB), CAST(${JSON.stringify(basis)} AS JSONB), ${current.payableAmount}, ${current.currency}, ${input.purpose.trim()}, ${expiresAt})`;
+      await tx.$executeRaw(prismaRuntime.sql`INSERT INTO enterprise_booking_approvals ("tenantId",id,"corporateCustomerId","applicantCustomerId","workspaceId","quoteId","requestFingerprint",request,quote,basis,amount,currency,purpose,"expiresAt") VALUES (${context.tenantId}, ${id}, ${current.membershipSnapshot!.corporateCustomerId}, ${context.customerId}, ${context.workspaceId}, ${input.quoteId}, ${prepared.requestHash}, CAST(${JSON.stringify(prepared.request)} AS JSONB), CAST(${JSON.stringify(current)} AS JSONB), CAST(${JSON.stringify(basis)} AS JSONB), ${current.payableAmount}, ${current.currency}, ${input.purpose.trim()}, ${postgresUtc(expiresAt)})`);
       return { id, state: "pending", revision: 1, expiresAt: expiresAt.toISOString(), execution: "not_submitted", inventory: "not_reserved" };
     }, tx => this.commands.customer(context, tx));
   }
@@ -204,7 +205,7 @@ export class EnterpriseApprovalService {
           await this.current(row, context.tenantId, tx);
           const member = await tx.customerCorporateMembership.findFirst({ where: { tenantId: context.tenantId, id: reviewer.membershipId }, select: { updatedAt: true } });
           if (!member) throw new ForbiddenException("审批人关系不可用");
-          await tx.$executeRaw`UPDATE enterprise_booking_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${member.updatedAt} WHERE "tenantId"=${context.tenantId} AND id=${id}`;
+          await tx.$executeRaw(prismaRuntime.sql`UPDATE enterprise_booking_approvals SET "approvedBy"=${context.customerId},"reviewerMembershipId"=${reviewer.membershipId},"reviewerMembershipUpdatedAt"=${postgresUtc(member.updatedAt)} WHERE "tenantId"=${context.tenantId} AND id=${id}`);
         }
       }
       const state = input.decision === "approve" ? "approved" : input.decision === "reject" ? "rejected" : "withdrawn";

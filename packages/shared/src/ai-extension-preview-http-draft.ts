@@ -10,7 +10,7 @@ import { RENTAL_CATEGORY_CODE_PATTERN, RentalInventoryMode, RENTAL_CAPABILITY_CO
   type RentalOrderExtensionPreview, type RentalCategoryDefinition, type RentalCategoryBusinessModel,
   type RentalCalendarYear, type RentalCalendarDay, type RentalPricingRate, type RentalQuoteServiceSnapshot,
   type RentalQuoteDiscountEvaluation, type RentalQuoteCouponEvaluation, type RentalExtensionPricingSnapshot,
-  type RentalOrderActionExecutionBasis, type RentalMembershipBenefitEvaluation } from './core';
+  type RentalOrderActionExecutionBasis, type RentalOrderReschedulePricingBasis, type RentalMembershipBenefitEvaluation } from './core';
 import { leafClosed as object, leafEnum as choice, leafRef as ref, leafList as list,
   leafText as text, type AiLeafSchemaDraft } from './ai-gateway-draft-schemas';
 
@@ -106,7 +106,13 @@ export const AI_EXTENSION_PREVIEW_HTTP_SCHEMAS: Record<string, AiLeafSchemaDraft
       inspectionFields: list(inspectionField, 131072), sampleBaseAmount: number, sampleAmountIncrement: number }) },
   ['pricingUnits', 'defaultPricingUnit', 'fulfillmentModes', 'locationTypes', 'deliveryDestination', 'settingModules', 'assetFields',
     'supportsHolidayPricing', 'supportsUsagePricing', 'supportsPreauthorization', 'supportsQualificationReview', 'valueAddedServicePresets', 'defaults']),
-  AiExtensionExecutionBasisDraft: shape<RentalOrderActionExecutionBasis>({ pricingMode: choice('incremental', 'original_total'),
+  AiExtensionReschedulePricingBasisDraft: shape<RentalOrderReschedulePricingBasis>({ version: { type: 'integer', enum: [1] },
+    agreementId: text(131072), originalQuoteId: text(131072), quoteId: text(131072), appliedRevision: { type: 'integer', minimum: 1 },
+    planHash: { type: 'string', pattern: '^[a-f0-9]{64}$' }, sourceHash: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    changeIds: { ...list(text(131072), 131072, 1), uniqueItems: true } },
+  ['version', 'agreementId', 'originalQuoteId', 'quoteId', 'appliedRevision', 'planHash', 'sourceHash', 'changeIds']),
+  AiExtensionExecutionBasisDraft: shape<RentalOrderActionExecutionBasis>({ reschedulePricingBasis: ref('AiExtensionReschedulePricingBasisDraft'),
+    pricingMode: choice('incremental', 'original_total'),
     policySource: choice('current_workspace', 'original_quote'), categoryCode: category, originalCategoryVersionId: string,
     categoryVersionId: string, adoptionRevision: number, categoryPolicySnapshot: ref('AiExtensionCategoryPolicyDraft'),
     capabilityRequirementsSnapshot: ref('AiCapabilityRequirementSnapshot'),
@@ -204,7 +210,8 @@ export const AI_EXTENSION_PREVIEW_HTTP_SCHEMAS: Record<string, AiLeafSchemaDraft
     refundReview: object({ amount: number, status: choice('pending', 'approved', 'rejected', 'superseded'), reason: string, reviewedBy: string, reviewedAt: string }, ['amount', 'status']) },
   ['method', 'fullChargeLines', 'context', 'previousPayableAmount', 'recalculatedPayableAmount', 'recalculatedRentalAmount', 'recalculatedServiceAmount',
     'recalculatedDiscountAmount', 'recalculatedCouponAmount', 'totalBillableUnits', 'differenceAmount', 'discountEvaluations', 'chargeLines']),
-  AiCoreExtensionPreviewDraft: shape<RentalOrderExtensionPreview>({ orderId: string, originalEndAt: time, newEndAt: time,
+  AiCoreExtensionPreviewDraft: shape<RentalOrderExtensionPreview>({ reschedulePricingBasis: ref('AiExtensionReschedulePricingBasisDraft'),
+    orderId: string, originalEndAt: time, newEndAt: time,
     billableUnits: { type: 'number', minimum: 0 }, rentalAmount: number, serviceAmount: number, depositDelta: number, preAuthDelta: number, payableAmount: number,
     currency: { type: 'string', pattern: '^[A-Z]{3}$' }, settlementMode: choice('immediate', 'monthly'), paymentRequired: boolean, chargeLines,
     calendarSnapshot: list(object({ date: string, year: number, dayType, businessStatus, source: calendarSource, calendarVersion: string,

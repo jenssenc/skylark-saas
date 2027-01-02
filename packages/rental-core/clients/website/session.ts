@@ -1,6 +1,8 @@
 /** Rental 官网登录态业务请求由宿主原 JSON 运输执行。
  * 当前客户身份、刷新和迟到响应由宿主维护，金额、授权与原结果沿服务端裁定。 */
-import type { ClientCatalogResponse, ClientOrderView } from "../../src/client-contracts";
+import type { ClientCatalogResponse, ClientFeeItemsResponse, ClientFeeResponseReceipt, ClientFeeResponseRequest,
+  ClientFeeResponseResult, ClientFundingBalance, ClientOrderView, ClientPaymentIntentResponse } from "../../src/client-contracts";
+import type { RentalOrderExtension } from "../../src/contracts";
 import { assertSupportedCatalogVersion } from "./catalog";
 import type {
   EnterpriseOwnRentalPolicy,
@@ -33,6 +35,11 @@ import type {
 
 /** 原宿主 authedJson 负责响应解包、错误实例及安全 GET 刷新；业务写入沿原策略执行一次。 */
 export type RentalWebsiteSessionRequest = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+function inspectionFeePath(orderId: string, inspectionId: string, exceptionIndex: number) {
+  if (!Number.isSafeInteger(exceptionIndex) || exceptionIndex < 0) throw new Error("检查异常序号无效");
+  return `/orders/${encodeURIComponent(orderId)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}`;
+}
 
 export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessionRequest) {
   return {
@@ -135,7 +142,23 @@ export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessio
       }>(`/my/orders${q ? `?${q}` : ''}`);
     },
     order(id: string) {
-      return authedJson<Record<string, any>>(`/orders/${encodeURIComponent(id)}`);
+      return authedJson<Record<string, any>>(`/orders/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    },
+    feeItems(orderId: string) {
+      return authedJson<ClientFeeItemsResponse>(`/orders/${encodeURIComponent(orderId)}/fee-items`, { cache: 'no-store' });
+    },
+    /** 每次回应只派发一遍。失联后用原客户和原操作号读取收据，不从当前费用状态推断。 */
+    respondToFee(orderId: string, inspectionId: string, exceptionIndex: number, input: ClientFeeResponseRequest, operationKey: string) {
+      if (!input.expectedVersion || !/^[a-f0-9]{64}$/.test(input.expectedVersion) || !operationKey.trim()
+        || operationKey.length > 191) throw new Error("请重新读取费用和核对原操作号");
+      return authedJson<ClientFeeResponseResult>(inspectionFeePath(orderId, inspectionId, exceptionIndex) + '/response', {
+        method: 'POST', cache: 'no-store', redirect: 'error', headers: { 'Idempotency-Key': operationKey },
+        body: JSON.stringify({ decision: input.decision, reason: input.reason, expectedVersion: input.expectedVersion }),
+      });
+    },
+    feeResponseReceipt(orderId: string, inspectionId: string, exceptionIndex: number, operationKey: string) {
+      return authedJson<ClientFeeResponseReceipt>(inspectionFeePath(orderId, inspectionId, exceptionIndex) + '/response-receipt',
+        { cache: 'no-store', redirect: 'error', headers: { 'Idempotency-Key': operationKey } });
     },
     paymentCapabilities() {
       return authedJson<{
@@ -162,9 +185,28 @@ export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessio
       const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString();
       return authedJson<Record<string, unknown>>(`/notifications${q ? `?${q}` : ''}`);
     },
+    orderFunding(orderId: string) {
+      return authedJson<ClientFundingBalance>('/orders/' + encodeURIComponent(orderId) + '/funding', { cache: 'no-store' });
+    },
+    orderExtensions(orderId: string) {
+      return authedJson<RentalOrderExtension[]>('/orders/' + encodeURIComponent(orderId) + '/extensions', { cache: 'no-store' });
+    },
+    activateExtension(orderId: string, extensionId: string) {
+      return authedJson<{ order: ClientOrderView; extension: RentalOrderExtension }>(
+        '/orders/' + encodeURIComponent(orderId) + '/extensions/' + encodeURIComponent(extensionId) + '/pay',
+        { method: 'POST', headers: { 'Idempotency-Key': 'client:order.extend.pay:' + extensionId } });
+    },
+    paymentIntentReceipt(orderId: string, idempotencyKey: string) {
+      return authedJson<ClientPaymentIntentResponse>('/orders/' + encodeURIComponent(orderId) + '/payment-intent-receipt',
+        { cache: 'no-store', headers: { 'Idempotency-Key': idempotencyKey } });
+    },
+    refreshPaymentIntent(orderId: string, intentId: string) {
+      return authedJson<ClientPaymentIntentResponse>('/orders/' + encodeURIComponent(orderId) + '/payment-intents/' + encodeURIComponent(intentId)
+        + '/refresh', { method: 'POST' });
+    },
     createPaymentIntent(orderId: string, payload: Record<string, unknown>, idempotencyKey: string) {
       // 原 DTO 从 body 读取必填操作键，兼容请求头保留同一个原键。
-      return authedJson<Record<string, any>>(`/orders/${encodeURIComponent(orderId)}/payment-intents`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ ...payload, idempotencyKey }) });
+      return authedJson<ClientPaymentIntentResponse>(`/orders/${encodeURIComponent(orderId)}/payment-intents`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ ...payload, idempotencyKey }) });
     }
   };
 }

@@ -20,6 +20,10 @@
 .balanceFacts dd, .facts dd { margin: 2px 0 0; color: var(--foreground); font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .actions:empty { display: none; }
+.rentAllocation { display: grid; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.rentPortion { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); }
+.rentPortion > :first-child { flex: 1 1 var(--rental-control-width-wide); min-width: 0; max-width: 100%; }
+.rentPortion > :nth-child(2) { width: var(--rental-control-width-compact); max-width: 100%; }
 .attention { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); }
 .attention:empty { display: none; }
 .attention button { color: var(--rental-status-warning-ink); }
@@ -29,9 +33,12 @@
 .account .facts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .accountActions { grid-column: 2; display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .accountActions:empty { display: none; }
+.proofControls { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.proofControls > button { justify-self: start; }
 .snapshot { padding: 16px 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .snapshot .facts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .note { margin: 0; color: var(--text-secondary); font-size: var(--rental-typography-meta-size); line-height: var(--rental-typography-meta-line-height); }
+.timeZone { display: inline-block; white-space: nowrap; font-variant-ligatures: none; }
 .assistant > section > h2 { display: none; }
 @media (max-width: 1023px) {
   .overview { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }

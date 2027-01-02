@@ -1,4 +1,6 @@
 import { CostAsOf } from "../catalog/CostAsOf";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { InputNumber } from "antd";
@@ -137,8 +139,11 @@ export function WorkOrderCostPanel({ context, target, candidates, onClose, asser
     { key: "reference", label: t("核对依据"), value: record.fields.classification.evidence },
     { key: "actor", label: t("办理人"), value: record.recordedBy }, { key: "at", label: t("实际登记时间"), value: time(record.recordedAt) }
   ]}/>{record.shares && <ListSection title={t(record.fields.distribution?.method === "service_minutes_v1" ? "按实际服务分钟分摊" : "按资产件数分摊")}>
-    <Table dataSource={record.shares} pagination={false} rowKey="assetId" columns={[
-      { title: t("资产"), dataIndex: "assetId" }, { title: t("分摊权重"), dataIndex: "weight" },
+    <Table dataSource={record.shares} pagination={false} rowKey="assetId" scroll={{ x: "max-content" }} columns={[
+      { title: t("资产"), render: (_, row) => <>{row.assetId}
+        {target && view && view.record === record && record.status === "confirmed" && !editor && <AssetPeriodLink payments
+          assetId={row.assetId} month={businessDateKey(record.fields.classification.serviceFrom, view.timeZone).slice(0, 7)}
+          check={() => check(target)} />}</> }, { title: t("分摊权重"), dataIndex: "weight" },
       { title: t("金额"), render: (_, row) => money(row.amount, record.fields.currency) },
       { title: t("资本化成本"), render: (_, row) => money(row.capital, record.fields.currency) },
       { title: t("日常费用"), render: (_, row) => money(row.expense, record.fields.currency) }]} />
@@ -156,6 +161,9 @@ export function WorkOrderCostPanel({ context, target, candidates, onClose, asser
       {target && <><p>{t("工单号")} · {target.workNo}</p>
         <QueryState loading={query.isFetching || query.isLoading} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
           {view && <><p>{view.record ? t(statuses[view.record.status]) : t("尚未登记成本")}</p>{view.record && facts(view.record)}
+            {view.record?.status === "confirmed" && !view.record.shares && view.record.source.assetId && !editor && <AssetPeriodLink payments
+              assetId={view.record.source.assetId} month={businessDateKey(view.record.fields.classification.serviceFrom, view.timeZone).slice(0, 7)}
+              check={() => check(target)} />}
             <CostAsOf key={JSON.stringify(key)} queryKey={key} id={target.id} timeZone={view.timeZone} render={facts}
               read={async (at, signal) => { check(target); const result = await api.workOrderCostAt(target.id, at, { signal }); check(target); return result; }} />
             {RECEIPT_COST_ACTIONS.filter(action => allowed(target, view, action)).map(action =>
@@ -169,7 +177,8 @@ export function WorkOrderCostPanel({ context, target, candidates, onClose, asser
         </QueryState></>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={editor && t(actions[editor.action])} onClose={() => edit.dismiss(() => setEditing(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       {editor && <Form form={form} {...edit.formProps} layout="vertical" preserve={false}>
         {(editor.action === "save" || editor.action === "correct") && <>
           <Form.Item name="currency" label={t("币种")} rules={[{ required: true }]}>

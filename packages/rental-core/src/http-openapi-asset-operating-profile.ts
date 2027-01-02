@@ -30,16 +30,18 @@ const lineageAllocation: Record<keyof RentalAssetRentalLineageAllocation, Schema
   pickupReceipt: { ...complete({ batchId: id,
     basis: { type: "string", enum: ["direct_handover", "inspection", "carrier_signature", "exchange"] },
     pickedUpAt: instant, recordedAt: instant, sourceAllocationId: id, orderLineId: id, quantity: one }), nullable: true },
-  returnReceipt: { ...complete({ batchId: id, returnedAt: instant, sourceAllocationId: id, orderLineId: id, quantity: one }), nullable: true },
+  // 归还批号沿原检查或分批归还的业务文本，允许中文。持有终点也可以引用这条原批号。
+  returnReceipt: { ...complete({ batchId: text(191), returnedAt: instant, sourceAllocationId: id, orderLineId: id, quantity: one }), nullable: true },
+  returnDisposition: { ...complete({ id, locationId: id, recordedAt: instant }), nullable: true },
   possession: complete({
     status: { type: "string", enum: ["missing", "conflict", "open", "closed"] },
     startAt: { ...instant, nullable: true }, endAt: { ...instant, nullable: true },
-    endSource: { ...complete({ kind: { type: "string", enum: ["return_receipt", "carrier_handoff"] }, id }), nullable: true }
+    endSource: { ...complete({ kind: { type: "string", enum: ["return_receipt", "carrier_handoff"] }, id: text(191) }), nullable: true }
   })
 };
 const lineageOrder: Record<keyof RentalAssetRentalLineageOrder, SchemaObject> = {
   orderId: id, orderNo: { type: "string" }, plannedStartAt: instant, plannedEndAt: instant, carrierRentalStartAt: { ...instant, nullable: true },
-  allocations: { ...arrayOf(complete(lineageAllocation)), maxItems: 200 },
+  allocations: { ...arrayOf(objectOf(lineageAllocation, Object.keys(lineageAllocation).filter(key => key !== "returnDisposition"), false)), maxItems: 200 },
   changes: { ...arrayOf(complete({ id, at: instant, action: { type: "string" },
     before: arrayOf(complete({ allocationId: id, status: { type: "string" } })), after: arrayOf(complete({ allocationId: id, status: { type: "string" } })) })), maxItems: 500 },
   inspections: { ...arrayOf(complete({ id, revision: { ...revision, minimum: 1 }, stage: { type: "string", enum: ["pickup", "return"] },

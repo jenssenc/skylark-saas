@@ -1,13 +1,13 @@
 /** 原租户、管理员与首个Rental空间的一次初始化。
  * 原仓储与品类配置在同一事务提交；公共身份、密码和部署状态来自底座。
  * 此管理入口不授予Core/成员使用权，不覆盖已有租户，也不重放失应答的创建操作。 */
-import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { normalizeOperatorShortName, type SystemUserRow } from "@rental-os/platform-contracts";
 import type { RegisteredCoreHttpAccess } from "@rental-os/platform-server";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
-import type { CoreDeploymentAvailability } from "@rental-os/core-host";
+import { CoreAccessError, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/postgres-deployment-admission";
 import { RENTAL_CATEGORY_DEFINITIONS, isRentalCategoryCode } from "./contracts";
 import { RENTAL_CORE_ID } from "./core-identity";
@@ -112,8 +112,13 @@ export class RentalTenantBootstrapApplication {
         || !user.permissions.some(permission => ["*", "system:tenant:bootstrap", "system:tenant:manage"].includes(permission))) {
         throw new ForbiddenException("当前SaaS租户初始化权限或会话已变化");
       }
-      await this.input.deploymentForTransaction(transaction).requireAvailable(RENTAL_CORE_ID, user.tenantId);
-      await createPostgresCoreDeploymentAdmission(transaction).requireAccepting(RENTAL_CORE_ID);
+      try {
+        await this.input.deploymentForTransaction(transaction).requireAvailable(RENTAL_CORE_ID, user.tenantId);
+        await createPostgresCoreDeploymentAdmission(transaction).requireAccepting(RENTAL_CORE_ID);
+      } catch (error) {
+        if (!(error instanceof CoreAccessError) || error.code !== "core_unavailable") throw error;
+        throw new ServiceUnavailableException("暂时无法开通租赁业务，请检查 Rental 的部署状态和新业务准入设置");
+      }
     };
     await verify(lease.user);
     return async () => verify(await lease.revalidate());

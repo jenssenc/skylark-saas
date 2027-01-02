@@ -26,7 +26,7 @@ export class EnterpriseAccessService {
       JOIN customer_profiles person ON person."tenantId"=m."tenantId" AND person.id=m."personalCustomerId" AND person."customerType"='personal' AND person.status='active' AND person."mergedIntoCustomerId" IS NULL
       JOIN customer_accounts account ON account."tenantId"=m."tenantId" AND account."customerId"=person.id AND account.status='active'
       JOIN customer_memberships "personalMember" ON "personalMember"."tenantId"=m."tenantId" AND "personalMember"."customerId"=person.id AND "personalMember".status='active'
-      JOIN client_auth_sessions s ON s."tenantId"=m."tenantId" AND s."customerId"=person.id AND s.id=${context.sessionId} AND s."revokedAt" IS NULL AND s."expiresAt">LOCALTIMESTAMP(3)
+      JOIN client_auth_sessions s ON s."tenantId"=m."tenantId" AND s."customerId"=person.id AND s.id=${context.sessionId} AND s."revokedAt" IS NULL AND s."expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
         ${currentWorkspace ? prismaRuntime.sql`AND s."workspaceId"=${context.workspaceId} AND EXISTS (
           SELECT 1 FROM business_workspaces workspace WHERE workspace.id=s."workspaceId" AND workspace."tenantId"=s."tenantId"
             AND workspace.code=${context.workspaceCode} AND workspace.status='active'
@@ -37,7 +37,7 @@ export class EnterpriseAccessService {
       LEFT JOIN enterprise_corporate_portals p ON p."tenantId"=m."tenantId" AND p."corporateCustomerId"=c.id
       LEFT JOIN enterprise_portal_grants g ON g."tenantId"=m."tenantId" AND g."corporateCustomerId"=c.id AND g."membershipId"=m.id AND g."membershipUpdatedAt"=m."updatedAt"
       WHERE m."tenantId"=${context.tenantId} AND m."personalCustomerId"=${context.customerId}
-        AND m.status='active' AND m."effectiveFrom"<=LOCALTIMESTAMP(3) AND (m."effectiveTo" IS NULL OR m."effectiveTo">LOCALTIMESTAMP(3))
+        AND m.status='active' AND m."effectiveFrom"<=(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AND (m."effectiveTo" IS NULL OR m."effectiveTo">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'))
       ORDER BY c.name, m.id, g.action`);
   }
 

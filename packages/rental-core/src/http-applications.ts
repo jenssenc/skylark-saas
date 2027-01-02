@@ -21,7 +21,7 @@ import type { RentalExchangeInspectionMediaService } from "./postgres-exchange-i
 import type { RentalWorkspaceCapabilitiesHttpApplication, RentalStaffPaymentsHttpApplication } from "./http-service-ports";
 
 type PublicMethods<T> = Pick<T, keyof T>;
-export type RentalHttpDatabase = Pick<PrismaClient, "fileAsset" | "rentalCarrierShipmentEvent" | "$transaction"
+export type RentalHttpDatabase = Pick<PrismaClient, "fileAsset" | "rentalCarrierShipmentEvent" | "$transaction" | "$queryRaw"
   | "rentalOfflinePaymentRegistration" | "operationLog" | "rentalInspectionRecord" | "businessWorkspace">;
 
 export interface RentalHttpMembershipOptions {
@@ -57,6 +57,14 @@ export interface RentalHttpInspectionFailureEvents {
 }
 
 export interface RentalHttpApplications {
+  waitlist: import("./waitlist-application").WaitlistApplication;
+  cycles: import("./recurring-rental-application").RecurringRentalApplication;
+  forecast: import("./forecast-application").RentalForecastApplication;
+  preventive: import("./preventive-maintenance-application").PreventiveMaintenanceApplication;
+  dispatch: import("./transport-dispatch-application").TransportDispatchApplication;
+  claims: import("./inspection-claims-application").InspectionClaimsApplication;
+  claimMaterials: import("./inspection-claim-materials-application").InspectionClaimMaterialsApplication;
+  insurance: import("./rental-insurance-application").RentalInsuranceApplication;
   core: PublicMethods<RentalCoreService<Prisma.TransactionClient>>;
   business: PublicMethods<RentalBusinessService<Prisma.TransactionClient>>;
   allocation: PublicMethods<RentalAllocationService<Prisma.TransactionClient>>;
@@ -80,6 +88,14 @@ export interface RentalHttpApplications {
 }
 
 export const RENTAL_HTTP_CORE = Symbol("rental.http.core");
+export const RENTAL_HTTP_WAITLIST = Symbol("rental.http.waitlist");
+export const RENTAL_HTTP_CYCLES = Symbol("rental.http.cycles");
+export const RENTAL_HTTP_FORECAST = Symbol("rental.http.forecast");
+export const RENTAL_HTTP_PREVENTIVE = Symbol("rental.http.preventive");
+export const RENTAL_HTTP_DISPATCH = Symbol("rental.http.dispatch");
+export const RENTAL_HTTP_CLAIMS = Symbol("rental.http.inspection-claims");
+export const RENTAL_HTTP_CLAIM_MATERIALS = Symbol("rental.http.inspection-claim-materials");
+export const RENTAL_HTTP_INSURANCE = Symbol("rental.http.insurance");
 export const RENTAL_HTTP_BUSINESS = Symbol("rental.http.business");
 export const RENTAL_HTTP_ALLOCATION = Symbol("rental.http.allocation");
 export const RENTAL_HTTP_ORDER_CONFIRMATION = Symbol("rental.http.order-confirmation");

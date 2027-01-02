@@ -6,8 +6,8 @@ import { fetchOrder } from "../../api/orders";
 import { enterpriseExchangeRequest } from "../../core/enterprise-exchange-request";
 import { themeBehavior } from "../../core/theme-behavior";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
-import { contextVersion, currentServiceCode, currentSession, isSignedIn, sessionEvents } from "../../core/session";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
+import { contextVersion, currentServiceCode, currentSession, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { ROUTES, buildUrl, requireSignIn } from "../../core/ui";
 
 interface ExchangeData {
@@ -81,12 +81,21 @@ Page({
     const epoch = this.epoch, lifecycle = this.lifecycle, identity = this.identity(), customerId = currentSession()?.customer.customerId;
     try {
       if (this.serviceCode && this.serviceCode !== currentServiceCode()) {
-        const ok = await ensureServiceForOrder(this.serviceCode);
+        const principal = principalVersion();
+        const target = await resolveOrderService(this.serviceCode);
+        if (!this.current(epoch, identity)) return;
+        if (!target) { this.setData({ loading: false, error: "原订单所属服务暂不可用，请从本人订单重新核对" }); return; }
+        const ok = await ensureServiceForOrder(target.code, target.name);
         // Service rotation invalidates the operation epoch; hide/reopen still cancels this continuation.
-        if (!this.visible || this.lifecycle !== lifecycle || currentSession()?.customer.customerId !== customerId) return;
+        if (!this.visible || this.lifecycle !== lifecycle || principal !== principalVersion() || currentSession()?.customer.customerId !== customerId) return;
         if (!ok || currentServiceCode() !== this.serviceCode) { this.setData({ loading: false, error: "原订单所属服务尚未切换，不能申请" }); return; }
         return this.load();
       }
+      const service = this.serviceCode || currentServiceCode();
+      const bound = await verifyOrderService(service);
+      if (!this.current(epoch, identity)) return;
+      if (!bound) throw new Error("暂时无法核实换货所属服务，请从原订单重新进入");
+      this.serviceCode = service;
       const operation = enterpriseExchangeRequest(this.orderId, () => { if (!this.current(epoch, identity)) throw new Error("原订单页面已变化"); });
       this.operation = operation; this.finish(operation, epoch, identity);
       const order = await fetchOrder(this.orderId); operation.current();

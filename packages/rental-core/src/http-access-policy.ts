@@ -30,9 +30,21 @@ import { PaymentReconciliationController } from "./http-payment-reconciliation.c
 import { StaffOfflinePaymentController } from "./http-staff-payments.controller";
 import { FilesController } from "./http-files.controller";
 import { AcquisitionEvidenceController } from "./http-acquisition-evidence.controller";
+import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
+import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalForecastController } from "./http-forecast.controller";
+import { RentalForecastAdviceController } from "./http-forecast-advice.controller";
+import { RentalPreventiveController } from "./http-preventive.controller";
+import { ClientDispatchController, RentalDispatchController } from "./http-dispatch.controller";
+import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
+import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
+import { RentalInsuranceController } from "./http-rental-insurance.controller";
+import { RentalInsuranceClaimController } from "./http-insurance-claim.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
+import { RentalProviderCallbackController } from "./http-provider-callback.controller";
+import { PROVIDER_CALLBACK_CHANNELS, PROVIDER_CALLBACK_PATH, rentalProviderCallbackRoute } from "./provider-callback-route";
 import { isRentalPaymentCallbackRoute } from "./application-payment-callback-access";
 import { declareRentalRecovery, type RentalRecoveryDeclaration, type RentalRecoveryKind } from "./application-recovery-policy";
 import { RENTAL_INTEGRATION_HTTP_ACCESS } from "./http-integration-access";
@@ -45,7 +57,7 @@ export type RentalHttpAccessReview = (
   | { readonly kind: "transactional-write"; readonly evidence: string }
   | { readonly kind: "disabled-feature"; readonly feature: "inspection-evidence"; readonly evidence: string }
   | { readonly kind: "pending"; readonly reason: string; readonly evidence: string })
-  & { readonly response?: "buffered-native"; readonly ingress?: "client-public" | "platform-identity" | "payment-callback" };
+  & { readonly response?: "buffered-native"; readonly ingress?: "client-public" | "platform-identity" | "payment-callback" | "provider-callback" };
 
 /** These are trusted composition inputs, never request body/query/header metadata.
  * evidence names the original read implementation or every commit participant.
@@ -83,6 +95,15 @@ const enterprise = EnterpriseWorkflowsController.prototype, merchant = Enterpris
 const handoff = EnterpriseRentalHandoffMerchantController.prototype;
 const files = FilesController.prototype, staffFiles = StaffUploadsController.prototype;
 const acquisitionFiles = AcquisitionEvidenceController.prototype;
+const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWaitlistController.prototype;
+const personalCycle = ClientCyclesController.prototype, employeeCycle = RentalCyclesController.prototype;
+const preventive = RentalPreventiveController.prototype;
+const dispatch = RentalDispatchController.prototype, clientDispatch = ClientDispatchController.prototype;
+const claims = RentalInspectionClaimsController.prototype;
+const claimFiles = RentalClaimMaterialsController.prototype;
+const insurance = RentalInsuranceController.prototype;
+const insuranceClaims = RentalInsuranceClaimController.prototype;
+const clientClaimFiles = ClientClaimMaterialsController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -105,7 +126,7 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
     core.listCarrierShipmentEvents, core.revealOrderDeliveryAddress, core.listInternalOrderNotes,
     core.getServiceExecutionReceipt, business.fundingEvents,
     client.cancellationReceipt, client.listOrders, client.myOrders, client.orderDetail, client.fulfillment, client.orderDocument,
-    client.orderDocumentVersions, client.feeItems, client.extensions, client.funding, client.paymentIntent,
+    client.orderDocumentVersions, client.feeItems, client.feeResponseReceipt, client.extensions, client.funding, client.paymentIntent, client.paymentIntentReceipt,
     PaymentOperationsController.prototype.listPaymentIntents,
     PaymentOperationsController.prototype.listPaymentRefunds].map(handler => [handler, "history"] as const),
   ...[core.allocate, core.allocationCandidates, core.manageAllocations, core.operationLock,
@@ -115,7 +136,7 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
     .map(handler => [handler, "fulfillment"] as const),
   ...[core.cancel, core.expirePendingOrder, core.settle, core.reviewOrderFeeReview, core.reviewExtensionRefund,
     core.refundServiceOccurrence, core.reviewInspectionException, core.recordInspectionExceptionCustomerResponse,
-    core.reReviewInspectionException, core.previewPartialLineCancellation, core.applyPartialLineCancellation,
+    core.reReviewInspectionException, insuranceClaims.reduceCharge, core.previewPartialLineCancellation, core.applyPartialLineCancellation,
     business.refundFunding, business.releaseFunding, business.failFunding,
     client.respondToFee, client.previewCancellation, client.cancelOrder]
     .map(handler => [handler, "settlement"] as const),
@@ -125,6 +146,9 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
 ]);
 const callbackHandlers: readonly Function[] = [webhook.alipay, webhook.wechatPay, webhook.stripe,
   webhook.alipayRefund, webhook.wechatRefund];
+const providerCallbackPaths = new Map<Function, string>(PROVIDER_CALLBACK_CHANNELS.map(channel => [
+  RentalProviderCallbackController.prototype[channel], "/" + PROVIDER_CALLBACK_PATH + "/" + channel + "/:provider/:integrationid"
+] as const));
 // Identity/session maintenance must remain available when ordinary Core business is
 // unavailable. Only these existing handlers may use the original Guard/service alone;
 // declarations supplied by another module cannot turn a business handler into identity.
@@ -156,6 +180,138 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalInsuranceClaimController, [insuranceClaims.detail, insuranceClaims.original,
+    insuranceClaims.fundLinks, insuranceClaims.fundLinkOriginal, insuranceClaims.reductionOriginal], "buffered-read",
+    "原案件与保单同一原订单，当前权限核对原号和材料范围，资金及材料分别投影"),
+  ...reviewed(RentalInsuranceClaimController, [insuranceClaims.submit, insuranceClaims.verify, insuranceClaims.query,
+    insuranceClaims.linkFunds, insuranceClaims.reduceCharge], "transactional-write",
+    "原案件、受益方、原交易核款和对外报案分别核权，原意图同事务提交，查询只读取同一请求并登记保险人回复"),
+  ...reviewed(RentalInsuranceController, [insurance.catalog, insurance.list, insurance.detail, insurance.original], "buffered-read",
+    "原主体、订单地点及保险查看权内核对真实产品、保单与本人收据"),
+  ...reviewed(RentalInsuranceController, [insurance.prepare, insurance.submit, insurance.reconcile, insurance.queryQuote], "transactional-write",
+    "原订单锁内冻结保险人报价、登记唯一派发意图，只沿原申请查询并追加受信回应"),
+  ...reviewed(RentalClaimMaterialsController, [claimFiles.detail, claimFiles.original], "buffered-read",
+    "按订单、案件、地点和原阶段文件权限读取，只按本人原操作号恢复"),
+  ...reviewed(RentalClaimMaterialsController, [claimFiles.record], "transactional-write",
+    "锁原订单核当前材料版本及案件修订，补件、披露决定和原号收据同一事务写入"),
+  ...reviewed(ClientClaimMaterialsController, [clientClaimFiles.detail], "buffered-read",
+    "只按原客户会话、本人订单、原案件和明确逐件披露读取"),
+  ...[...reviewed(RentalClaimMaterialsController, [claimFiles.content], "buffered-read", "原订单及案件文件 ACL 在冻结字节读取前后复验"),
+    ...reviewed(ClientClaimMaterialsController, [clientClaimFiles.content], "buffered-read", "原客户、案件与披露在原件读取前后复验")]
+    .map(item => ({ ...item, review: { ...item.review, response: "buffered-native" as const } })),
+  ...reviewed(RentalInspectionClaimsController, [claims.detail, claims.original], "buffered-read",
+    "按原订单与检查地点、当前案件权限读同版原件。原号仅查本人收据，返回前核当前身份"),
+  ...reviewed(RentalInspectionClaimsController, [claims.funds], "buffered-read",
+    "同一案件快照另核原订单及财务读取权。合作结算独立核权，返回前复核当前身份和地点"),
+  ...reviewed(RentalInspectionClaimsController, [claims.fundLinks, claims.fundLinkOriginal], "buffered-read",
+    "原案和原单范围内核当前财务与核款权，逐项读取已核分款及本人原收据"),
+  ...reviewed(RentalInspectionClaimsController, [claims.linkFunds], "transactional-write",
+    "锁原订单及原款身份，同事务核损失修订、跨案份额与官方收据，只追加关联修订"),
+  ...reviewed(RentalInspectionClaimsController, [claims.record], "transactional-write",
+    "原经营事务锁定原单后核检查、费用版本和案件修订，仅追加跟进与本人收据"),
+  ...reviewed(ClientDispatchController, [clientDispatch.personal], "buffered-read",
+    "原客户签名会话租约与共享锁定的本人订单在同一事务核验，沿成功原收据投影本单预约、更正与运输进度，返回前重新核验原会话"),
+  ...reviewed(RentalDispatchController, [dispatch.origin, dispatch.resources, dispatch.resource, dispatch.routes, dispatch.route,
+    dispatch.carrierQuery, dispatch.routingQuery], "buffered-read",
+    "原单、承运、调拨和排班按当前经营范围核地点、权益和原件权限，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.capabilities], "buffered-read",
+    "按当前调度权益、空间和地点读取实际宿主参加者、政策及原人工办理方式，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.followUp], "buffered-read",
+    "当前责任范围同事务核原异常修订、原站交接和实收份额，案件及原订单通知逐项另核权限，只读引用并在返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.costBasis, dispatch.costs, dispatch.cost, dispatch.costOriginal], "buffered-read",
+    "费用和运输读权交集内核全部原订单、地点、本人范围和资产份额，原号只读本人原收据，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.costCommand], "transactional-write",
+    "按实际执行原件、成本动作权限及修订核凭证唯一和真实份额，审批、撤销与原操作收据在同一事务提交"),
+  ...reviewed(RentalDispatchController, [dispatch.appointmentPrepare, dispatch.appointmentConfirm], "transactional-write",
+    "调度管理与原订单办理权限交集内核两端地点、原版本、客户明确确认及原服务逐项费用，库存和容量与原变更收据同事务核对"),
+  ...reviewed(RentalDispatchController, [dispatch.appointmentOriginal], "buffered-read",
+    "只按本人原操作号与原阶段核配送更正收据，当前原单和两端地点读权逐次复核"),
+  ...reviewed(RentalDispatchController, [dispatch.notificationOriginal], "buffered-read",
+    "本人原操作收据及本次异常站点的不可变通知关联同事务读取，当前通知权、原单和两端地点范围逐次复验"),
+  ...reviewed(RentalDispatchController, [dispatch.notificationSend], "transactional-write",
+    "原异常操作、派单修订、站点与原订单联系人在当前完整空间通知权限下明确确认，原队列、唯一关联与原收据同事务提交，入口不调用外部服务"),
+  ...reviewed(RentalDispatchController, [dispatch.original], "buffered-read",
+    "依本人原键核收据与当时修订，沿当前权限和地点回读"),
+  ...reviewed(RentalDispatchController, [dispatch.carrierCallbackOriginal], "buffered-read",
+    "在当前原订单与两端地点读权内核承运原收据、供应方事件和来源，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.pending], "buffered-read",
+    "只读本经营空间、本人及两端地点已获权的待派订单，逐方向排除当前占用，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.preview], "buffered-read",
+    "仅试算当前获权原单、逐段载荷、人员班次及服务时段，返回前复核当前身份"),
+  ...reviewed(RentalDispatchController, [dispatch.reliefPreview], "buffered-read",
+    "按原故障、剩余清单、接管人员与运力、原服务窗口试排救援，返回前复核当前身份"),
+  ...reviewed(RentalDispatchController, [dispatch.assignRelief, dispatch.cancelRelief, dispatch.acceptRelief, dispatch.declineRelief], "transactional-write",
+    "调度安排和接收人实物确认分开核权，原故障修订、排班与货物、责任交接和本人收据在同一原事务提交"),
+  ...reviewed(RentalDispatchController, [dispatch.assign, dispatch.decide, dispatch.cancel], "transactional-write",
+    "调度或本人按原版本及原单范围办理，排程、占用与原收据在同一事务提交"),
+  ...reviewed(RentalDispatchController, [dispatch.execute], "transactional-write",
+    "获派人按原修订和站序核实装载、原交付收据、签字、异常及退回清单，仅登记运输事件和原操作结果"),
+  ...reviewed(RentalDispatchController, [dispatch.receiveReturn], "transactional-write",
+    "调度及原归还权限交集内的收货人独立核对原实收，数量异常另核库存管理权和原预占，库存损失或维修隔离与路线、本人收据同事务提交"),
+  ...reviewed(RentalDispatchController, [dispatch.recordResource], "transactional-write",
+    "核当前地点、成员与原运力修订，排班原件和本次收据参加同一经营事务"),
+  ...reviewed(RentalPreventiveController, [preventive.options, preventive.list, preventive.detail, preventive.version,
+    preventive.preview, preventive.work, preventive.assetSchedule, preventive.schedule], "buffered-read",
+    "计划、读数和到期试算复核当前养护权益、地点和原件范围，读取不登记待办或占用"),
+  ...reviewed(RentalPreventiveController, [preventive.materials, preventive.providerTask], "buffered-read",
+    "沿当前工单范围核材料、原采购或出库、文件和成本，委托按原修订及服务商只投影明确任务"),
+  ...reviewed(RentalPreventiveController, [preventive.recordMaterial], "transactional-write",
+    "同一事务核工单与地点、材料修订和原来源份额，追加引用与本人原收据一起提交"),
+  ...reviewed(RentalPreventiveController, [preventive.original, preventive.executionOriginal, preventive.materialOriginal], "buffered-read",
+    "按本人原操作号和当前资产、工单可见范围核对收据，未查明时不触发重办"),
+  ...reviewed(RentalPreventiveController, [preventive.draft, preventive.activate, preventive.disable, preventive.scan], "transactional-write",
+    "租户、当前权益和计划修订在同一事务复核，版本或唯一到期任务与操作收据同步提交"),
+  ...reviewed(RentalPreventiveController, [preventive.arrange, preventive.review], "transactional-write",
+    "按原工单、资产和周期复核安排或验收权限，锁定原周期，业务事实与执行收据同事务写入"),
+  ...reviewed(ClientCyclesController, [personalCycle.detail, personalCycle.list, personalCycle.bills, personalCycle.original], "buffered-read",
+    "本人签名与当前租户、空间、客户复核；原号只回读本人已登记确认"),
+  ...reviewed(ClientCyclesController, [personalCycle.enterpriseBills], "audited-read",
+    "原客户会话、企业订单及财务授权，按本空间企业付款原单核各期；逐单完成原读取审计，再复核授权和原单归属"),
+  ...reviewed(ClientCyclesController, [personalCycle.renewal], "buffered-read",
+    "本人原单与协议、供给和新增租期试算，不受理续租或扣款"),
+  ...reviewed(ClientCyclesController, [personalCycle.confirm,personalCycle.renew], "transactional-write",
+    "本人会话及周期权益参加原建单或续租事务，原修订和回执同进退；申请待补款不延长占用"),
+  ...reviewed(ClientCyclesController, [personalCycle.reschedule], "transactional-write",
+    "原客户本人在协议和订单锁内复核提案修订、冻结报价与供给，原改期、报价消费及协议收据同事务提交，不执行收退资金"),
+  ...reviewed(ClientCyclesController, [personalCycle.terminationNotice,personalCycle.terminationWithdraw], "transactional-write",
+    "原客户本人锁协议及原单，只追加通知或撤回与原号收据；库存、费用和资金各沿原办理结果"),
+  ...reviewed(RentalCyclesController, [employeeCycle.list, employeeCycle.detail, employeeCycle.bills, employeeCycle.original, employeeCycle.preview], "buffered-read",
+    "当前客户、地点、报价和原订单可见交集，资金另核财务权限，原号不重做"),
+  ...reviewed(RentalCyclesController, [employeeCycle.reschedulePreview], "buffered-read",
+    "当前经办权限、原协议和订单范围内锁读报价及未出账排期，复核冻结费率和供给，不登记提案、不消费报价"),
+  ...reviewed(RentalCyclesController, [employeeCycle.reschedulePrepare], "transactional-write",
+    "同一事务锁原协议、订单和报价，复核未出账排期、原修订及经办明确确认，仅追加提案与本人收据，不提前改期或释放占用"),
+  ...reviewed(RentalCyclesController, [employeeCycle.terminationReview], "buffered-read",
+    "当前经办和原单财务读权交集核合同、交回及未完事项，缺交接依据保留待核"),
+  ...reviewed(RentalCyclesController, [employeeCycle.terminationRecord], "transactional-write",
+    "锁原协议与订单重核通知、实际全部交回、来源摘要和当前权限，只登记复核与原号，不代办实物或资金"),
+  ...reviewed(RentalForecastController, [RentalForecastController.prototype.sources, RentalForecastController.prototype.list,
+    RentalForecastController.prototype.detail, RentalForecastController.prototype.original], "buffered-read",
+    "当前经营空间与地点，原订单和报价各自核权，可重复读固定截止；成本、候补和库存分别核权，只读有界来源"),
+  ...reviewed(RentalForecastController, [RentalForecastController.prototype.capture, RentalForecastController.prototype.evaluate], "transactional-write",
+    "原幂等动作与固定输入同一事务保存；同号不重采，回读重核当前原对象范围，不执行经营动作"),
+  ...reviewed(RentalForecastAdviceController, [RentalForecastAdviceController.prototype.list, RentalForecastAdviceController.prototype.history, RentalForecastAdviceController.prototype.detail,
+    RentalForecastAdviceController.prototype.original], "buffered-read",
+    "固定来源与当前地点和对象交集，成本和原动作分别核权；未知只核本人原建议号"),
+  ...reviewed(RentalForecastAdviceController, [RentalForecastAdviceController.prototype.generate, RentalForecastAdviceController.prototype.view,
+    RentalForecastAdviceController.prototype.ignore, RentalForecastAdviceController.prototype.prepare, RentalForecastAdviceController.prototype.observe], "transactional-write",
+    "仅追加建议、本人准备和原结果观察；采用核原版本和期限，原退出申请、审批、实物及资金均不由建议执行"),
+  ...reviewed(RentalCyclesController, [employeeCycle.draft, employeeCycle.withdraw, employeeCycle.issue, employeeCycle.allocate, employeeCycle.correct], "transactional-write",
+    "原岗位与协议修订在同一事务复验；出账和归集另锁原订单、核资金来源，不扣款"),
+  ...reviewed(RentalCyclesController, [employeeCycle.contact], "transactional-write",
+    "原协议及订单锁内核当前岗位、原账单与逾期未收款，只登记人工沟通和原操作收据"),
+  ...reviewed(ClientWaitlistController, [personalWait.detail, personalWait.list, personalWait.original, personalWait.grants,
+    personalWait.orderSource, personalWait.selection], "buffered-read",
+    "原本人签名、会员、空间及候补权益在读取事务复验；原号只回读本人记录，不执行历史动作"),
+  ...reviewed(ClientWaitlistController, [personalWait.register, personalWait.revise, personalWait.control, personalWait.delegate,
+    personalWait.revoke, personalWait.open, personalWait.search, personalWait.quote, personalWait.order], "transactional-write",
+    "本人签名原锁和 Core 权益参加意向、观察、报价和原建单事务；本人选择绑定原报价，收据与转化同事务"),
+  ...reviewed(RentalWaitlistController, [employeeWait.detail, employeeWait.list, employeeWait.original, employeeWait.statistics,
+    employeeWait.conversions, employeeWait.insight, employeeWait.orderSource], "buffered-read",
+    "按当前客户及地点范围过滤，订单单独按原权限检查，原操作号不授予代办"),
+  ...reviewed(RentalWaitlistController, [employeeWait.search, employeeWait.register, employeeWait.revise, employeeWait.control,
+    employeeWait.preview, employeeWait.notify], "transactional-write",
+    "员工当前会话、Core 与订阅范围，代办另核本人委托；批次限原观察和同意，原通知记录提交后才可派发"),
   ...reviewed(AcquisitionEvidenceController, [acquisitionFiles.list, acquisitionFiles.observe], "buffered-read",
     "当前取得凭证及原修订范围同事务复验；普通读核ALC权益，本人原键仅观察冻结结果，不签发PUT"),
   ...reviewed(AcquisitionEvidenceController, [acquisitionFiles.create, acquisitionFiles.complete, acquisitionFiles.reconcile], "transactional-write",
@@ -172,6 +328,9 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "original current client Auth/Guard identity only, minimal session projection and read-only same-identity recheck; no business grant")
     .map(item => ({ ...item, review: { ...item.review, ingress: "platform-identity" as const } })),
   ...RENTAL_INTEGRATION_HTTP_ACCESS,
+  ...[...providerCallbackPaths.keys()].map(handler => Object.freeze({ controller: RentalProviderCallbackController, handler,
+    review: Object.freeze({ kind: "transactional-write" as const, ingress: "provider-callback" as const,
+      evidence: "Only the registered channel verifies original bytes. Its independent Tenant/Core, order and workspace transaction rechecks the original binding and writes the original receipt without an operator session." }) })),
   ...callbackHandlers.map(handler => Object.freeze({ controller: PaymentWebhookController, handler,
     review: Object.freeze({ kind: "transactional-write" as const, ingress: "payment-callback" as const,
       evidence: "original signature/merchant/amount verification binds the persisted payment/refund; exact current config, Tenant/Core/binding/deployment and original Order/Workspace precede result consumption; original funding/CAS/idempotency retained, no actor or new dispatch" }) })),
@@ -201,7 +360,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     client.notifications, client.bookingOptions, client.membershipPlans, client.membershipAssignments,
     client.membershipBenefits, client.corporateIdentities, client.qualificationTypes, client.qualifications,
     client.catalog, client.availability, client.quoteDetail, client.myOrders, client.listOrders, client.orderDetail,
-    client.fulfillment, client.rentalHandoffMaterial, client.orderDocumentVersions, client.feeItems,
+    client.fulfillment, client.rentalHandoffMaterial, client.orderDocumentVersions, client.feeItems, client.feeResponseReceipt,
     client.contributionAccess, client.contributionPageAccess, client.cancellationReceipt, client.previewCancellation, client.extensions, client.previewExtension, client.funding], "buffered-read",
     "original client applications read own customer/current workspace and original order/payment/member projections; complete PostgreSQL context readers refresh committed cache without initialization, displayed expired assignments are projections only; funding order lock reads existing facts; no financial or membership command"),
   ...reviewed(ClientApiController, [client.coupons, client.orderDocument], "maintained-read",
@@ -349,7 +508,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
   ...reviewed(ClientApiController, [client.closureChallenge, client.closeAccount, client.switchWorkspace,
     client.saveAddress, client.deleteAddress], "transactional-write",
     "original client subject/session retained: closure challenge uses authenticated quota and pre-SMS gate; closure proof consume/final Tenant X transaction checks Core; switch locks original published target and checks same-tx binding without member assignment; customer address mutations use original Tenant/Core transaction"),
-  ...reviewed(ClientApiController, [client.listAddresses, client.paymentIntent], "buffered-read",
+  ...reviewed(ClientApiController, [client.listAddresses, client.paymentIntent, client.paymentIntentReceipt], "buffered-read",
     "original own-customer address projections and persisted payment-intent reads; payment client response signs original stored parameters locally without provider dispatch or business write"),
   ...reviewed(ClientApiController, [client.createPaymentIntent, client.createMiniProgramPaymentIntent,
     client.refreshPaymentIntent, client.closePaymentIntent], "transactional-write",
@@ -393,7 +552,8 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
   ...reviewed(RentalCoreController, [core.listCarrierShipmentEvents, core.bookingMembers, core.bookingOptions,
     core.bookingDeliveryAddresses, core.operationReport, core.profile, core.tenantReadiness,
     core.businessSettings, core.couponTemplates, core.locations, core.operators, core.groups, core.pricingGroups,
-    core.dispositions, core.workOrders, core.workOrderAssignees, core.workOrderAssets, core.workOrderCreationReceipt, core.workOrderHistory, core.workbenchTodos, core.assetSchedule,
+    core.dispositions, core.workOrders, core.workOrderAssignees, core.workOrderAssets, core.workOrderCreationReceipt, core.workOrderHistory,
+    core.cleaningReceipt, core.workbenchTodos, core.assetSchedule,
     core.orders, core.order, core.orderDocumentVersions, core.orderDocumentVersion, core.allocationCandidates,
     core.listInternalOrderNotes, core.extensions, core.changes, core.exchangeServiceOptions, core.templates,
     core.contributionAccess, core.contributionPageAccess, core.contributionLocations, core.inspections, core.getServiceExecutionReceipt], "buffered-read",
@@ -406,14 +566,18 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "original idempotent executor commits control CAS/events and linked work order under Tenant/Core -> Workspace -> inventory locks in one transaction; emergency requires explicit original permission; replay retains current scope and original actor"),
   ...reviewed(RentalCoreController, [core.workOrderCost, core.workOrderCostAt, core.workOrderCostReceipt, core.receiptCost, core.receiptCostAt, core.receiptCostReceipt, core.operatingLotCosts, core.serializedAcquisitionCost], "buffered-read",
     "实收成本核原凭证、当前与历史范围，原操作只返回本人原键结果"),
-  ...reviewed(RentalCoreController, [core.orderRentBasis, core.confirmedOriginalRent, core.rentConfirmationReceipt, core.originalExchangeRentAdjustments,
+  ...reviewed(RentalCoreController, [core.orderRentBasis, core.previewLotRent, core.confirmedOriginalRent, core.rentConfirmationReceipt, core.originalExchangeRentAdjustments,
     core.confirmedExchangeRentAttributions, core.previewExchangeRentAttribution, core.exchangeRentAttributionReceipt,
     core.originalExtensionRentSources, core.confirmedExtensionRentAttributions, core.previewExtensionRentAttribution, core.extensionRentAttributionReceipt], "buffered-read",
     "只读原费用或确认事实，核当前订单及全部资产范围；本人收据恢复不扩大 Core 停用范围"),
   ...reviewed(RentalCoreController, [core.confirmOriginalRent, core.confirmExchangeRentAttribution, core.confirmExtensionRentAttribution], "transactional-write",
     "原订单锁内复核全部资产和预览版本，同一事务保存权重、尾差与本人原键"),
-  ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.rentCashReconciliationReceipt], "buffered-read",
+  ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.orderAssetAccounting, core.rentCashReconciliationReceipt], "buffered-read",
     "复用同一快照的原财务、订单、资产授权和已确认权重；只读可核的实收、实退"),
+  ...reviewed(RentalCoreController, [core.assetPeriod, core.exportAssetPeriod, core.assetPeriodReceipt, core.assetReport, core.exportAssetReport], "buffered-read",
+    "期间原件按资产、财务、订单和成本权限交集读取，导出复核版本，操作查询核本人及原对象"),
+  ...reviewed(RentalCoreController, [core.commandAssetPeriod], "transactional-write",
+    "原幂等事务内锁定经营空间，核原件修订与实付余额，追加事件及关期快照，保留本人原键收据"),
   ...reviewed(RentalCoreController, [core.reconcileOriginalRentCash], "transactional-write",
     "原财务和已确认报价行在订单锁内核证据、余额与追加撤销；归属和原收据同事务"),
   ...reviewed(RentalCoreController, [core.commandReceiptCost, core.commandWorkOrderCost], "transactional-write",
@@ -422,10 +586,28 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "取得凭证只读当前独立权限、地点/本人及原资产范围；本人原键读取不初始化事实或扩大Core停用范围"),
   ...reviewed(RentalCoreController, [core.commandAssetAcquisition], "transactional-write",
     "原幂等事务与Tenant/空间/凭证/来源锁提交数量关联、CAS与追加履历；不写库存和资金，明确业务拒绝回滚保存点后留原收据"),
+  ...reviewed(RentalCoreController, [core.assetUtilization, core.assetTimeReport, core.exportAssetTimeReport], "buffered-read",
+    "同一快照只读履约与在册，核权益、原对象与地点范围，翻页和导出重核原观察时点与来源，导出另核权限"),
   ...reviewed(RentalCoreController, [core.assetOperatingProfile, core.assetOperatingProfileReceipt, core.assetRentalLineage], "buffered-read",
     "经营档案沿当前资产范围、独立读取权限及同一快照，原键只读本人收据"),
+  ...reviewed(RentalCoreController, [core.partnerAssets, core.partnerAgreements, core.partnerAgreement, core.partnerPreview, core.partnerOperation], "buffered-read",
+    "原空间与合作协议、资产、收付各自核权，预览不写账，恢复只读本人原键"),
+  ...reviewed(RentalCoreController, [core.partnerStatement, core.exportPartnerStatement], "buffered-read",
+    "逐次核定协议主体、原件与财务范围，只出具当月已确认行，导出另核权限与同版预览"),
+  ...reviewed(RentalCoreController, [core.commandPartner], "transactional-write",
+    "协议修订、原交接、对账和付款核验证据均沿原幂等事务与空间锁追加"),
+  ...reviewed(RentalCoreController, [core.assetPurchaseReturns, core.purchaseReturnReceipt], "buffered-read",
+    "采购行、退出原件及退款各核当前权限与原对象，恢复只返回本人原操作收据"),
+  ...reviewed(RentalCoreController, [core.commandPurchaseReturn], "transactional-write",
+    "租户、空间和采购行锁内核实原交接份额及原实付退款，关联履历与本人收据同事务追加"),
+  ...reviewed(RentalCoreController, [core.assetExitSource, core.assetExits, core.assetExit, core.assetExitReceipt], "buffered-read",
+    "按原对象、两端地点和当前权限读取退出与交接，处置款和冲突入口单独核权，原收据只回本人原键"),
+  ...reviewed(RentalCoreController, [core.commandAssetExit], "transactional-write",
+    "审批和交接分开，原库存事务复核权益、权属、占用及保证金，按原修订和操作号留交接与处置收款凭证"),
   ...reviewed(RentalCoreController, [core.operatingLots, core.operatingLot, core.operatingLotReceipt], "buffered-read",
     "经营批次沿当前权益、独立读取权和地点/本人范围；原收据仅本人原键，未知不重发"),
+  ...reviewed(RentalCoreController, [core.fixedCompositionAccounting, core.fixedCompositionAccountingExport, core.fixedCompositionAccountingTrend, core.fixedCompositionAccountingTrendExport, core.fixedCompositionUtilization], "buffered-read",
+    "同一快照逐版核组合、原成员与资产期间/历史利用率的独立权限，只汇总受权且成员数量和生效区间可核的份额，导出另核导出权与同版预览指纹，绝不平均推算整套可用率"),
   ...reviewed(RentalCoreController, [core.fixedCompositions, core.fixedComposition, core.fixedCompositionMember, core.fixedCompositionReceipt], "buffered-read",
     "固定组合与所有原成员分别核当前独立读权/权益/地点/本人；原键仅核本人结果，不增加停用善后许可"),
   ...reviewed(RentalCoreController, [core.commandFixedComposition], "transactional-write",
@@ -532,7 +714,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "postgres-core-facts stock operation/count original RC Tenant/Core transaction returns original balance and reservation projection before commit; runtime consumes this confirmed result without post-commit factContext/re-admission; original key/lock/inventory algorithm retained"),
   ...reviewed(RentalCoreController, [core.restoreDisposition,
     core.writeOffDisposition, core.createWorkOrder, core.assignWorkOrder, core.startWorkOrder,
-    core.submitWorkOrder, core.reviewWorkOrder, core.cancelWorkOrder], "transactional-write",
+    core.submitWorkOrder, core.reviewWorkOrder, core.cancelWorkOrder, core.acceptCleaning, core.restoreCleaning], "transactional-write",
     "postgres-core-facts disposition/workorder original RC transaction starts Tenant/Core, retaining linked Order -> asset -> disposition locks and receipts; assignee validation/update/projection share tx; no post-commit normalized snapshot write"),
   ...reviewed(RentalCoreController, [core.createCarrierShipmentEvent, core.manageAllocations,
     core.createInternalOrderNote, core.operationLock, core.createOrder, core.expirePendingOrders,
@@ -631,6 +813,9 @@ export function compileRentalHttpAccessPolicy(input: {
       && (declaration.controller !== PaymentWebhookController || !callbackHandlers.includes(declaration.handler))) {
       throw new Error("Rental 支付回调包装只接受原五个验签处理器");
     }
+    if (declaration.review.ingress === "provider-callback" && (declaration.controller !== RentalProviderCallbackController
+      || !providerCallbackPaths.has(declaration.handler) || declaration.review.kind !== "transactional-write"))
+      throw new Error("业务回执只接受已登记的承运、承保和报案原件处理器");
     if (declaration.review.kind === "disabled-feature" && (input.inspectionEvidence !== "unavailable"
       || declaration.controller !== StaffUploadsController || declaration.handler !== staffFiles.bindInspectionEvidence
       || declaration.review.feature !== "inspection-evidence")) {
@@ -668,6 +853,9 @@ export function compileRentalHttpAccessPolicy(input: {
             || controller === StaffAuthController && ["login", "refresh", "logout"].includes(handlerName)
               && review.ingress !== "platform-identity") {
             review = pending("anonymous-ingress", "需原可信租户/渠道/原刷新会话解析及同事务 Core 准入；不可构造成员身份或退回 legacy");
+          } else if (controller === RentalProviderCallbackController && (method !== "POST" || review.ingress !== "provider-callback"
+            || providerCallbackPaths.get(handler) !== path)) {
+            review = pending("callback-ingress", "渠道回执必须与原签名地址和对应处理器一致");
           } else if (controller === PaymentWebhookController
             && (review.ingress !== "payment-callback" || !isRentalPaymentCallbackRoute(method, path))) {
             review = pending("callback-ingress", "支付回调必须使用精确原路径及验签后的原单据范围");
@@ -708,6 +896,12 @@ export function compileRentalHttpAccessPolicy(input: {
       const method = request.method.toUpperCase(), path = matchableRequestPath(request.url);
       return routes.some(route => route.review.kind !== "pending" && route.review.ingress === "platform-identity"
         && (route.method === method || method === "HEAD" && route.method === "GET") && patterns.get(route)?.test(path));
+    },
+    isProviderCallbackRoute(request: { method: string; url: string }): boolean {
+      const target = rentalProviderCallbackRoute(request);
+      return !!target && routes.some(route => route.review.kind === "transactional-write"
+        && route.review.ingress === "provider-callback" && route.controller === RentalProviderCallbackController
+        && route.handler === RentalProviderCallbackController.prototype[target.channel]);
     },
     isPaymentCallbackRoute(request: { method: string; url: string }): boolean {
       const method = request.method.toUpperCase(), path = matchableRequestPath(request.url);

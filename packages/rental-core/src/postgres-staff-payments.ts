@@ -8,6 +8,7 @@ import type { RentalFundingService } from "./postgres-funding";
 import type { CreateStaffOfflinePaymentDto } from "./http-staff-payment.dto";
 import { parseRentalOfflinePaymentMethod } from "./postgres-offline-payment-method";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { assertUnusedDispositionProof } from "./postgres-offline-disposition";
 
 type LocationScope = { mode: "all" | "selected"; locationIds: string[] };
 const roundMoney = (amount: number) => Math.round((amount + Number.EPSILON) * 100) / 100;
@@ -51,6 +52,7 @@ export class StaffOfflinePaymentService<TTransaction extends StaffOfflinePayment
         return this.toResponse(existing);
       }
       await this.assertEvidence(tx, tenantId, orderId, input.evidenceFileAssetId);
+      if (input.evidenceFileAssetId) await assertUnusedDispositionProof(tx, { tenantId, workspaceId, orderId }, input.evidenceFileAssetId);
       const balance = await this.funding.listEvents(tenantId, workspaceId, orderId, tx, { realOnly: true });
       const pending = await tx.rentalOfflinePaymentRegistration.findMany({ where: { tenantId, workspaceId, orderId, instrument: input.instrument, status: "pending" }, select: { amount: true } });
       const outstanding = input.instrument === "rental" ? balance.rental.due : balance.deposit.due;

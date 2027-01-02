@@ -18,6 +18,7 @@ import { bindWechatIdentity } from "../../core/wechat";
 interface MeData {
   view: ViewState;
   signedIn: boolean;
+  personal: boolean;
   servicePhone: string;
   displayName: string;
   avatarInitial: string;
@@ -46,6 +47,7 @@ Page({
   data: {
     view: readyState(),
     signedIn: false,
+    personal: false,
     servicePhone: "",
     displayName: "",
     avatarInitial: "·",
@@ -86,6 +88,7 @@ Page({
 
   refresh() {
     const session = currentSession();
+    this.setData({ personal: session?.customer.customerType === "personal" });
     const displayName = session?.customer.displayName ?? "";
     this.setData({ signedIn: Boolean(session), displayName, avatarInitial: displayName.trim().charAt(0) || "·", phoneMasked: session?.customer.loginIdentifierMasked ?? "", favoriteCount: listFavorites().length, wechatBound: isWechatBound() });
     if (session) {
@@ -152,6 +155,13 @@ Page({
 
   onOrders() {
     wx.switchTab({ url: ROUTES.orders });
+  },
+
+  onWaitlist() {
+    if (currentSession()?.customer.customerType === "personal") navigate(ROUTES.waitlist);
+  },
+  onCycles() {
+    if (currentSession()?.customer.customerType === "personal") navigate(ROUTES.cycles);
   },
 
   onFavorites() {

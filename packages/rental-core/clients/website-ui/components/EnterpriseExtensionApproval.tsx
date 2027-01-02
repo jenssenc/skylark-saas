@@ -186,7 +186,7 @@ export function EnterpriseExtensionApproval({ orderId, identity, english }: { or
       <button type="button" className="button button-outline" disabled={busy || !closureConfirmed || !closureReason.trim()} onClick={() => void closeOriginal().catch(() => {})}>{english ? 'Request controlled closure' : '请求受控结束原提交'}</button>
     </>}
     {requestClosed && <p className="mock-note">{english ? 'Original request key sealed. No existing request or extension was cancelled; any new request needs a new preview and explicit action.' : '原申请键已封闭，未取消任何已成立申请或续租；新申请须重新试算并明确发起。'}</p>}
-    {original && <p className="mock-note">{original.original.state === 'observed' ? original.original.extensionState === 'pending_payment' ? english ? 'Awaiting payment; original return time unchanged' : '待补款，原归还时间不变' : `${original.original.extensionState}: ${original.original.extensionId}` : original.original.state === 'closed' ? english ? 'Original submission sealed; any new request needs a new preview and approval' : '原提交已封闭；新申请须重新试算与批准' : english ? 'Not submitted to Core' : '尚未提交至Core'}</p>}
+    {original && <p className="mock-note">{original.original.state === 'observed' ? original.original.extensionState === 'pending_payment' ? english ? 'Awaiting activation. Check the original balance before paying.' : '尚未生效，原归还时间不变。付款前请先核对原单待收' : `${original.original.extensionState}: ${original.original.extensionId}` : original.original.state === 'closed' ? english ? 'Original submission sealed; any new request needs a new preview and approval' : '原提交已封闭；新申请须重新试算与批准' : english ? 'Not submitted to Core' : '尚未提交至Core'}</p>}
     {error && <p role="alert" className="form-error">{error}</p>}
   </section>;
 }

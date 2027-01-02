@@ -16,8 +16,8 @@ type Section = PlatformShellProps["publicSections"][number];
 const layout = [
   { key: "platform-rental-core", label: "租赁内核", icon: <AppstoreOutlined />, items: ["/platform/rental-categories", "/platform/rental-category-capabilities"] },
   { key: "overview", label: "概览", icon: <DashboardOutlined />, items: ["workbench", "operation-report", "notifications"] },
-  { key: "transactions", label: "租赁交易", icon: <ApartmentOutlined />, items: ["orders"] },
-  { key: "inventory", label: "商品与资产", icon: <AppstoreOutlined />, items: ["item-groups", "assets", "work-orders", "locations"] },
+  { key: "transactions", label: "租赁交易", icon: <ApartmentOutlined />, items: ["orders", "waitlist", "cycles"] },
+  { key: "inventory", label: "商品与资产", icon: <AppstoreOutlined />, items: ["item-groups", "assets", "asset-accounting", "asset-exits", "work-orders", "preventive", "partner-agreements", "locations"] },
   { key: "commercial", label: "定价与营销", icon: <FundOutlined />, items: ["pricing-groups", "pricing", "discounts", "coupons", "services"] },
   { key: "customers", label: "会员与客户", icon: <TeamOutlined />, items: ["membership-reviews", "personal-members", "corporate-members", "membership-plans", "membership-rewards"] },
   { key: "operations-foundation", label: "经营基础", icon: <SettingOutlined />, items: ["tenant-readiness", "governance", "qualification-types", "capabilities", "/settings/subscription"] },

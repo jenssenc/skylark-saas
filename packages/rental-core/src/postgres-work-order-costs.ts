@@ -8,6 +8,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { confirmedCostAt } from "./postgres-cost-as-of";
+import { claimActualCostSources } from "./postgres-actual-cost-source";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { assertReceiptCostAuthority } from "./postgres-receipt-costs";
 import { RECEIPT_COST_ACTIONS, nextReceiptCostStatus, type ReceiptCostAction } from "./receipt-costs";
@@ -89,6 +90,60 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
     return { workspaceId, order, record, actor, current };
   }
 
+  async accountingSource(tx: Tx, tenantId: string, id: string) {
+    const ctx = await this.context(tx, tenantId, id, false);
+    await ctx.current();
+    return ctx.record?.status === "confirmed" ? ctx.record : null;
+  }
+
+  /** 报表按原工单批读，全体受益工单和资产仍须可见，不能仅凭本次目标份额开放结算凭证。 */
+  async accountingSources(tx: Tx, tenantId: string, value: readonly string[]) {
+    const ids = [...new Set(value)], result = new Map<string, WorkCostRecord | null>();
+    if (ids.some(id => !assetProfileId.safeParse(id).success)) throw new BadRequestException("工单标识无效");
+    if (!ids.length) return result;
+    const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
+    const workspaceId = this.contacts.getRequestWorkspaceId() ?? "";
+    const actor = assertWorkCostAuthority(identity, tenantId, workspaceId);
+    const locations = structuredClone(this.contacts.getRequestLocationIds()), scope = this.contacts.getRequestDataScope();
+    const current = async () => {
+      if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
+        || scope !== this.contacts.getRequestDataScope() || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw forbidden();
+    };
+    await current();
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const orders = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids }, AND: [this.orderWhere()] },
+      select: { id: true, assetId: true, locationId: true } });
+    const byId = new Map(orders.map(row => [row.id, row]));
+    if (byId.size !== ids.length) throw forbidden();
+    const assets = [...new Set(orders.flatMap(row => row.assetId ?? []))];
+    if (assets.length) {
+      const visible = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, id: { in: assets },
+        AND: [await this.assetWhere(tx, tenantId, workspaceId)] }, select: { id: true } });
+      if (visible.length !== assets.length) throw forbidden();
+    }
+    const rows = await tx.$queryRaw<{ id: string; revision: number; status: string; body: unknown }[]>(sql`
+      SELECT id,revision,status,body FROM rental_work_order_costs WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))`);
+    const records = new Map<string, WorkCostRecord>();
+    for (const row of rows) {
+      const parsed = WorkCostRecord.safeParse(decode(row.body)), order = byId.get(row.id);
+      if (!parsed.success || !order || records.has(row.id)) throw invalid();
+      const record = parsed.data;
+      if (record.id !== row.id || record.revision !== row.revision || record.status !== row.status
+        || record.tenantId !== tenantId || record.workspaceId !== workspaceId) throw invalid();
+      if (scope === "own" && record.createdBy !== actor || record.source.locationId !== order.locationId
+        || record.source.assetId !== order.assetId) throw forbidden();
+      records.set(row.id, record);
+    }
+    await this.verifyTargets(tx, tenantId, workspaceId, [...records.values()].flatMap(row => row.fields.distribution?.targets ?? []));
+    for (const id of ids) {
+      const record = records.get(id);
+      result.set(id, record?.status === "confirmed" ? record : null);
+    }
+    await current();
+    return result;
+  }
+
   async read(tenantId: string, id: string): Promise<WorkCostView> {
     return this.store.$transaction(async tx => {
       const ctx = await this.context(tx, tenantId, id, false);
@@ -147,6 +202,7 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
   }
 
   private async claimLines(tx: Tx, tenantId: string, workspaceId: string, id: string, fields: WorkCostFields) {
+    await claimActualCostSources(tx, { tenantId, workspaceId }, "work_order", id, fields.lines);
     for (const line of fields.lines) {
       const hash = createHash("sha256").update(workCostSourceKey(line)).digest("hex");
       const rows = await tx.$queryRaw<{ workOrderId: string }[]>(sql`SELECT "workOrderId" FROM rental_work_order_cost_sources
@@ -166,9 +222,10 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
     if (order.status !== "completed" || !order.reviewedAt || !order.reviewedBy) throw new ConflictException("成本须关联已验收完成的工单");
     if (order.updatedAt.getTime() !== Date.parse(input.workOrderUpdatedAt) || (before?.revision ?? 0) !== input.expectedRevision)
       throw new ConflictException("工单或成本修订已变化");
-    const source = WorkCostSource.parse({ workOrderId: id, workNo: order.workNo, type: order.type, quantity: order.quantity,
+    const source = WorkCostSource.safeParse({ workOrderId: id, workNo: order.workNo, type: order.type, quantity: order.quantity,
       assetId: order.assetId, itemGroupId: order.itemGroupId, locationId: order.locationId, reviewedAt: order.reviewedAt.toISOString(),
-      reviewedBy: order.reviewedBy, updatedAt: order.updatedAt.toISOString() });
+      reviewedBy: order.reviewedBy, updatedAt: order.updatedAt.toISOString() }).data;
+    if (!source) throw new ConflictException("工单验收来源不完整，请核对原工单");
     if (before && !isDeepStrictEqual(source, before.source)) throw new ConflictException("原工单验收事实已变化");
     const status = nextReceiptCostStatus(action, before?.status);
     if (!status) throw new ConflictException("当前工单成本状态不支持该动作");

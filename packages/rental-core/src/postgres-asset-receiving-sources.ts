@@ -1,6 +1,7 @@
 /** 来源只读同一数据库快照；数量沿原地点围栏，单件沿调用方已核资产范围，不建立第二套库存账。 */
 import { BadRequestException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -15,6 +16,13 @@ export async function readAssetRegistrationSource(tx: RentalCoreFactTransaction,
   workspaceId: string, assetId: string): Promise<RentalAssetRegistrationSource> {
   const rows = await tx.rentalAssetStatusHistory.findMany({ where: { tenantId, workspaceId, assetId, source: "onboarding" },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 2 });
+  return registrationSource(rows, tenantId, workspaceId, assetId);
+}
+type RegistrationRow = { id: string; tenantId: string; workspaceId: string; assetId: string;
+  source: string; fromStatus: unknown; assetNo: string; createdAt: Date };
+
+function registrationSource(rows: RegistrationRow[], tenantId: string, workspaceId: string,
+  assetId: string): RentalAssetRegistrationSource {
   if (!rows.length) return { status: "missing" };
   const row = rows[0];
   if (rows.length !== 1 || row.tenantId !== tenantId || row.workspaceId !== workspaceId || row.assetId !== assetId
@@ -24,6 +32,30 @@ export async function readAssetRegistrationSource(tx: RentalCoreFactTransaction,
   return { status: "recorded", sourceType: "asset_onboarding", eventId: row.id, assetId,
     assetNoAtRegistration: row.assetNo, recordedAt: row.createdAt.toISOString(), quantity: 1,
     itemGroupIdAtRegistration: null, locationIdAtRegistration: null };
+}
+
+/** 调用方在同一事务核全体资产权限。每件独立取两条原登记，以哨兵识别冲突，不用全批上限截断后面的资产。 */
+export async function readAssetRegistrationSources(tx: RentalCoreFactTransaction, tenantId: string,
+  workspaceId: string, assetIds: readonly string[]): Promise<Map<string, RentalAssetRegistrationSource>> {
+  if (!Array.isArray(assetIds) || assetIds.length > 1000 || Array.from(assetIds).some(id => !assetProfileId.safeParse(id).success))
+    throw new BadRequestException("资产登记批量引用无效，单次最多读取1000件");
+  const ids = [...new Set(assetIds)];
+  const sources = new Map(ids.map(id => [id, [] as RegistrationRow[]]));
+  if (ids.length) {
+    const rows = await tx.$queryRaw<RegistrationRow[]>(sql`SELECT h.* FROM unnest(ARRAY[${join(ids)}]::text[]) AS requested(id)
+      CROSS JOIN LATERAL (
+        SELECT id,"tenantId","workspaceId","assetId",source,"fromStatus","assetNo","createdAt"
+        FROM rental_asset_status_history
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=requested.id AND source='onboarding'
+        ORDER BY "createdAt",id LIMIT 2
+      ) h`);
+    for (const row of rows) {
+      const entries = sources.get(row.assetId);
+      if (!entries) throw new ServiceUnavailableException("资产登记批读返回范围不符");
+      entries.push(row);
+    }
+  }
+  return new Map(ids.map(id => [id, registrationSource(sources.get(id)!, tenantId, workspaceId, id)]));
 }
 const instant = z.string().datetime({ offset: true });
 const CursorSchema = z.object({ version: z.literal(1), tenantId: assetProfileId, workspaceId: assetProfileId,

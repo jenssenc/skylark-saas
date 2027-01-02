@@ -195,7 +195,8 @@ export class EnterpriseOrderReaderService {
 
   private money(value: Prisma.Decimal | number | string | null | undefined) {
     if (value === null || value === undefined) return null;
-    if (typeof value !== "number" && typeof value !== "string" && !(value instanceof prismaRuntime.Decimal)
+    // 组合宿主的原查询与公共运行库各自持有 Decimal，沿资金域的跨实例识别方式。
+    if (typeof value !== "number" && typeof value !== "string" && !prismaRuntime.Decimal.isDecimal(value)
       || typeof value === "string" && !/^-?\d+(?:\.\d+)?$/u.test(value)) throw new ServiceUnavailableException("原订单金额类型不可核对");
     const amount = Number(value);
     if (!Number.isFinite(amount)) throw new ServiceUnavailableException("原订单金额不可核对");

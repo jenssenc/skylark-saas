@@ -151,7 +151,7 @@ Page({
         itemGroupName: asset.itemGroupName,
         assetNo: asset.assetNo,
         serialNo: asset.serialNo ?? "",
-        statusLabel: assetStatusLabel(asset.status),
+        statusLabel: asset.exit ? "已退出" : assetStatusLabel(asset.status),
         statusTone: assetStatusTone(asset.status),
         locationName: asset.locationName,
         imageSource: itemGroupCover(this.groups.get(asset.itemGroupId)),

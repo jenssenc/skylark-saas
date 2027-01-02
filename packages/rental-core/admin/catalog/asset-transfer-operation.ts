@@ -32,10 +32,13 @@ export function createAssetTransferRecovery(input: {
   };
   return { key, read: () => ({ ...read(), unavailable: !key || !input.locks }),
     execute: (action: AssetTransferAction, targetId: string, expectedRevision: number, assertWrite: () => void,
-      send: (operationId: string) => Promise<RentalAssetTransferReceipt>) => exclusive(async () => {
+      send: (operationId: string) => Promise<RentalAssetTransferReceipt>, preparedOperationId?: string) => exclusive(async () => {
       assertWrite(); const state = read();
       if (state.blocked || state.pending) throw new Error("请先核对原调拨操作");
-      const reference = { operationId: crypto.randomUUID(), action, targetId, expectedRevision };
+      if (preparedOperationId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/u.test(preparedOperationId))
+        throw new Error("原调拨操作引用不可读取");
+      // 原建议准备可预先冻结操作号，普通调拨继续在首次提交时生成。
+      const reference = { operationId: preparedOperationId ?? crypto.randomUUID(), action, targetId, expectedRevision };
       retainSettingsReference(input.storage, key, reference); input.changed();
       try {
         input.assertCurrent(); assertWrite(); const result = await send(reference.operationId); input.assertCurrent();

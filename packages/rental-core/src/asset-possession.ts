@@ -3,7 +3,11 @@ import { carrierBillableWindow } from "./carrier-shipment";
 
 export interface CarrierPossessionEvent { id: string; type: "customer_signed" | "customer_handoff"; at: string; verified: boolean }
 
-export function assetPossession(allocation: Omit<RentalAssetRentalLineageAllocation, "possession">, carrier?: {
+// 单件与按份归还共用实际交接时点。数量及拆分守恒由各自的原始分配读取器核验。
+type PossessionEvidence = Pick<RentalAssetRentalLineageAllocation, "id" | "status" | "current" | "exchangeId" | "pickupReceipt"> & {
+  returnReceipt: Pick<NonNullable<RentalAssetRentalLineageAllocation["returnReceipt"]>, "batchId" | "returnedAt" | "sourceAllocationId"> | null;
+};
+export function assetPossession<T extends PossessionEvidence>(allocation: T, carrier?: {
   orderStartAt: string | null; events: readonly CarrierPossessionEvent[];
 }): RentalAssetPossession {
   const unresolved = (status: "missing" | "conflict"): RentalAssetPossession =>

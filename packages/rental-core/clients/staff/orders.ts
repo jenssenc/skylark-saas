@@ -12,6 +12,7 @@ import type {
   PartialReturnRentalOrderRequest,
   RentalAllocationCandidates,
   RentalFundingBalance,
+  RentalHandoverRequest,
   RentalInspectionRecord,
   RentalInspectionTemplate,
   RentalOperationLockRequest,
@@ -179,8 +180,9 @@ export function createRentalStaffOrdersApi({ request, withStaffAction }: RentalS
   }
 
   /** 无检查模板时的直接交接（服务端仍复核资金/资质/营业时段）。 */
-  function handover(orderId: string, stage: "pickup" | "return", options: { idempotencyKey: string; operationToken?: string; handoverSignatureFileAssetId?: string }): Promise<RentalOrder> {
-    return request<RentalOrder>(orderPath(orderId, `/handover/${stage}`), { method: "POST", data: { handoverSignatureFileAssetId: options.handoverSignatureFileAssetId }, idempotencyKey: options.idempotencyKey, operationToken: options.operationToken, replayAfterRefresh: false });
+  function handover(orderId: string, stage: "pickup" | "return", options: RentalHandoverRequest & { idempotencyKey: string; operationToken?: string }): Promise<RentalOrder> {
+    const { handoverSignatureFileAssetId, carrierActualAt } = options;
+    return request<RentalOrder>(orderPath(orderId, `/handover/${stage}`), { method: "POST", data: { handoverSignatureFileAssetId, ...(carrierActualAt === undefined ? {} : { carrierActualAt }) }, idempotencyKey: options.idempotencyKey, operationToken: options.operationToken, replayAfterRefresh: false });
   }
 
   function partialReturn(orderId: string, input: PartialReturnRentalOrderRequest, options: { idempotencyKey: string; operationToken?: string }): Promise<RentalOrder> {

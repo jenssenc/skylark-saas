@@ -31,6 +31,8 @@ export default defineConfig(({ command, mode }) => {
     envPrefix: [],
     define: publicEnvironmentDefinitions("tenantWebsite", env),
     plugins: [...rental.plugins, react()],
+    // 工作区链接的 CommonJS 合同需要预构建才有浏览器命名导出。固定发行包仍由原锁和插件解析。
+    optimizeDeps: rental.plugins.length ? undefined : { include: ["@rental-os/shared"] },
     css: rental.postcss.length ? { postcss: { plugins: rental.postcss } } : undefined,
     resolve: {
       dedupe: rental.dedupe,
@@ -39,9 +41,9 @@ export default defineConfig(({ command, mode }) => {
         "@rental-os/web-client": fileURLToPath(
           new URL("../../packages/web-client/src/index.ts", import.meta.url),
         ),
-        "@rental-os/shared": fileURLToPath(
-          new URL("../../packages/shared/src/index.ts", import.meta.url),
-        ),
+        ...(command === "build" || rental.plugins.length ? {
+          "@rental-os/shared": fileURLToPath(new URL("../../packages/shared/src/index.ts", import.meta.url)),
+        } : {}),
         ...rental.alias,
       },
     },

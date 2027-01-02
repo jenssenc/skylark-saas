@@ -16,7 +16,10 @@ export interface RentalAssetRentalLineageAllocation {
   id: string; orderLineId: string; itemGroupId: string | null; assetNo: string | null;
   quantity: 1; status: string; current: boolean; assignedAt: string | null; exchangeId: string | null;
   pickupReceipt: RentalAllocationPickupReceipt | null;
+  /** 原归还批号和实际收回时间。承运仓库实收与客户交寄结束持有分别核对。 */
   returnReceipt: { batchId: string; returnedAt: string; sourceAllocationId: string; orderLineId: string; quantity: 1 } | null;
+  /** 实际入库处置的登记依据，旧履历可能缺失。换出旧物沿本次实收地点追溯。 */
+  returnDisposition?: { id: string; locationId: string; recordedAt: string } | null;
   possession: RentalAssetPossession;
 }
 export interface RentalAssetRentalLineageOrder {

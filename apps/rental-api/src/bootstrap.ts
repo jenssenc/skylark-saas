@@ -13,8 +13,10 @@ import { CORE_CONTRACT_VERSION, CoreDeploymentLockSchema, type CoreDeploymentLoc
 import { CoreCapabilityActivationLockSchema, type CoreCapabilityActivationLock } from "@rental-os/core-contracts/capability-activation";
 import { requestIdentityMiddleware } from "@rental-os/platform-server";
 import { createRentalStaffApiRouting } from "@rental-os/rental-core/staff-routing";
+import { PROVIDER_CALLBACK_LIMIT, rentalProviderCallbackRoute } from "@rental-os/rental-core/http";
 import { AI_STAFF_INSPECTION_HTTP_DRAFT, AI_INSPECTION_RECOGNITION_TASK_HTTP_DRAFT } from "@rental-os/shared";
 import type { createRentalHttpRequestScope } from "./http-request-scope";
+import type { RentalHostBusinessParticipants } from "./business-callbacks";
 import { attachRentalBootstrapIngress, type RentalBootstrapIngress } from "./bootstrap-ingress";
 import { RentalApplicationLifecycle } from "./lifecycle";
 import { createRentalHostPortableHttp } from "./openapi";
@@ -241,10 +243,11 @@ export function readRentalStartupConfiguration<Mode extends "enabled" | "disable
   return { lockPath, port, host, trustProxyHops, origins: rentalCorsOrigins(environment.CORS_ALLOWED_ORIGINS), aiMode };
 }
 
-export async function bootstrapRental() {
+/** 固定入口可显式传入获准的承运、地图或保险实例。默认启动保持未装配，不从环境加载渠道代码。 */
+export async function bootstrapRental({ businessParticipants }: { businessParticipants?: RentalHostBusinessParticipants } = {}) {
   return bootstrapRentalComposition("disabled", async lock => {
     const { RentalAppModule } = await import("./app.module.js");
-    return RentalAppModule.register({ lock, aiMode: "disabled" });
+    return RentalAppModule.register({ lock, aiMode: "disabled", businessParticipants });
   });
 }
 
@@ -329,6 +332,9 @@ async function startRentalComposition(settings: ReturnType<typeof readRentalStar
     candidate = listeningSignal?.attach(app, settings.port);
     await candidate?.ready();
     if (settings.trustProxyHops > 0) app.set("trust proxy", settings.trustProxyHops);
+    // 仅三个精确的回执地址使用签名原字节。其余请求仍由 Nest 原解析器处理。
+    app.useBodyParser("raw", { type: request => !!rentalProviderCallbackRoute(request),
+      limit: PROVIDER_CALLBACK_LIMIT, inflate: false });
     app.use((request: { method: string; url: string }, _response: unknown, next: () => void) => {
       const original = portable.originalUrl(request.method, request.url);
       if (original) request.url = original;

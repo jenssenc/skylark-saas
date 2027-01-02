@@ -4,7 +4,7 @@ import type { RentBasisLine } from "./order-rent-basis";
 export const ASSET_RENT_METHOD = "original-rent-possession-ms-v1";
 export const ASSET_RENT_PENDING = [
   "line_unlinked", "net_unresolved", "resource_unmapped", "fulfillment_pending", "term_unverified",
-  "allocation_unverified", "asset_scope_unavailable"
+  "allocation_unverified", "asset_scope_unavailable", "no_chargeable_overlap"
 ] as const;
 type Pending = typeof ASSET_RENT_PENDING[number];
 export type AssetRentAllocation = {
@@ -104,6 +104,8 @@ export function previewAssetRent(line: RentBasisLine, fee: { startAt: string; en
     }
     if (weightMillis) shares.push({ assetId, assetNo: rows[0].assetNo, weightMillis, amount: 0, roundingCent: 0, slices });
   }
+  // 完整交接可能全在计租区间之外。保留待归属金额，不用预约时长代替实际占用。
+  if (!shares.length) return pending("no_chargeable_overlap");
   const portions = apportionAssetRent(line.net, shares);
   if (!portions) return pending("allocation_unverified");
   for (const share of shares) Object.assign(share, portions.get(share.assetId));

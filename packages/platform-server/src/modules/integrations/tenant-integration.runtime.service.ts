@@ -83,8 +83,8 @@ export class TenantIntegrationRuntimeService {
    * 只判断当前租户是否有短信默认出口，不读取密钥，也不把“已启用”当成
    * 已通过 live 测试。调用方用它区分开发环境的明确模拟和生产环境的拒绝。
    */
-  async hasEnabledProvider(tenantId: string) {
-    const row = await this.prisma.tenantIntegrationConfig.findFirst({
+  async hasEnabledProvider(tenantId: string, reader: Pick<TenantSmsDataStore, "tenantIntegrationConfig"> = this.prisma) {
+    const row = await reader.tenantIntegrationConfig.findFirst({
       where: { tenantId, capability: "sms", enabled: true, isDefault: true },
       select: { id: true }
     });
@@ -215,6 +215,23 @@ export class TenantIntegrationRuntimeService {
   ): Promise<NotificationSmsResult> {
     const config = await this.integrations.runtimeConfig("sms", tenantId);
     if (!config) return { configured: false };
+    return this.sendConfiguredNotification(config, tenantId, phone, templateCode, variables, variableNames, idempotencyKey);
+  }
+
+  /** 有期限的已批准通知只可使用原默认出口。复核与发送共用同一次配置读取，避免在出队后切换服务商。 */
+  async sendNotificationSmsAtRevision(
+    expected: { id: string; provider: TenantIntegrationProvider; updatedAt: Date; expiresAt: Date },
+    ...args: Parameters<TenantIntegrationRuntimeService["sendNotificationSms"]>
+  ): Promise<NotificationSmsResult> {
+    const config = await this.integrations.runtimeConfig("sms", args[0], expected.provider, { requireDefault: true });
+    if (!config?.revision || config.id !== expected.id || config.provider !== expected.provider
+      || config.revision.updatedAt.getTime() !== expected.updatedAt.getTime() || !(expected.expiresAt.getTime() > Date.now()))
+      throw new ServiceUnavailableException("短信出口已变化或发送期限已过，未发送原通知");
+    return this.sendConfiguredNotification(config, ...args);
+  }
+
+  private async sendConfiguredNotification(config: TenantIntegrationRuntimeConfig, tenantId: string, phone: string,
+    templateCode: string, variables: Record<string, unknown>, variableNames: string[], idempotencyKey: string): Promise<NotificationSmsResult> {
     const names = [...new Set(variableNames)].slice(0, 20);
     const values = names.map((name) => {
       const value = variables[name];

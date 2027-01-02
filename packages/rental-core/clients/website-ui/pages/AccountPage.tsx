@@ -13,6 +13,10 @@ import type {
 } from "@rental-os/shared";
 import { Address, Bell, Plus, Ticket, Trash } from "../components/SiteIcon";
 import { MemberLayout, type MemberSection } from "../components/MemberLayout";
+import { PersonalWaitlist } from "../waitlist/PersonalWaitlist";
+import { PersonalCycles } from "../cycles/PersonalCycles";
+import { cycleReturnParams } from "../cycles/entry";
+import { waitlistLoginParams } from "../waitlist/entry";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
@@ -758,7 +762,11 @@ export function AccountPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const active: MemberSection =
-    params.get("section") === "profile"
+    params.get("section") === "cycles" && isRemote && session?.customer.customerType === "personal"
+      ? "cycles"
+      : params.get("section") === "waitlist" && isRemote && session?.customer.customerType === "personal"
+      ? "waitlist"
+      : params.get("section") === "profile"
       ? "profile"
       : params.get("section") === "coupons"
         ? "coupons"
@@ -771,11 +779,13 @@ export function AccountPage() {
     currentWorkspace?.workspaceCode,
   ]);
   useEffect(() => {
-    if (isRemote && !isAuthenticated)
-      navigate(
-        href("/login?redirect=" + encodeURIComponent("/account?" + params)),
-        { replace: true },
-      );
+    if (isRemote && !isAuthenticated) {
+      const waitlist = params.get("section") === "waitlist";
+      const cycles = params.get("section") === "cycles";
+      const query = waitlist ? waitlistLoginParams(params, true) : cycles ? cycleReturnParams(params) : new URLSearchParams();
+      query.set("redirect", waitlist || cycles ? "/account" : "/account?" + params);
+      navigate(href("/login?" + query), { replace: true });
+    }
   }, [isRemote, isAuthenticated, params]);
   if (isRemote && !isAuthenticated)
     return (
@@ -787,11 +797,21 @@ export function AccountPage() {
         </PageState>
       </div>
     );
+  if (params.get("section") === "waitlist" && isRemote && active !== "waitlist") return (
+    <PageState title={language === "en" ? "Sign in with a personal account to view this waitlist." : "请使用本人个人账号查看候补。"}>
+      <Link className="button button-outline" to={href("/account")}>{language === "en" ? "My account" : "个人中心"}</Link>
+    </PageState>
+  );
+  if (params.get("section") === "cycles" && isRemote && active !== "cycles") return (
+    <PageState title={language === "en" ? "Use your personal account to view recurring agreements." : "请使用本人个人账号查看周期协议。"}>
+      <Link className="button button-outline" to={href("/account")}>{language === "en" ? "My account" : "个人中心"}</Link>
+    </PageState>
+  );
   return (
     <MemberLayout
       active={active}
       title={
-        active === "profile"
+        active === "cycles" ? (language === "en" ? "Recurring agreements" : "周期协议") : active === "waitlist" ? (language === "en" ? "My waitlist" : "我的候补") : active === "profile"
           ? language === "en"
             ? "My profile"
             : "本人资料"
@@ -803,7 +823,11 @@ export function AccountPage() {
       }
       description={t("accountSubtitle")}
     >
-      {active === "profile" ? (
+      {active === "cycles" ? (
+        <PersonalCycles key={identity} />
+      ) : active === "waitlist" ? (
+        <PersonalWaitlist key={identity} />
+      ) : active === "profile" ? (
         <OwnProfile key={identity} demo={!isRemote} />
       ) : active === "addresses" ? (
         <AddressBook key={identity} demo={!isRemote} />

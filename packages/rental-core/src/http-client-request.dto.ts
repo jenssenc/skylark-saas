@@ -564,6 +564,9 @@ export class ClientFeeResponseRequestDto implements ClientFeeResponseRequest {
 
   @IsString() @IsNotEmpty() @MaxLength(1000)
   reason!: string;
+
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/)
+  expectedVersion?: string;
 }
 
 export class ClientAccountClosureRequestDto implements ClientAccountClosureRequest {
@@ -589,4 +592,12 @@ export class ClientPaymentIntentRequestDto implements ClientPaymentIntentRequest
 
   @IsString() @IsNotEmpty() @MaxLength(191)
   idempotencyKey!: string;
+
+  @ValidateIf((value: ClientPaymentIntentRequest) => value.expectedAmount !== undefined || value.expectedCurrency !== undefined)
+  @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01)
+  expectedAmount?: number;
+
+  @ValidateIf((value: ClientPaymentIntentRequest) => value.expectedAmount !== undefined || value.expectedCurrency !== undefined)
+  @IsString() @MinLength(3) @MaxLength(3)
+  expectedCurrency?: string;
 }

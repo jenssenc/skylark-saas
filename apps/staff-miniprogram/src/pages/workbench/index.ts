@@ -11,6 +11,10 @@ import { can, canTenant, currentSession, isSignedIn, sessionEvents } from "../..
 import { themeBehavior } from "../../core/theme-behavior";
 import { ROUTES, buildUrl, navigate, relaunch, toast } from "../../core/ui";
 import { describeError } from "../../core/errors";
+import { canViewExits } from "../asset-ledger/exit-operation";
+import { canReadCycles } from "../../api/cycles";
+import { canExecuteDispatch } from "../../api/dispatch";
+import { canReadMaintenance } from "../../api/preventive";
 
 /**
  * S03 工作台：英雄卡（当前空间/品类）→ 四个快捷入口 → 今日待办计数 → 待处理事项 → 常用功能。
@@ -127,10 +131,14 @@ Page({
     if (can("rental-core:asset:view", "rental-core:asset:manage")) quick.push({ key: "assets", label: `${t.collectionLabel}查询`, icon: "layers", color: "orange" });
     if (can("rental-core:maintenance:view")) quick.push({ key: "workOrders", label: "工单处理", icon: "tool", color: "purple" });
     const common: QuickAction[] = [];
+    if (canExecuteDispatch()) common.push({ key: "dispatch", label: "配送与回收", icon: "truck", color: "" });
+    if (canReadCycles()) common.push({ key: "cycles", label: "周期协议", icon: "orders", color: "" });
+    if (canReadMaintenance()) common.push({ key: "preventive", label: "预防养护", icon: "tool", color: "" });
     if (canTenant("rental-os:member:view")) common.push({ key: "customers", label: "客户查询", icon: "user-search", color: "" });
     if (canTenant("rental-os:member:review", "rental-os:member:qualification-review")) common.push({ key: "reviews", label: "审核待办", icon: "shield", color: "purple" });
     if (can("rental-core:asset:view", "rental-core:asset:manage")) common.push({ key: "assets", label: `${t.assetLabel}管理`, icon: "box", color: "green" });
-    if (can("rental-core:asset:view", "rental-core:asset:manage")) common.push({ key: "ledger", label: "出入库记录", icon: "swap", color: "orange" });
+    if (can("rental-core:asset:view", "rental-core:asset:manage") || canViewExits())
+      common.push({ key: "ledger", label: can("rental-core:asset:view", "rental-core:asset:manage") ? "出入库记录" : "资产退出", icon: "swap", color: "orange" });
     common.push({ key: "more", label: "更多功能", icon: "grid", color: "purple" });
     this.setData({
       context,
@@ -260,7 +268,17 @@ Page({
         navigate(ROUTES.reviews);
         return;
       case "ledger":
-        navigate(ROUTES.assetLedger);
+        if (can("rental-core:asset:view", "rental-core:asset:manage")) navigate(ROUTES.assetLedger);
+        else if (canViewExits()) navigate(buildUrl(ROUTES.assetLedger, { tab: "exits" }));
+        return;
+      case "preventive":
+        if (canReadMaintenance()) navigate(ROUTES.preventive);
+        break;
+      case "cycles":
+        if (canReadCycles()) navigate(ROUTES.cycles);
+        return;
+      case "dispatch":
+        if (canExecuteDispatch()) navigate(ROUTES.dispatch);
         return;
       case "more":
         wx.switchTab({ url: ROUTES.me });

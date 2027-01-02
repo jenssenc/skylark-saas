@@ -5,10 +5,26 @@ import { RENTAL_EXCHANGE_INSPECTION_OPERATIONS } from "./http-openapi-rental-exc
 import { RENTAL_MARKETING_OPERATIONS } from "./http-openapi-marketing-schemas";
 import { RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS } from "./http-openapi-integration-operations";
 import { RENTAL_ACQUISITION_OPERATIONS } from "./http-openapi-asset-acquisitions";
+import { WAITLIST_OPERATIONS } from "./http-openapi-waitlist";
+import { CYCLE_OPERATIONS } from "./http-openapi-recurring-rental";
+import { FORECAST_OPERATIONS } from "./http-openapi-forecast";
+import { PREVENTIVE_OPERATIONS } from "./http-openapi-preventive";
+import { DISPATCH_OPERATIONS } from "./http-openapi-dispatch";
+import { INSPECTION_CLAIM_OPERATIONS } from "./http-openapi-inspection-claims";
+import { CLAIM_MATERIAL_OPERATIONS } from "./http-openapi-inspection-claim-materials";
+import { RENTAL_INSURANCE_OPERATIONS } from "./http-openapi-rental-insurance";
+import { RENTAL_INSURANCE_CLAIM_OPERATIONS } from "./http-openapi-insurance-claim";
+import { RENTAL_PROVIDER_CALLBACK_OPERATIONS } from "./http-openapi-provider-callbacks";
 import { RENTAL_LOT_OPERATIONS } from "./http-openapi-operating-lots";
+import { RENTAL_EXIT_OPERATIONS } from "./http-openapi-asset-exit";
+import { PURCHASE_RETURN_OPERATIONS } from "./http-openapi-purchase-returns";
+import { PARTNER_OPERATIONS } from "./http-openapi-partner";
+import { ASSET_PERIOD_OPERATIONS } from "./http-openapi-asset-accounting";
+import { ASSET_TIME_REPORT_OPERATIONS, ASSET_UTILIZATION_OPERATION } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_OPERATIONS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_OPERATION, ORDER_RENT_CONFIRMATION_OPERATIONS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_OPERATIONS } from "./http-openapi-work-order-costs";
+import { CLEANING_OPERATIONS } from "./http-openapi-work-order-cleaning";
 import { RENTAL_COMPOSITION_OPERATIONS } from "./http-openapi-fixed-compositions";
 import { RENTAL_ASSET_PROFILE_OPERATIONS } from "./http-openapi-asset-operating-profile";
 import { RENTAL_RECEIVING_SOURCE_OPERATIONS } from "./http-openapi-asset-receiving-sources";
@@ -707,7 +723,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "get", path: "/api/rental/v1/stock-dispositions", tag: "RentalCore", operationId: "listRentalStockDispositions",
-    summary: "List return stock dispositions", permissions: ["rental-core:maintenance:view", "rental-core:asset:view", "rental-core:asset:manage"], responseSchema: "GenericObject",
+    summary: "List return stock dispositions and accessible order allocation references", permissions: ["rental-core:maintenance:view", "rental-core:asset:view", "rental-core:asset:manage"], responseSchema: "RentalStockDispositionList",
     parameters: [queryParam("orderId")]
   },
   {
@@ -768,8 +784,9 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "get", path: "/api/rental/v1/work-orders/{id}/history", tag: "RentalCore", operationId: "listRentalWorkOrderHistory",
-    summary: "List maintenance work order history", permissions: ["rental-core:maintenance:view"], responseSchema: "GenericObject"
+    summary: "List maintenance work order history", permissions: ["rental-core:maintenance:view"], responseSchema: arrayOf("RentalWorkOrderHistoryEntry")
   },
+  ...CLEANING_OPERATIONS,
   {
     method: "post", path: "/api/rental/v1/availability", tag: "RentalCore", operationId: "checkRentalAvailability",
     summary: "Check generic rental availability", permissions: ["rental-os:order:operate", "rental-os:order:create"], requestSchema: "GenericObject", responseSchema: "GenericObject"
@@ -825,7 +842,9 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "get", path: "/api/rental/v1/orders/{id}/carrier-shipment/events", tag: "RentalCore", operationId: "listRentalCarrierShipmentEvents",
-    summary: "List carrier shipment milestones and their evidence for one carrier-shipping order", permissions: ["rental-os:order:view"], responseSchema: "RentalCarrierShipmentEventList"
+    summary: "List carrier milestones and original parcel contents; an operationId lookup is read-only and absence remains unknown", permissions: ["rental-os:order:view"], responseSchema: "RentalCarrierShipmentEventList",
+    parameters: [{ name: "operationId", in: "query", required: false, schema: { type: "string", minLength: 1, maxLength: 191 },
+      description: "按原登记操作号只读核对。空列表仅表示未核到原结果，不能据此换号或重发。" }]
   },
   {
     method: "post", path: "/api/rental/v1/orders/{id}/carrier-shipment/events", tag: "RentalCore", operationId: "createRentalCarrierShipmentEvent",
@@ -1244,7 +1263,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "post", path: "/api/rental/v1/orders/{orderId}/funding-events/refund", tag: "RentalBusiness", operationId: "refundRentalOrderFundingV1",
-    summary: "沿原余额与待退额度办理押金或租金演练退款，带 offlineDeposit 时按原实收方式与凭证确认线下押金退还。",
+    summary: "按原实收与凭证确认已线下退回的租金或押金。无凭证参数仅限原演练订单，均不发起外部划款。",
     permissions: ["rental-os:order:settle"], authRequired: true, requestSchema: "RentalFundingAmountRequest", responseSchema: "RentalFundingEvent", successStatus: 201,
     errorResponses: {
       "400": { description: "原 DTO 或方式校验失败，或线下处置缺少 deposit 款项及当前操作人。", schema: "RentalHttpErrorResponse" },
@@ -1461,8 +1480,11 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   clientOperation("get", "/api/client/v1/enterprise/handoff-requests/{id}", "readClientRentalHandoffRequest", "Read an original own handoff request in the current authenticated workspace", { responseSchema: "EnterpriseRentalHandoffView" }),
   clientOperation("get", "/api/client/v1/orders/{id}/documents/{type}", "getClientOrderDocument", "Render a customer-readable order document snapshot for the current member", { responseSchema: "GenericObject" }),
   clientOperation("get", "/api/client/v1/orders/{id}/documents/{type}/versions", "listClientOrderDocumentVersions", "List immutable document versions for the current member order", { responseSchema: "GenericObject" }),
-  clientOperation("get", "/api/client/v1/orders/{id}/fee-items", "listClientFeeItems", "Approved inspection charges that need the customer's confirmation or dispute", { responseSchema: "ClientFeeItemsResponse" }),
-  clientOperation("post", "/api/client/v1/orders/{id}/fee-items/{inspectionId}/{exceptionIndex}/response", "respondClientFeeItem", "Record the customer's confirmation or dispute for an approved inspection charge (append-only)", { requestSchema: "ClientFeeResponseRequest", responseSchema: "ClientFeeResponseResult" }),
+  clientOperation("get", "/api/client/v1/orders/{id}/fee-items", "listClientFeeItems", "本人获权费用及单项版本，另列本人已回应且经原复核调零的只读历史", { responseSchema: "ClientFeeItemsResponse" }),
+  clientOperation("get", "/api/client/v1/orders/{id}/fee-items/{inspectionId}/{exceptionIndex}/response-receipt", "readClientFeeResponseReceipt", "按本人原操作号核对成功或已登记的版本冲突拒绝。未知时保留原号。", { responseSchema: "ClientFeeResponseReceipt",
+    parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } }] }),
+  { ...clientOperation("post", "/api/client/v1/orders/{id}/fee-items/{inspectionId}/{exceptionIndex}/response", "respondClientFeeItem", "按所见 expectedVersion 追加本人回应，版本冲突按原号核回，旧无版本请求保留兼容", { requestSchema: "ClientFeeResponseRequest", responseSchema: "ClientFeeResponseResult" }),
+    errorResponses: { 409: { description: "按原号核对已登记的版本拒绝或原成功收据。旧费用公开快照缺证时保留原成功事实，禁止重提。", schema: "ClientFeeResponseConflict" } } },
   clientOperation("post", "/api/client/v1/orders/{id}/cancel/preview", "previewClientCancellation", "Preview the existing cancellation charge without cancelling or refunding; final cancellation rechecks state and time", { responseSchema: "ClientCancellationPreview" }),
   clientOperation("post", "/api/client/v1/orders/{id}/cancel", "cancelClientOrder", "Cancel a customer order", { requestSchema: "ClientCancelOrderRequest", responseSchema: "ClientOrderMutation" }),
   clientOperation("get", "/api/client/v1/orders/{id}/cancel-receipt", "readClientCancellationReceipt", "按原键只读本人原取消收据；无记录为 unknown，禁止推定未提交或重发", { responseSchema: "RentalClientCancellationReceipt",
@@ -1472,9 +1494,11 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   clientOperation("post", "/api/client/v1/orders/{id}/extensions", "applyClientOrderExtension", "Apply a customer order extension", { requestSchema: "ClientOrderExtensionRequest", responseSchema: "ClientOrderMutation" }),
   clientOperation("post", "/api/client/v1/orders/{id}/extensions/{extensionId}/pay", "payClientOrderExtension", "Complete a customer order extension after payment", { responseSchema: "ClientOrderMutation" }),
   clientOperation("get", "/api/client/v1/orders/{id}/funding", "getClientOrderFunding", "Get customer order funding status", { responseSchema: "ClientFunding" }),
-  clientOperation("post", "/api/client/v1/orders/{id}/funding/simulate", "simulateClientOrderFunding", "Record a development-only simulated customer funding event", { requestSchema: "ClientPaymentSimulationRequest", responseSchema: objectSchema }),
+  clientOperation("post", "/api/client/v1/orders/{id}/funding/simulate", "simulateClientOrderFunding", "Record a development-only simulated customer funding event", { requestSchema: "ClientPaymentSimulationRequest", responseSchema: "ClientFundingEvent" }),
   clientOperation("post", "/api/client/v1/orders/{id}/payment-intents", "createClientPaymentIntent", "Create a real Alipay or WeChat Pay rental payment intent", { requestSchema: "ClientPaymentIntentRequest", responseSchema: "ClientPaymentIntentResponse" }),
   clientOperation("post", "/api/client/v1/orders/{id}/mini-program-payment-intents", "createClientMiniProgramPaymentIntent", "Create a WeChat JSAPI rental payment intent; the payer openid comes only from the server-side WeChat identity binding (409 wechat_identity_required when absent), never from the request body or Native QR parameters", { requestSchema: "ClientMiniProgramPaymentIntentRequest", responseSchema: "ClientPaymentIntentResponse" }),
+  clientOperation("get", "/api/client/v1/orders/{id}/payment-intent-receipt", "readClientRentalPaymentIntent", "按本人原订单和原创建键只读租金支付单，未查到按结果未知处理，不重新发起付款", { responseSchema: "ClientPaymentIntentResponse",
+    parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } }] }),
   clientOperation("get", "/api/client/v1/orders/{id}/payment-intents/{intentId}", "getClientPaymentIntent", "Get the status of a client payment intent", { responseSchema: "ClientPaymentIntentResponse" }),
   clientOperation("post", "/api/client/v1/orders/{id}/payment-intents/{intentId}/refresh", "refreshClientPaymentIntent", "Query the payment provider and reconcile a client payment intent", { responseSchema: "ClientPaymentIntentResponse" }),
   clientOperation("post", "/api/client/v1/orders/{id}/payment-intents/{intentId}/close", "closeClientPaymentIntent", "Close an unpaid client payment intent", { responseSchema: "ClientPaymentIntentResponse" }),
@@ -1485,7 +1509,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     operationId: "getTenantBootstrapPreview",
     summary: "Preview tenant bootstrap template",
     permissions: ["system:tenant:bootstrap", "system:tenant:manage"],
-    responseSchema: "TenantBootstrapPreview"
+    responseSchema: "TenantBootstrapPreview",
+    errorResponses: { 503: { description: "租赁部署不可用或尚未开放新业务准入", schema: objectSchema } }
   },
   {
     method: "post",
@@ -1495,7 +1520,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     summary: "Bootstrap tenant",
     permissions: ["system:tenant:bootstrap", "system:tenant:manage"],
     requestSchema: "TenantBootstrapRequest",
-    responseSchema: "TenantBootstrapResult"
+    responseSchema: "TenantBootstrapResult",
+    errorResponses: { 503: { description: "租赁部署不可用或尚未开放新业务准入", schema: objectSchema } }
   },
   { method: "get", path: "/api/platform/tenant-bootstrap/category-options", tag: "Platform Rental Core", operationId: "getRentalCategoryOpeningOptions",
     summary: "Read bounded Core-owned options eligible for a new tenant or the specified existing tenant. Published and explicit builtin-demo sources are distinct; metadata does not authorize creation.",
@@ -1507,7 +1533,23 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
       ["categoryCode", "name", "recommended", "defaultWorkspaceName"], false) } }, ["structureVersion", "source", "truncated", "options"], false) },
   ...RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS,
   ...RENTAL_ACQUISITION_OPERATIONS,
+  ...WAITLIST_OPERATIONS,
+  ...CYCLE_OPERATIONS,
+  ...FORECAST_OPERATIONS,
+  ...PREVENTIVE_OPERATIONS,
+  ...DISPATCH_OPERATIONS,
+  ...INSPECTION_CLAIM_OPERATIONS,
+  ...CLAIM_MATERIAL_OPERATIONS,
+  ...RENTAL_INSURANCE_OPERATIONS,
+  ...RENTAL_INSURANCE_CLAIM_OPERATIONS,
+  ...RENTAL_PROVIDER_CALLBACK_OPERATIONS,
   ...RENTAL_LOT_OPERATIONS,
+  ...RENTAL_EXIT_OPERATIONS,
+  ...PURCHASE_RETURN_OPERATIONS,
+  ...PARTNER_OPERATIONS,
+  ...ASSET_PERIOD_OPERATIONS,
+  ASSET_UTILIZATION_OPERATION,
+  ...ASSET_TIME_REPORT_OPERATIONS,
   ...RENTAL_RECEIPT_COST_OPERATIONS,
   ...RENTAL_WORK_ORDER_COST_OPERATIONS,
   ORDER_RENT_BASIS_OPERATION,

@@ -144,11 +144,18 @@ export function createRentalStaffScan(ports: RentalStaffScanPorts) {
     };
     const tryAsset = async (): Promise<ScanResult | undefined> => {
       assertCurrent();
-      const assets = await listAssets().catch(() => []);
+      // 签退后的序列号可能已交给新档。按当前归属扫码，旧档只接受自身编号或 ID。
+      const assets = await listAssets(true).catch(() => []);
       assertCurrent();
-      const asset = assets.find((row) => normalize(row.assetNo) === key || (row.serialNo && normalize(row.serialNo) === key) || normalize(row.id) === key);
+      const matching = assets.filter(row => normalize(row.assetNo) === key || normalize(row.id) === key
+        || !row.exit?.serialArchived && row.serialNo && normalize(row.serialNo) === key);
+      if (matching.length > 1) return { ...unknown, title: "匹配到多个档案", subtitle: "请从资产列表按编号核对实物" };
+      const [asset] = matching;
       if (!asset) return undefined;
-      return { kind: "asset", code: raw, id: asset.id, title: asset.itemGroupName, subtitle: asset.serialNo ? `${asset.assetNo} · ${terms().serialLabel} ${asset.serialNo}` : asset.assetNo, status: asset.status, locationName: asset.locationName, asset };
+      const serialLabel = asset.exit?.serialArchived ? "签退时序列号" : terms().serialLabel;
+      const subtitle = asset.serialNo ? [asset.assetNo, serialLabel + " " + asset.serialNo].join(" · ") : asset.assetNo;
+      return { kind: "asset", code: raw, id: asset.id, title: asset.itemGroupName,
+        subtitle: asset.exit ? "已退出 · " + subtitle : subtitle, status: asset.status, locationName: asset.locationName, asset };
     };
     const tryItemGroup = async (): Promise<ScanResult | undefined> => {
       assertCurrent();

@@ -82,6 +82,8 @@ Vite 使用 `envDir:false`，无 API 代理；已批准的 offline 模式不请�
 
 ## 验证入口
 
+本地从 [dev 命令](package.json) 启动。Vite 使用 runner 加载公共 TypeScript 配置，Node 读取原环境模块。[样式入口](src/styles.css)先加载公共样式，再加载企业门户样式。核对企业付款订单时，在同源财务页进入“本单租金账期”，分别核对已收租金、退款、企业核销和每期未付。
+
 本节已撤下的测试指回 `46db0945` 的固定历史源码，原 MySQL 8.4 已归档；离线替身及该版本历史证据不表示当前 PostgreSQL 17 已验收。现行同名入口继续链接本树。
 
 - [企业访问](https://github.com/JinPen-G/Zelo/blob/46db0945dee92ac916f7265e95948943fc8b641d/tests/enterprise-portal-access.test.cjs)、[共用 Web 会话与邀请回跳](https://github.com/JinPen-G/Zelo/blob/46db0945dee92ac916f7265e95948943fc8b641d/tests/web-client-session.test.cjs)。

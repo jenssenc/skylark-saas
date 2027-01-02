@@ -107,7 +107,7 @@ export function assetCards({
             </span>
             <span className={listing.state} data-warning={status?.tone === "warning" || undefined}>
               <StatusIcon aria-hidden="true" />
-              {statusLabel(row.status)}
+              {row.exit ? t("已退出") : statusLabel(row.status)}
             </span>
           </p>
           <p className={listing.row}>
@@ -124,7 +124,7 @@ export function assetCards({
     },
     status: (row) => (
       <DataTableStatus variant="soft" {...assetStatus[row.status]}>
-        {statusLabel(row.status)}
+        {row.exit ? t("已退出") : statusLabel(row.status)}
       </DataTableStatus>
     ),
     body: (row) => (
@@ -147,7 +147,7 @@ export function assetCards({
         </dl>
         <dl className={styles.serial}>
           <div>
-            <dt>{serialLabel ?? t("序列号")}</dt>
+            <dt>{row.exit?.serialArchived ? t("签退时序列号") : serialLabel ?? t("序列号")}</dt>
             <dd data-empty={row.serialNo ? undefined : ""}>{row.serialNo || t("未登记序列号")}</dd>
           </div>
         </dl>
@@ -181,7 +181,7 @@ export function assetCards({
         {detail && <Button variant="secondary" size="sm" onClick={() => afterClose(() => detail(row))}>
           {t("查看详情")}
         </Button>}
-        {canManage && (
+        {canManage && !row.exit && (
           <Button variant="secondary" size="sm" onClick={() => afterClose(() => edit(row))}>
             {t("编辑")}
           </Button>
@@ -204,6 +204,7 @@ export function assetCards({
 
 export function stockCards({
   t,
+  actions,
   groups,
   groupsUnavailableText,
   locationsUnavailableText,
@@ -216,6 +217,7 @@ export function stockCards({
   groupsUnavailableText?: string;
   locationsUnavailableText?: string;
   dispositions: RentalStockDisposition[];
+  actions?: ListCard<RentalStockBalance>["actions"];
   locale?: string;
   locationLabel?: string;
 }): ListCard<RentalStockBalance> {
@@ -228,6 +230,7 @@ export function stockCards({
     );
   return {
     kind: "stock",
+    actions,
     title: (row) => row.itemGroupName || groupsUnavailableText || t("未获取型号资料"),
     subtitle: (row) => `${row.itemGroupCode} · ${row.locationName || locationsUnavailableText || t("未获取地点资料")}`,
     media: (row) => photo(

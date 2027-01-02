@@ -31,6 +31,7 @@ import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { receiveInsuranceClaimCallback } from "./insurance-claim-callback";
 import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
 import { claimCoverage } from "./insurance-claim-source";
+import { claimHistory, claimMaterialSelection } from "./insurance-claim-history";
 import { claimMismatch, netClaimPayments } from "./insurance-claim-evidence";
 import { appendClaim, claimAction, claimKey, claimPaymentFacts, claimRequestDigest, commandInput, readClaimLedger,
   recordClaimObservation, type ClaimIdentity, type ClaimStored } from "./postgres-insurance-claims";
@@ -223,7 +224,8 @@ export class InsuranceClaimApplication {
       // 旧客户端用 canQuery 打开最后一次申请，也必须取得该申请本身的查询许可。
       canQuery: !!latest && queryableRequestIds?.includes(latest.request.requestId) === true,
       ...(queryableRequestIds ? { queryableRequestIds } : {}),
-      history: ledger.history.filter(event => canVerify || event.action !== "verify_payment"),
+      history: queryActor ? claimHistory(ledger, materials, canVerify)
+        : ledger.history.filter(event => canVerify || event.action !== "verify_payment"),
       decision: decision ? { externalClaimId: decision.externalClaimId, state: decision.state, requirementId: decision.requirementId,
         approved: decision.approved, reason: decision.reason, observedAt: decision.observedAt, decisions: decision.decisions } : null,
       remainingLimit, payments, verified: totals,
@@ -504,8 +506,7 @@ export class InsuranceClaimApplication {
           }
           const { binding, policy, losses, incidentAt, limitKey } = coverage;
           if (!binding || !policy || !incidentAt || !limitKey || !detail.allowed.includes(command.action)
-            || command.recipient !== detail.recipient?.id || command.materials.some(material => !detail.materials.some(row =>
-              row.materialId === material.materialId && row.contentHash === material.contentHash)))
+            || command.recipient !== detail.recipient?.id || !claimMaterialSelection(detail.materials)(command.materials))
             throw new ConflictException("请核对报案状态、实际事故时段、原保险人和每份授权材料");
           if (command.requirementId !== (command.action === "supplement" ? detail.decision?.requirementId : null)) throw claimMismatch();
           const request: InsuranceClaimRequest = { orderId: scope.orderId, caseId: scope.caseId, insuranceId: scope.insuranceId,
@@ -533,14 +534,15 @@ export class InsuranceClaimApplication {
   private async revalidateSubmission(p: Params, intent: Intent) {
     const { request } = intent;
     await this.within(p, "write", CLAIM_SUBMIT, async (tx, scope, actor, book) => {
-      const { ledger, originVersion } = await this.load(tx, scope, book);
+      const { ledger, originVersion, detail } = await this.load(tx, scope, book);
       if (actor.userId !== intent.userId || originVersion !== intent.originVersion || ledger.pending?.status !== "dispatching"
-        || !same(ledger.latest?.request, request)) throw claimMismatch();
+        || !same(ledger.latest?.request, request) || request.recipient !== detail.recipient?.id
+        || !claimMaterialSelection(detail.materials)(request.materials)) throw claimMismatch();
       await this.permit(tx, scope, actor, request, "send");
     });
   }
 
-  private async *attachments(p: Params, intent: Intent, assertPending: () => void) {
+  private async *attachments(p: Params, intent: Intent, assertPending: () => void, handed: Set<string>) {
     // 只持有正在发送的一件原图。每次读回后重核原订单、文件和对外许可，禁止延迟读取已撤权材料。
     for (const item of intent.request.materials) {
       assertPending();
@@ -550,6 +552,7 @@ export class InsuranceClaimApplication {
       assertPending();
       await this.revalidateSubmission(p, intent);
       assertPending();
+      handed.add(item.materialId);
       yield { materialId: item.materialId, mediaType: file.mediaType, bytes: file.bytes };
     }
   }
@@ -559,9 +562,15 @@ export class InsuranceClaimApplication {
     // 每件沿原图读取时限另给时间，不能因材料较多重置外部提交次数。
     let result: InsuranceClaimResult;
     try {
-      result = await waitForInsuranceProvider((signal, assertPending) => this.provider!.claims!.submit(
-        structuredClone(request), this.attachments(p, intent, assertPending), signal),
-        8000 + 10000 * request.materials.length, () => this.revalidateSubmission(p, intent));
+      result = await waitForInsuranceProvider(async (signal, assertPending) => {
+        const handed = new Set<string>();
+        const reply = await this.provider!.claims!.submit(structuredClone(request),
+          this.attachments(p, intent, assertPending, handed), signal);
+        // 本地登记和外部收件不能混用。即使适配提前结束并给出答复，也不据此确认缺件申请。
+        // 后续原号查询及验签回执独立核实真实结果，已经入账的迟到回执不会被未知状态冲掉。
+        if (handed.size !== request.materials.length) return { status: "unknown" as const };
+        return reply;
+      }, 8000 + 10000 * request.materials.length, () => this.revalidateSubmission(p, intent));
     }
     catch { result = { status: "unknown" }; }
     await this.accept(p, request, result);

@@ -2,37 +2,30 @@
 import { BadRequestException, ConflictException, HttpException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
-import { z } from "zod";
-import { assetProfileId as id } from "./asset-operating-profile";
+import type { z } from "zod";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { assertRentalBusinessOperationAccessAfterLock, assertRentalBusinessOrderAccessAfterLock,
   hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchClock } from "./postgres-dispatch-storage";
 import { readDispatchCarrierEvidence, verifyDispatchOriginAccess } from "./postgres-dispatch-source";
-import { dispatchCarrierBinding, dispatchExternalAvailability, dispatchProviderRead, DispatchProviderTimeout } from "./postgres-dispatch-external";
+import { CARRIER_OBSERVATION_ACTION, carrierObservationKey, dispatchCarrierReceipt, verifiedCarrierReceipt,
+  verifiedDispatchCarrierCallback } from "./postgres-dispatch-carrier-receipts";
+import { dispatchCarrierBinding, dispatchCarrierMilestones, dispatchExternalAvailability, dispatchProviderRead,
+  DispatchProviderTimeout } from "./postgres-dispatch-external";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchCarrierAdapter, DispatchCarrierCallbackAuthority, DispatchCarrierCallbackRequest,
   DispatchVerifiedCarrierCallback } from "./transport-dispatch-adapters";
-import { dispatchCarrierEvent, dispatchExternalProvider, dispatchExternalTime, type DispatchCarrierCallbackReceipt,
+import { dispatchExternalProvider, type DispatchCarrierCallbackReceipt,
   type DispatchCarrierCallbackLookup, type DispatchCarrierCallbackResult } from "./transport-dispatch-external";
 
-const text = z.string().trim().min(1).max(191);
-export const verifiedDispatchCarrierCallback = z.object({ tenantId: id, workspaceId: id, locationId: id, orderId: id,
-  provider: dispatchExternalProvider, integrationId: text, bindingId: id, externalOrderId: text,
-  direction: z.enum(["outbound", "collection"]), event: dispatchCarrierEvent }).strict();
-const receipt = z.object({ status: z.literal("recorded"), receiptId: z.string().regex(/^[a-f0-9]{64}$/u),
-  provider: dispatchExternalProvider, eventId: text, orderId: id,
-  direction: verifiedDispatchCarrierCallback.shape.direction, receivedAt: dispatchExternalTime, review: z.literal("original_order") }).strict();
-const originalSource = verifiedDispatchCarrierCallback.extend({ originalOperationId: text });
-const observationRecord = z.object({ receipt, source: originalSource }).strict();
-const originalKey = (source: z.infer<typeof originalSource>) => requestFingerprint([source.tenantId, source.workspaceId,
-  source.provider, source.integrationId, source.bindingId, source.orderId, source.direction, source.event.eventId]);
-const action = "rental.dispatch.carrier-observation";
+export { verifiedDispatchCarrierCallback };
+const receiptFields = { orderId: true, idempotencyKey: true, requestHash: true, status: true, response: true } as const;
 const unavailable = () => new ServiceUnavailableException("承运回调的原适配、验签或原对象事务参加者尚不可用");
 
 export function dispatchCarrierCallbackRequest(input: DispatchCarrierCallbackRequest): DispatchCarrierCallbackRequest {
-  if (!input || !dispatchExternalProvider.safeParse(input.provider).success || !text.safeParse(input.integrationId).success
+  if (!input || !dispatchExternalProvider.safeParse(input.provider).success
+    || !verifiedDispatchCarrierCallback.shape.integrationId.safeParse(input.integrationId).success
     || !(input.rawBody instanceof Uint8Array) || !input.rawBody.byteLength || input.rawBody.byteLength > 262144
     || !input.headers || typeof input.headers !== "object" || Array.isArray(input.headers))
     throw new BadRequestException("承运回调缺少有界原始字节、供应方或原集成标识");
@@ -116,7 +109,7 @@ export async function receiveDispatchCarrierCallback(services: CallbackServices,
       throw new UnauthorizedException("承运回调缺少精确原对象的独立事务范围");
     entered = true;
     await revalidate();
-    const { tenantId, workspaceId, locationId, orderId, direction, provider, integrationId, event } = subject;
+    const { tenantId, workspaceId, orderId, direction, provider, event } = subject;
     await lockRentalBusinessTenant(tx, tenantId);
     const order = await readDispatchCarrierCallbackOrder(tx, subject);
     await assertRentalBusinessOrderAccessAfterLock(tx, tenantId, workspaceId, orderId);
@@ -129,36 +122,31 @@ export async function receiveDispatchCarrierCallback(services: CallbackServices,
       orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
       select: { id: true, orderId: true, type: true, occurredAt: true, trackingNumber: true, carrierName: true, evidenceFileAssetIds: true } });
     const { confirmed } = await readDispatchCarrierEvidence(tx, subject, orderId, originalEvents, order.actualRentalStartAt, Date.parse(receivedAt));
-    const original = confirmed.find(row => row.type === (direction === "outbound" ? "outbound_dispatched" : "customer_handoff"));
-    if (!original || original.carrierName !== binding.carrierName || original.trackingNumber !== binding.trackingNumber) throw unavailable();
+    // 仅有申请时可查询原单。回调须另核同向实物交接，包括已发生的同包裹签收或仓收。
+    const { startType, endType } = dispatchCarrierMilestones(direction);
+    const original = confirmed.find(row => row.type === startType);
+    if (!original || original.carrierName !== binding.carrierName || original.trackingNumber !== binding.trackingNumber
+      || originalEvents.some(row => row.type === endType && !confirmed.some(item => item.id === row.id))) throw unavailable();
     if (Date.parse(event.occurredAt) > Date.parse(receivedAt) || Date.parse(event.occurredAt) < Date.parse(binding.requestedAt))
       throw new ConflictException("承运事件时点不属于该原申请的已发生区间");
     const source = { ...subject, originalOperationId: binding.originalOperationId };
-    const key = originalKey(source), requestHash = requestFingerprint(source);
-    const saved = await tx.rentalOrderIdempotencyRecord.findFirst({ where: { tenantId, workspaceId, action, idempotencyKey: key },
-      select: { orderId: true, requestHash: true, status: true, response: true } });
-    let result: DispatchCarrierCallbackReceipt;
-    if (saved) {
-      const prior = observationRecord.safeParse(saved.response).data;
-      if (saved.requestHash !== requestHash || saved.orderId !== orderId || saved.status !== "succeeded" || !prior
-        || requestFingerprint(prior.source) !== requestHash || prior.receipt.receiptId !== key
-        || prior.receipt.provider !== provider || prior.receipt.eventId !== event.eventId
-        || prior.receipt.orderId !== orderId || prior.receipt.direction !== direction
-        || Date.parse(prior.receipt.receivedAt) < Date.parse(event.occurredAt)
-        || Date.parse(prior.receipt.receivedAt) > Date.parse(receivedAt))
-        throw new ConflictException("同一承运原事件号的内容或收据不符，请核对原件");
-      result = prior.receipt;
-    } else {
-      result = { status: "recorded", receiptId: key, provider, eventId: event.eventId, orderId, direction, receivedAt, review: "original_order" };
-      await tx.rentalOrderIdempotencyRecord.create({ data: { tenantId, workspaceId, orderId, action, idempotencyKey: key,
-        requestHash, response: { receipt: { ...result }, source } } });
-    }
+    const key = carrierObservationKey(source), requestHash = requestFingerprint(source);
+    const where = { tenantId, workspaceId, action: CARRIER_OBSERVATION_ACTION, idempotencyKey: key };
+    const prior = await tx.rentalOrderIdempotencyRecord.findFirst({ where, select: receiptFields });
+    // 新事件和重复事件都从实际入账行返回收据。重投不能刷新首次接收时点。
+    const saved = prior ?? await tx.rentalOrderIdempotencyRecord.create({ select: receiptFields, data: {
+      ...where, orderId, requestHash, response: { source, receipt: { status: "recorded", receiptId: key, provider,
+        eventId: event.eventId, orderId, direction, receivedAt, review: "original_order" } }
+    } });
+    const record = verifiedCarrierReceipt(saved, subject, Date.parse(receivedAt));
+    if (!record || saved.idempotencyKey !== key || saved.requestHash !== requestHash)
+      throw new ConflictException("同一承运原事件号的内容或收据不符，请核对原件");
     await services.entitlement(tx, subject, RENTAL_INDUSTRY_FEATURES.dispatch);
     await revalidate();
-    consumed = structuredClone(result);
-    return result;
+    consumed = structuredClone(record.receipt);
+    return record.receipt;
   });
-  const returnedReceipt = receipt.safeParse(returned).data;
+  const returnedReceipt = dispatchCarrierReceipt.safeParse(returned).data;
   if (!entered || !consumed || !returnedReceipt || requestFingerprint(returnedReceipt) !== requestFingerprint(consumed)) throw unavailable();
   return consumed;
 }
@@ -172,22 +160,14 @@ export async function readDispatchCarrierCallback(tx: DispatchTx, actor: Dispatc
     { response: { path: ["source", "direction"], equals: input.direction } },
     { response: { path: ["source", "event", "eventId"], equals: input.eventId } }
   ] };
-  const rows = await tx.rentalOrderIdempotencyRecord.findMany({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
-    orderId: input.orderId, action, ...key }, select: { idempotencyKey: true, status: true, requestHash: true, response: true }, take: 2 });
+  const order = { tenantId: actor.tenantId, workspaceId: actor.workspaceId, orderId: input.orderId };
+  const rows = await tx.rentalOrderIdempotencyRecord.findMany({ where: { ...order, action: CARRIER_OBSERVATION_ACTION, ...key },
+    select: receiptFields, take: 2 });
   if (!rows.length) return { status: "unknown", ...input };
   if (rows.length !== 1) throw new ServiceUnavailableException("该原单的承运事件映射不唯一，请核对原回执号");
-  const row = rows[0];
-  const stored = observationRecord.safeParse(row.response).data;
-  const observedAt = await dispatchClock(tx);
-  if (row.status !== "succeeded" || !stored || stored.source.tenantId !== actor.tenantId || stored.source.workspaceId !== actor.workspaceId
-    || stored.source.orderId !== input.orderId || originalKey(stored.source) !== row.idempotencyKey
-    || requestFingerprint(stored.source) !== row.requestHash || stored.receipt.receiptId !== row.idempotencyKey
-    || ("receiptId" in input ? stored.receipt.receiptId !== input.receiptId : stored.source.provider !== input.provider
-      || stored.source.direction !== input.direction || stored.source.event.eventId !== input.eventId)
-    || stored.receipt.orderId !== input.orderId || stored.receipt.provider !== stored.source.provider
-    || stored.receipt.direction !== stored.source.direction || stored.receipt.eventId !== stored.source.event.eventId
-    || Date.parse(stored.receipt.receivedAt) < Date.parse(stored.source.event.occurredAt)
-    || Date.parse(stored.receipt.receivedAt) > Date.parse(observedAt))
+  const stored = verifiedCarrierReceipt(rows[0], order, Date.parse(await dispatchClock(tx)));
+  if (!stored || ("receiptId" in input ? stored.receipt.receiptId !== input.receiptId : stored.source.provider !== input.provider
+    || stored.source.direction !== input.direction || stored.source.event.eventId !== input.eventId))
     throw new ServiceUnavailableException("原承运回执的来源或收据不完整，请核对原事件号");
   // 当前原单两端已核权，历史回执还须覆盖验签入账时该方向的原地点。
   actor.site(stored.source.locationId);

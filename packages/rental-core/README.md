@@ -99,6 +99,10 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 
 ### 理赔核款与分款
 
+在[原案件](admin/orders/InsuranceClaimCase.tsx)办理报案、补件或重开时，确认本次保险人和独立的资料授权。经办人选中的材料会以原件发送，包含原图。服务端在每件交出前复核原申请、接收方、授权和文件内容。[保险适配](src/insurance-claim-ports.ts)须读取完整清单。若适配提前返回，沿同一申请查证或等待已验签的回执，不要再次提交。
+
+[理赔历史](src/insurance-claim-history.ts)保留每次提交时的接收方和材料清单。仅有当前报案和完整材料读权时才返回清单，查询不会派发材料。原申请的最高事件序号与当前案件决定分别列示，迟到的旧交易仍沿原账核对。缺少事件顺序的旧版本不能用本地登记时间推断最新核定。
+
 有核实的租赁商到账后，可在[案件页](admin/orders/InsuranceChargeReductions.tsx)按合同和原分款核减客户应付。服务端按原交易、原检查项和已退回保险方的金额复核余量。普通申诉沿原结算流程办理。核减不划款，实际退款另由有结算权的经办人办理，失联保留原号。
 
 原损失由线下押金抵扣承担时，在[原订单资金](admin/orders/OfflineFundingActions.tsx)选择“登记已退抵扣款”。沿原退款接口指定 deposit，offlineDeposit.refundCapture 为 true，sourceEventId 引用原抵扣。只有原收押、抵扣、独立退款凭证和原方式可以逐笔核实，且未超过抵扣余额及扣除在途退款后的整单应退额，才记录 capture_refund。押金账户的 captured 表示净抵扣，refunded 包含已退的抵扣款，captureRefunded 单列其中份额。余押余额和租金现金账保持不变。逐损失分款仍须沿原抵扣和实际退回的份额核对。

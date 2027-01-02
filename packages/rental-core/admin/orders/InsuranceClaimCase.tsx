@@ -7,7 +7,10 @@ import {
 import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, assetProfileId } from "@rental-os/rental-core";
 import type { RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
 import { InsuranceClaimCaseEditor, type InsuranceCaseEdit } from "./InsuranceClaimCaseEditor";
-import { InsuranceClaimCaseFacts, InsuranceClaimPaymentFacts, insuranceCaseObservationText, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
+import {
+  InsuranceClaimCaseFacts, InsuranceClaimObservationFacts, InsuranceClaimPaymentFacts,
+  insuranceCaseRequestObservation, insuranceCaseTime
+} from "./InsuranceClaimCaseFacts";
 import { InsuranceClaimFundSources } from "./InsuranceClaimFundSources";
 import { InsuranceFundEditor, InsuranceFundLookup, type FundEdit } from "./InsuranceFundEditor";
 import { InsuranceChargeReductions, InsuranceReductionEditor, type ReductionEdit } from "./InsuranceChargeReductions";
@@ -41,11 +44,10 @@ function CasePanel(props: InsuranceClaimCaseProps) {
   useEffect(() => { if (edit && edit.view !== view) setEdit(undefined); }, [edit, view]);
   const hasPermission = (code: string) => work.context.getSession().hasPermission(code);
   const canQuery = hasPermission(CLAIM_SUBMIT) || hasPermission(CLAIM_VERIFY);
-  const observations = view?.history.filter(row => row.action === "observation" || row.action === "unknown")
-    .sort((left, right) => right.revision - left.revision) ?? [];
-  const queryableRequests = view ? work.queryableRequests(view).map(requestId => ({
-    requestId, observation: observations.find(row => row.requestId === requestId)
-  })) : [];
+  const queryableRequests = view ? work.queryableRequests(view).map(requestId => {
+    const observation = insuranceCaseRequestObservation(view.history, requestId);
+    return { requestId, observation: observation.row, observationText: observation.text };
+  }) : [];
   const open = (next: InsuranceCaseEdit) => {
     work.assertView(next.view);
     if (work.busy || edit || fund || reduction || !work.canWrite || !work.allowed(next.action, next.view)
@@ -134,21 +136,22 @@ function CasePanel(props: InsuranceClaimCaseProps) {
           <p>{t(view.queryableRequestIds === undefined
             ? "旧版接口仅沿已授权的最新原申请查询，历史原号范围待核。"
             : "各轮原申请分别查询，赔款与追回仍须按原交易逐笔核实。")}</p>
-          <p>{t("此处展示已登记的最近原观察，查询失联不代表已取得新的保险人结果。")}</p>
+          <p>{t("各申请沿最高原序号及最近观察标识核对。旧版多条观察缺序时保留待核，查询失联不代表取得新结果。")}</p>
           {queryableRequests.length > 0 ? <Table dataSource={queryableRequests} rowKey="requestId" pagination={false}
-            scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordFacts items={[
-              { key: "request", label: t("原保险申请号"), value: row.requestId, wide: true },
-              { key: "scope", label: t("范围"), value: t(row.requestId === view.latestRequestId ? "最新原申请" : "历史原申请") },
-              { key: "state", label: t("最近原观察"), value: t(row.observation
-                ? insuranceCaseObservationText(row.observation) : "未提供该原申请的观察记录") },
-              { key: "at", label: t("原观察登记时间（UTC）"), value: insuranceCaseTime(row.observation?.recordedAt) ?? t("待核实") },
-              { key: "query", label: t("操作"), value: requestQueryAction(row.requestId), wide: true }
-            ]} /> : undefined} columns={[
+            scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordDetailStack>
+              <RecordFacts items={[
+                { key: "request", label: t("原保险申请号"), value: row.requestId, wide: true },
+                { key: "scope", label: t("范围"), value: t(row.requestId === view.latestRequestId ? "最新原申请" : "历史原申请") },
+                { key: "state", label: t("最近原观察"), value: t(row.observationText) },
+                { key: "query", label: t("操作"), value: requestQueryAction(row.requestId), wide: true }
+              ]} />
+              {row.observation && <InsuranceClaimObservationFacts row={row.observation} />}
+            </RecordDetailStack> : undefined} columns={[
               { title: t("原保险申请号"), dataIndex: "requestId" },
               { title: t("范围"), render: (_, row) => t(row.requestId === view.latestRequestId ? "最新原申请" : "历史原申请") },
-              { title: t("最近原观察"), render: (_, row) => t(row.observation
-                ? insuranceCaseObservationText(row.observation) : "未提供该原申请的观察记录") },
-              { title: t("原观察登记时间（UTC）"), render: (_, row) => insuranceCaseTime(row.observation?.recordedAt) ?? t("待核实") },
+              { title: t("最近原观察"), render: (_, row) => t(row.observationText) },
+              { title: t("原观察依据"), render: (_, row) => row.observation
+                ? <InsuranceClaimObservationFacts row={row.observation} /> : t("待核实") },
               { title: t("操作"), render: (_, row) => requestQueryAction(row.requestId) }
             ]} /> : <span>{t("当前未提供可查询的原申请，请刷新并核对权限及原绑定。")}</span>}
         </RecordDisclosure>}

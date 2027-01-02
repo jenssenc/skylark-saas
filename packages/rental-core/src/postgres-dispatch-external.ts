@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
+import { CARRIER_OBSERVATION_ACTION, coversCarrierReceipts } from "./postgres-dispatch-carrier-receipts";
 import { dispatchClock, readDispatchRoute } from "./postgres-dispatch-storage";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { dispatchBackhaul } from "./transport-dispatch-relief";
@@ -84,13 +85,17 @@ function assertScope(value: DispatchExternalScope, scope: DispatchExternalScope)
     throw new ConflictException("运输原件的租户、经营空间或地点已变化，请重查原单");
 }
 
+export function dispatchCarrierMilestones(direction: DispatchCarrierQuery["direction"]) {
+  return direction === "outbound"
+    ? { startType: "outbound_dispatched", endType: "customer_signed" }
+    : { startType: "customer_handoff", endType: "warehouse_received" };
+}
+
 /** 原申请可先于交接。先按方向查全部里程碑，再对运单，避免错单或缺凭据被当成尚未交接。 */
 async function carrierQueryEvidence(tx: DispatchTx, origin: DispatchOrigin, binding: DispatchCarrierBinding,
   order: { actualRentalStartAt: Date | null; carrierRentalDueAt: Date | null }, now: number) {
   if (!origin.carrier || !(Date.parse(binding.requestedAt) <= now)) return;
-  const outbound = binding.direction === "outbound";
-  const startType = outbound ? "outbound_dispatched" : "customer_handoff";
-  const endType = outbound ? "customer_signed" : "warehouse_received";
+  const { startType, endType } = dispatchCarrierMilestones(binding.direction);
   const events = origin.events.filter(event => event.type === startType || event.type === endType);
   const parcels = origin.carrier.parcels.filter(parcel => parcel.direction === binding.direction);
   if (events.length || parcels.length) {
@@ -105,7 +110,7 @@ async function carrierQueryEvidence(tx: DispatchTx, origin: DispatchOrigin, bind
   // 返程申请可与去程同号。此时只容许已核的去程前序，已起租或已归还却缺整条履历的原单须待核。
   const sent = origin.events.find(event => event.type === "outbound_dispatched");
   if (origin.events.length) {
-    if (outbound || !sent || origin.gaps.length || !["awaiting_signature", "started"].includes(origin.status)
+    if (binding.direction === "outbound" || !sent || origin.gaps.length || !["awaiting_signature", "started"].includes(origin.status)
       || origin.events.some(event => !event.verified || !(Date.parse(event.occurredAt) <= now))) return;
   } else if (origin.carrier.parcels.length || order.actualRentalStartAt !== null || order.carrierRentalDueAt !== null
     || !["draft", "reserved", "pickup_overdue", "ready_for_pickup", "cancelled", "no_show"].includes(origin.carrier.orderStatus)) return;
@@ -114,12 +119,12 @@ async function carrierQueryEvidence(tx: DispatchTx, origin: DispatchOrigin, bind
   const priorOutbound = sent ? sql`AND (r.status='succeeded' AND (
     r.action='order.carrier-shipment-event' AND r.response->>'type'='outbound_dispatched'
       AND r.response->>'id'=${sent.id} AND r.response->>'orderId'=r."orderId"
-    OR r.action='rental.dispatch.carrier-observation' AND r.response#>>'{source,direction}'='outbound'
+    OR r.action=${CARRIER_OBSERVATION_ACTION} AND r.response#>>'{source,direction}'='outbound'
       AND r.response#>>'{receipt,direction}'='outbound' AND r.response#>>'{source,orderId}'=r."orderId"
       AND r.response#>>'{receipt,orderId}'=r."orderId")) IS NOT TRUE` : empty;
   const [unmatched] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT r.id FROM rental_order_idempotency_records r
     WHERE r."tenantId"=${binding.tenantId} AND r."workspaceId"=${binding.workspaceId} AND r."orderId"=${binding.orderId}
-      AND r.action IN ('order.carrier-shipment-event','rental.dispatch.carrier-observation') ${priorOutbound} LIMIT 1`);
+      AND r.action IN ('order.carrier-shipment-event',${CARRIER_OBSERVATION_ACTION}) ${priorOutbound} LIMIT 1`);
   if (!unmatched) return { originalBasis: "application" as const, handover: null };
 }
 
@@ -185,26 +190,31 @@ export async function queryDispatchCarrier(services: DispatchServices, read: Dis
     const through = Date.parse(now), requested = Date.parse(binding.requestedAt);
     if (!observation || result?.status !== "observed" || result.sourceHash !== prepared.reference.sourceHash || !observation.complete
       || Date.parse(observation.observedAt) > through || Date.parse(observation.observedAt) < requested
-      || new Set(observation.events.map(row => row.eventId)).size !== observation.events.length
       || observation.events.some(row => Date.parse(row.occurredAt) > Date.parse(observation.observedAt) || Date.parse(row.occurredAt) < requested))
       return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    // 以返回前同一获权快照中的已验签原事件核完整性，乱序按事件号比对，不能拿早期样本覆盖已收到的事件。
+    const events = new Map(observation.events.map(event => [event.eventId, event]));
     const latest = observation.events.reduce((at, event) => Math.max(at, Date.parse(event.occurredAt)), -Infinity);
-    if (!observation.events.length && !["pending", "unknown"].includes(observation.status)
-      || observation.events.some(event => Date.parse(event.occurredAt) === latest && event.status !== observation.status))
+    if (events.size !== observation.events.length || !events.size && !["pending", "unknown"].includes(observation.status)
+      || observation.events.some(event => Date.parse(event.occurredAt) === latest && event.status !== observation.status)
+      || current.handover && !await coversCarrierReceipts(tx, current.binding, events, through))
       return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
     return { ...verified, status: "observed", provider, observation };
   });
 }
 
-async function routingSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchRoutingQuery): Promise<{
-  availability: DispatchExternalAvailability; basis: DispatchRoutingBasis | null; selection?: DispatchRoutingSelection;
-}> {
+type RoutingSource = { availability: DispatchExternalAvailability } & (
+  | { basis: null }
+  | { basis: DispatchRoutingBasis; selection: DispatchRoutingSelection; plannedDepartures: string[] }
+);
+
+async function routingSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchRoutingQuery): Promise<RoutingSource> {
   const route = await readDispatchRoute(tx, actor, input.routeId);
   if (!route || route.revision !== input.revision) throw new ConflictException("原路线修订已变化，请核对当前安排");
   const scope = { tenantId: actor.tenantId, workspaceId: actor.workspaceId, locationId: route.plan.locationId };
   const adapter = services.external?.routing;
   if (!adapter) return { availability: dispatchExternalUnavailable("adapter_not_registered"), basis: null };
-  const current = dispatchExternalAvailability(await adapter.availability(tx, scope));
+  const current = dispatchExternalAvailability(await adapter.availability(tx, { ...scope }));
   if (current.status === "unavailable") return { availability: current, basis: null };
   if (route.state === "incident" || dispatchBackhaul(route) && route.execution?.plan.mode !== "return")
     return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
@@ -220,7 +230,13 @@ async function routingSource(tx: DispatchTx, actor: DispatchActor, services: Dis
   const selection: DispatchRoutingSelection = { sourceRevision: execution ? execution.offerRevision + 1 : route.planRevision,
     sourceStops: [0, ...(execution ? execution.plan.stops.map(stop => stop.stop) : route.plan.stops.map((_, index) => index + 1)),
       route.plan.stops.length + 1], ...(execution && { positionReference: execution.plan.positionReference }) };
-  const raw = await adapter.original(tx, scope, structuredClone(plan), route.planRevision, structuredClone(selection));
+  // 接管后原站号可能从中途开始。逐段沿已确认安排取时点，不能按新数组下标套回初次派单。
+  const legs = (execution?.preview ?? route.preview).legs;
+  if (!Array.isArray(legs) || legs.length !== selection.sourceStops.length - 1
+    || legs.some((leg, index) => leg?.fromStop !== selection.sourceStops[index] || !Number.isFinite(Date.parse(leg.departAt))))
+    return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
+  const plannedDepartures = legs.map(leg => leg.departAt);
+  const raw = await adapter.original(tx, { ...scope }, structuredClone(plan), route.planRevision, structuredClone(selection));
   const basis = routingBasis.safeParse(raw).data;
   if (!basis) return { availability: dispatchExternalUnavailable(raw === null ? "original_not_registered" : "evidence_incomplete", current.provider), basis: null };
   assertScope(basis, scope);
@@ -234,7 +250,7 @@ async function routingSource(tx: DispatchTx, actor: DispatchActor, services: Dis
     || Date.parse(basis.points[0].coordinate.observedAt) > Date.parse(execution.acceptedAt)))
     return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
   if (basis.routeId !== route.routeId || basis.planRevision !== route.planRevision || basis.provider !== current.provider
-    || Date.parse(basis.departureAt) !== Date.parse((execution?.preview ?? route.preview).legs[0]?.departAt)
+    || Date.parse(basis.departureAt) !== Date.parse(plannedDepartures[0])
     || basis.points.length !== plan.stops.length + 2 || basis.points.some((point, index) => point.stop !== index)
     || basis.points.some((point, index) => point.handlingSeconds !== (index > 0 && index <= plan.stops.length
       ? plan.stops[index - 1].handlingMinutes * 60 : 0))
@@ -243,7 +259,7 @@ async function routingSource(tx: DispatchTx, actor: DispatchActor, services: Dis
   const now = Date.parse(await dispatchClock(tx));
   if (basis.points.some(point => Date.parse(point.coordinate.observedAt) > now))
     return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
-  return { availability: current, basis, selection };
+  return { availability: current, basis, selection, plannedDepartures };
 }
 
 export async function queryDispatchRouting(services: DispatchServices, read: DispatchExternalRead,
@@ -251,17 +267,18 @@ export async function queryDispatchRouting(services: DispatchServices, read: Dis
   const prepared = await read((tx, actor) => routingSource(tx, actor, services, input));
   const fallback = "manual_schedule" as const, observedAt = new Date().toISOString();
   if (prepared.availability.status === "unavailable") return { ...input, observedAt, fallback, ...prepared.availability };
-  if (!prepared.basis || !prepared.selection) return { ...input, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
-  const { basis, selection } = prepared, provider = basis.provider;
+  if (!prepared.basis) return { ...input, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
+  const { basis, selection, plannedDepartures } = prepared, provider = basis.provider;
   let result: DispatchProviderResult<DispatchRoutingObservation> | undefined;
   let failure: DispatchExternalFailure | undefined;
-  try { result = await dispatchProviderRead(signal => services.external!.routing!.query(structuredClone(basis), signal)); }
+  try { result = await dispatchProviderRead(signal => services.external!.routing!.query(structuredClone(basis), signal, [...plannedDepartures])); }
   catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
   return read(async (tx, actor) => {
     const current = await routingSource(tx, actor, services, input);
     const now = await dispatchClock(tx), common = { ...input, observedAt: now, fallback };
     if (current.availability.status === "unavailable") return { ...common, ...current.availability };
-    if (!current.basis || requestFingerprint(current.basis) !== requestFingerprint(basis))
+    if (!current.basis || requestFingerprint(current.basis) !== requestFingerprint(basis)
+      || current.plannedDepartures.some((time, index) => time !== plannedDepartures[index]))
       throw new ConflictException("查询期间原路线或坐标依据已变化，请重新核对");
     if (failure || result?.status === "unavailable") return { ...common, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
     if (result?.status === "unknown") return { ...common, status: "unknown", code: "provider_result_unknown", provider };
@@ -271,8 +288,10 @@ export async function queryDispatchRouting(services: DispatchServices, read: Dis
       || basis.points.some(point => Date.parse(point.coordinate.observedAt) > Date.parse(observation.observedAt))
       || Date.parse(observation.expiresAt) <= Date.parse(observation.observedAt) || observation.legs.length !== basis.points.length - 1
       || observation.legs.some((leg, index) => {
-        const departure = index === 0 ? Date.parse(basis.departureAt)
-          : Date.parse(observation.legs[index - 1].estimatedArrivalAt) + basis.points[index].handlingSeconds * 1000;
+        // 前站早到不能提前越过预约等待，迟到则从实际估计到达时点留足本站装卸。
+        const planned = Date.parse(plannedDepartures[index]);
+        const departure = index === 0 ? planned : Math.max(planned,
+          Date.parse(observation.legs[index - 1].estimatedArrivalAt) + basis.points[index].handlingSeconds * 1000);
         const earliest = departure + leg.durationSeconds * 1000;
         return leg.fromStop !== index || leg.toStop !== index + 1 || !Number.isFinite(earliest)
           || Date.parse(leg.estimatedArrivalAt) < earliest;

@@ -234,7 +234,13 @@ export interface InsuranceClaimDetail {
   decision: { externalClaimId: string; state: ClaimProviderEvidence["state"]; requirementId: string | null;
     approved: number | null; reason: string; observedAt: string; decisions: ClaimProviderEvidence["decisions"] } | null;
   history: Array<{ revision: number; recordedAt: string; action: InsuranceClaimAction | "observation" | "unknown";
-    requestId: string; state?: ClaimProviderEvidence["state"]; evidenceReference?: string; reason?: string }>;
+    requestId: string; state?: ClaimProviderEvidence["state"]; evidenceReference?: string; reason?: string;
+    /** 原申请中已确认的接收方与清单。仅在当前仍可核对全部原材料时返回，不证明保险人已收件。 */
+    submission?: { caseRevision: number; policyVersion: string; recipient: { id: string; name: string };
+      materials: InsuranceClaimDetail["materials"] };
+    /** 原申请的最高事件序号和当前案件决定各自核对，均不按本地到达顺序推断。 */
+    observation?: { sequence: number; occurredAt: string; observedAt: string; receiptStatus: InsuranceClaimCallbackReceipt["status"];
+      latestForRequest: boolean; currentDecision: boolean } }>;
   /** 同一原限额的已核可用余额。未决、跨案不明或超额时为 null，真实用尽才为零。 */
   remainingLimit: number | null;
   /** 跨原申请累计去重。冲突不抹去原核款时间，但不再作为可用款。 */

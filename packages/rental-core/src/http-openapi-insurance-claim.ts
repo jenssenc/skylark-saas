@@ -31,6 +31,12 @@ const common = { operationId, expectedRevision: { ...count, maximum: 2147483646 
   confirmed: { ...flag, enum: [true] }, reason };
 const action = values(...INSURANCE_CLAIM_ACTIONS), state = values(...INSURANCE_CLAIM_STATES);
 const history = objectOf({ revision: positive, recordedAt: time, requestId: uuid, reason, state, evidenceReference: reason,
+  submission: { ...object({ caseRevision: positive, policyVersion: reference, recipient: object({ id: reference, name: text }),
+    materials: { ...arrayOf(object({ ...material, source })), minItems: 1, maxItems: 50 } }),
+    description: "原申请确认的接收方和材料清单，仅对当前获准查阅全部原件者提供。缺省不能推定未提交，登记不代表保险人收件。" },
+  observation: { ...object({ sequence: positive, occurredAt: time, observedAt: time,
+    receiptStatus: values("recorded", "superseded"), latestForRequest: flag, currentDecision: flag }),
+    description: "按原保险人事件序号判断该申请最新观察，当前案件决定另核。旧版缺省，不能以本地登记修订推定保险人事件顺序。" },
   action: values(...INSURANCE_CLAIM_ACTIONS, "verify_payment", "observation", "unknown") },
   ["revision", "recordedAt", "action", "requestId"], false);
 const check = { requestId: uuid, transactionId: reference, transactionVersion: digest };

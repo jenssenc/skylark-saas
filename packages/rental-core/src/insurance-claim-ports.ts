@@ -14,7 +14,8 @@ export interface InsuranceClaimProvider {
   /** 事务内只核本地配置和原披露授权，不在事务内调用外部网络。 */
   permits(tx: Prisma.TransactionClient, scope: InsuranceScope, actorId: string,
     request: Readonly<InsuranceClaimRequest>, purpose: "send" | "query"): Promise<boolean>;
-  /** 相同 requestId 永久对应同一次申请。逐件消费材料，原件读取失败时只能核查原号。 */
+  /** 同一 requestId 只对应一次申请。需逐件读取全部原件再返回即时收件结果。
+   * 未读全时只能按原号核实，验签回执和后续查询可独立证明保险人的实际处理。 */
   submit(request: Readonly<InsuranceClaimRequest>, attachments: AsyncIterable<{
     materialId: string; mediaType: string; bytes: Uint8Array }>, signal: AbortSignal): Promise<InsuranceClaimResult>;
   /** 仅查询原申请。必须核验供应方真实性和凭据，返回该外部案件的完整累计决定与交易。 */

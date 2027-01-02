@@ -30,7 +30,7 @@ function lineProjection(actor: PartnerActor, record: PartnerRecord, bill: Partne
   const fee = history.versions.find(version => version.revision === bill.termsRevision)?.terms.fee;
   if (!fee) throw invalid();
   const position = partnerPaymentPosition(bill);
-  const paid = position.paidByLine.get(line.id) ?? null;
+  const paid = actor.seeAccount ? position.paidByLine.get(line.id) ?? null : null;
   const revisions = new Map(history.timeline.map(event => [event.eventId, event.revision]));
   const payments = actor.seeAccount ? bill.payments.flatMap(payment => {
     const share = payment.allocations.find(row => row.lineId === line.id);
@@ -43,15 +43,18 @@ function lineProjection(actor: PartnerActor, record: PartnerRecord, bill: Partne
   }) : null;
   const gaps = new Set(line.gaps);
   if (!actor.seeAccount) gaps.add("payment_details_restricted");
-  if (paid !== null) gaps.add("settlement_payment_not_allocated_to_loss");
-  else if (line.confirmed && line.difference !== null && line.difference !== 0) gaps.add("payment_unverified");
-  if (position.overpaid.has(line.id)) gaps.add("payment_overpaid");
+  else {
+    if (paid !== null) gaps.add("settlement_payment_not_allocated_to_loss");
+    else if (line.confirmed && line.difference !== null && line.difference !== 0) gaps.add("payment_unverified");
+    if (position.overpaid.has(line.id)) gaps.add("payment_overpaid");
+  }
   return { key: lineKey(record.id, bill.id, line.id), agreementId: record.id, agreementRevision: record.revision,
     receiptId: line.receiptId, settlementId: bill.id, lineId: line.id, target: { ...line.target }, month: bill.month,
     currency: bill.currency, termsRevision: bill.termsRevision, status: bill.status, disputed: line.disputed,
     confirmed: line.confirmed, confirmedAt: line.confirmed ? bill.confirmedAt : null, fee: { ...fee }, base: line.base,
     share: line.share ? { ...line.share } : null, deductions: line.deductions, payable: line.payable,
-    previouslyConfirmed: line.previouslyConfirmed, difference: line.difference, paid, outstanding: line.confirmed && line.difference !== null
+    // 逐笔付款被裁剪时，净已付、待付和付款状态须沿同一读权投影。
+    previouslyConfirmed: line.previouslyConfirmed, difference: line.difference, paid, outstanding: actor.seeAccount && line.confirmed && line.difference !== null
       && (paid !== null || line.difference === 0)
       ? sumMoney([line.difference, -(paid ?? 0)]) : null,
     sources: line.sources.map(({ kind, sourceId, key, revision, amount, occurredAt, recordedAt, workIncludedTax }) =>

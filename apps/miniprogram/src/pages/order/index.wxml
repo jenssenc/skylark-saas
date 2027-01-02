@@ -99,7 +99,7 @@
           </view>
           <money-text amount="{{item.amount}}" currency="{{currency}}" size="small"></money-text>
         </view>
-        <view wx:if="{{fulfillment && fulfillment.allocations.length}}" class="muted small mt-8">已还数量以商户逐批验收记录为准。</view>
+        <view wx:if="{{localDelivery || shipped}}" class="muted small mt-8">各批按原分配数量核对。实际交回、仓库实收、检查及库存恢复沿各自原记录确认。</view>
       </view>
     </view>
 

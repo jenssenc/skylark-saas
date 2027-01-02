@@ -714,6 +714,9 @@ function OrderDetail() {
                   </dl> : <p>{verifiedAllocations
                     ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
                     : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
+                  {(localDelivery || shipped) && <p>{en
+                    ? "Check each batch against the quantities in its original allocations. Actual returns, warehouse receipt, inspection and stock availability follow their own records."
+                    : "各批按原分配数量核对。实际交回、仓库实收、检查及库存恢复沿各自原记录确认。"}</p>}
                   {!shipped && <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>}
                 </section>
                 {record && session?.customer.customerType === "personal" && <OrderFees key={"fees" + businessIdentity + revision}

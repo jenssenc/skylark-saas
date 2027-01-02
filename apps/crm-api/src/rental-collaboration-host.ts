@@ -26,7 +26,7 @@ import { createPlatformAutomation, PlatformAutomationModule, createPlatformAutom
   withPlatformAutomationHttpAccess, AUTOMATION_DIAGNOSTIC_OPERATIONS, type PlatformAutomationRuntime } from "@rental-os/platform-server/automation";
 import { createPlatformCollaboration, createCollaborationRetention, PlatformCollaborationModule, createPlatformCollaborationOpenApi,
   withPlatformCollaborationHttpAccess, type PlatformCollaborationRuntime } from "@rental-os/platform-server/collaboration";
-import type { composeRentalApplication, RentalHostAssembly } from "@rental-os/rental-api/assembly";
+import type { composeRentalApplication, RentalHostAssembly, RentalHostBusinessParticipants } from "@rental-os/rental-api/assembly";
 import type { RentalHostCoreContext, RentalHostCoreSetup } from "@rental-os/rental-api/additional-cores";
 import type { createRentalHostModule, RentalAiHostModule } from "@rental-os/rental-api/app-module";
 import type { createRentalHostHttpPolicy } from "@rental-os/rental-api/http-policy";
@@ -52,6 +52,8 @@ export interface RentalCrmExternalIntegrationsOptions {
   diagnostics?: ConstructorParameters<typeof PlatformDiagnosticRecorder>[0]["policy"];
 }
 export interface RentalCrmModuleOptions {
+  /** 仅由固定宿主源码选装。与平台 Webhook 独立，沿 Rental 原申请和同一组验签实例办理。 */
+  businessParticipants?: RentalHostBusinessParticipants;
   externalIntegrations?: RentalCrmExternalIntegrationsOptions;
   federation?: { publicOrigin: string; localBrowserOrigin?: string };
 }
@@ -94,6 +96,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
   const selection = (value: CoreDeploymentLock) => selectCorePackages(driver.select(value));
   function composeRentalCrmCollaboration(input: { database: RentalHostCoreContext["database"];
     configuration: ConfigService; lock: CoreDeploymentLock;
+    businessParticipants?: RentalHostBusinessParticipants;
     /** 同根Webhook实例的原交接/保留参加者；缺省不创建连接或启动外发。 */
     outbound?: Parameters<typeof createPlatformAutomation<Tx>>[0]["outbound"];
     eventRetention?: Parameters<typeof createPlatformAutomation<Tx>>[0]["eventRetention"];
@@ -208,7 +211,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       if (!selected || selected.manifest.id !== pin.manifest.id) throw new Error("所选Core缺少正式OpenAPI贡献");
       return selected;
     });
-    const external = options.externalIntegrations;
+    const { businessParticipants, externalIntegrations: external } = options;
     const federated = options.federation;
     const sessions = federated ? createFederationSessionBridge({ allowWorkspaceSessions: true }) : undefined;
     const diagnostics = external ? createPlatformDiagnosticsRuntime({
@@ -227,6 +230,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
         inject: [...diagnostics ? [diagnostics.recorderToken] : [], ...sessions ? [sessions.token] : []] },
       assemble: (database, configuration, ...participants: Array<PlatformDiagnosticRecorder | FederationSessionAuthority>) =>
         composeRentalCrmCollaboration({ database, configuration, lock, externalHttp, externalIntegrations: Boolean(external),
+        ...(businessParticipants ? { businessParticipants } : {}),
         ...(federated ? { federation: { ...federated, sessions: participants[diagnostics ? 1 : 0] as FederationSessionAuthority } } : {}),
         ...(external ? { diagnostics: participants[0] as PlatformDiagnosticRecorder,
           outbound: [{ id: "external.webhook", append: (...args) => requireWebhooks().application.outbound.append(...args) }],

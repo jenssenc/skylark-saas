@@ -68,6 +68,14 @@ export async function handleDispatch(site: string, current: () => boolean, reque
   let ref: Pending, result: DispatchReceipt;
   if ("command" in request) {
     if (pending) throw new Error("已有提交待核，请先查询原操作");
+    // 仅在确认联网后交出动作。派发后断线保留原号，重连只进入原结果读取。
+    await new Promise<void>((resolve, reject) => wx.getNetworkType({
+      success: value => value.networkType === "none"
+        ? reject(new Error("当前未联网，本次调度动作未提交。请联网后重新读取原任务再确认。")) : resolve(),
+      fail: () => reject(new Error("暂时无法确认网络，本次调度动作未提交。请联网后重新读取原任务再确认。"))
+    }));
+    check();
+    if (pendingDispatch(site)) throw new Error("已有提交待核，请先查询原操作");
     const { routeId, expectedRevision, action, operationId } = request.command;
     ref = { routeId, expectedRevision, action, operationId };
     writeRequiredStorage(key, ref);

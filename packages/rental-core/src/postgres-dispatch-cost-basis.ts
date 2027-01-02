@@ -1,7 +1,7 @@
 /** 运输费用只认已执行原事件。装载和收回按原分配取量，承运包裹缺内容时不推算资产。 */
 import { ConflictException, NotFoundException } from "@nestjs/common";
 import { readDispatchCarrierOrigin, readDispatchOrigin, verifyDispatchOriginAccess, type DispatchCarrierReader } from "./postgres-dispatch-source";
-import { dispatchCargoLosses, dispatchDeparture, dispatchHandovers, readDispatchRoute } from "./postgres-dispatch-storage";
+import { dispatchCostExecutions, readDispatchRoute } from "./postgres-dispatch-storage";
 import { loadDispatchManifest } from "./postgres-dispatch-execution";
 import { requireDispatchGoods } from "./transport-dispatch-load";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -11,15 +11,25 @@ import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-di
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { DispatchOrigin } from "./transport-dispatch";
 
-export async function readDispatchRouteCostBasis(tx: Pick<RentalCoreFactTransaction, "$queryRaw" | "rentalOrder">,
-  actor: DispatchActor, task: Extract<DispatchCostTask, { kind: "route" }>): Promise<DispatchCostBasis> {
+type RouteCostReader = Pick<RentalCoreFactTransaction, "$queryRaw" | "rentalOrder">;
+type RouteTask = Extract<DispatchCostTask, { kind: "route" }>;
+
+export async function readDispatchRouteCostBasis(tx: RouteCostReader, actor: DispatchActor, task: RouteTask) {
+  const [basis] = await readDispatchRouteCostBases(tx, actor, [task]);
+  return basis;
+}
+
+export async function readDispatchRouteCostBases(tx: RouteCostReader, actor: DispatchActor, tasks: readonly RouteTask[]) {
+  const executions = await dispatchCostExecutions(tx, actor, tasks);
+  return executions.map((execution, index) => routeCostBasis(actor, tasks[index], execution));
+}
+
+function routeCostBasis(actor: DispatchActor, task: RouteTask,
+  { route, departed, handovers, losses }: Awaited<ReturnType<typeof dispatchCostExecutions>>[number]): DispatchCostBasis {
   const goods: DispatchCostBasis["goods"] = [];
-  const route = await readDispatchRoute(tx, actor, task.routeId, task.revision);
-  if (!route) throw new NotFoundException("当前范围未找到运输执行原件");
-  const departed = await dispatchDeparture(tx, actor, route);
   if (departed.command.action !== "depart" || departed.planRevision !== route.planRevision)
     throw new ConflictException("原出发依据不完整");
-  const manifest = loadDispatchManifest(route), handovers = await dispatchHandovers(tx, actor, route);
+  const manifest = loadDispatchManifest(route);
   const byStop = new Map(handovers.map(row => [row.stop, row]));
   const positions = new Map<string, number>();
   const outbound = manifest.flatMap((entry, index) => route.plan.stops[index].source.direction === "outbound" ? entry.items : []);
@@ -46,7 +56,7 @@ export async function readDispatchRouteCostBasis(tx: Pick<RentalCoreFactTransact
   if (carried.size !== goods.length) throw new ConflictException("原运输分配重复，无法核对异常后的数量");
   const lost: DispatchCostBasis["goods"] = [];
   let priorLoss = Date.parse(departed.occurredAt);
-  for (const loss of await dispatchCargoLosses(tx, actor, route)) {
+  for (const loss of losses) {
     const at = Date.parse(loss.command.occurredAt);
     if (at < priorLoss || at > Date.parse(route.occurredAt)) throw new ConflictException("原物品异常时序无法核对");
     priorLoss = at;
@@ -67,7 +77,7 @@ export async function readDispatchRouteCostBasis(tx: Pick<RentalCoreFactTransact
     }
   }
   const actualGoods = lost.length ? [...carried.values(), ...lost] : goods;
-  // 原排程已核每站取还库等于本趟地点，两端当前读权仍由 readDispatchRoute 逐原单核对。
+  // 原排程已核每站取还库等于本趟地点，批读执行依据时已核每张原单的两端读权。
   const locationIds = [route.plan.locationId];
   locationIds.forEach(actor.site);
   const basis = { task, locationId: route.plan.locationId, locationIds, startedAt: departed.occurredAt, throughAt: route.occurredAt,

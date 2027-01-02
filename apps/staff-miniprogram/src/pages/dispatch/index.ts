@@ -27,6 +27,7 @@ const initial = () => ({ loading: false, busy: false, error: "", blocked: "", pe
   actions: [] as { value: string; name: string }[], canPickup: false, canReturn: false, editor: emptyEditor(),
   signatureWidth: 280, signatureDrawn: false, signatureId: "", uploadPending: "", incidentIndex: 0 });
 type TaskLocation = { scope: string; id: string; site: string; revision: number; proofs: HandoverProof[]; received?: HandoverReference };
+type CompletedTask = { scope: string; site: string; routeId: string; revision: number; text: string };
 function entryIdentity() {
   const session = currentSession();
   return session ? JSON.stringify([principalVersion(), session.tenant.tenantId, session.currentWorkspaceId, session.user.id]) : "";
@@ -50,6 +51,7 @@ Page({
   behaviors: [themeBehavior], data: initial(),
   visible: false, generation: 0, scope: "", selection: undefined as TaskLocation | undefined,
   task: undefined as DispatchRouteDetail | undefined, directory: undefined as DispatchPage | undefined,
+  completed: undefined as CompletedTask | undefined,
   sites: [] as string[], selectedSite: "", activeOnly: true, cursors: [] as string[],
   orderFilter: undefined as { id: string; site: string } | undefined,
   entry: undefined as { id: string; site: string; identity: string } | undefined,
@@ -67,7 +69,7 @@ Page({
     this.generation++;
     this.abort?.(); this.abort = undefined;
     this.offSession?.(); this.offContext?.(); this.offSession = undefined; this.offContext = undefined;
-    this.task = undefined; this.directory = undefined; this.sites = []; this.canvas = undefined; this.drawing = false;
+    this.task = undefined; this.directory = undefined; this.completed = undefined; this.sites = []; this.canvas = undefined; this.drawing = false;
     if (clear) { this.scope = ""; this.selection = undefined; this.cursors = []; this.selectedSite = ""; this.orderFilter = undefined; this.entry = undefined; }
     this.setData(initial());
   },
@@ -91,31 +93,42 @@ Page({
     this.canvas = undefined; this.drawing = false;
     this.setData({ editor: emptyEditor(), signatureDrawn: false, signatureId: "", uploadPending: "" });
   },
-  fail(error: unknown, generation: number) {
+  fail(error: unknown, generation: number, notSubmitted = false) {
     if (!this.visible || this.generation !== generation) return;
     const denied = !this.current() || error instanceof ApiError && [401, 403, 404].includes(error.status);
     if (denied) this.withdraw(true);
     else this.recovery();
-    this.setData({ busy: false, loading: false, error: error instanceof Error && !(error instanceof ApiError) ? error.message : describeError(error).message });
+    const message = error instanceof Error && !(error instanceof ApiError) ? error.message : describeError(error).message;
+    this.setData({ busy: false, loading: false, error: (notSubmitted ? "本次调度动作未提交。" : "") + message });
   },
-  async load(receipt = "") {
+  async load(completed?: CompletedTask) {
     if (!this.visible || this.data.loading) return;
+    const original = completed ?? this.completed;
+    const retained = original && this.current() && original.scope === this.scope && original.site === this.selectedSite
+      && canVisitSite(original.site) && (!this.selection || this.selection.id === original.routeId) ? original : undefined;
     this.withdraw();
     if (!isSignedIn()) { this.withdraw(true); relaunch(ROUTES.login); return; }
     const generation = this.generation;
-    this.setData({ loading: true });
+    this.completed = retained;
+    this.setData({ loading: true, receipt: retained?.text ?? "" });
+    const changed = () => {
+      if (!this.current(generation)) { this.withdraw(true); this.setData({ error: "员工、经营空间或地点已变化，请重新读取任务。" }); }
+    };
+    // 原收据可在同主体刷新失联时回看，等待上下文期间也须立即响应撤权和换店。
+    if (retained) {
+      this.offSession = sessionEvents.on(changed); this.offContext = contextEvents.on(changed);
+    }
     try {
       const context = await loadContext();
       if (!this.visible || generation !== this.generation) return;
       const scope = assetPageScopeKey();
       if (!scope || !canExecuteDispatch()) throw new Error("请核对调度查看、执行和原订单读取权限");
       if (scope !== this.scope) {
-        this.selection = undefined; this.cursors = []; this.selectedSite = ""; this.orderFilter = undefined; this.activeOnly = true; receipt = "";
+        this.selection = undefined; this.cursors = []; this.selectedSite = ""; this.orderFilter = undefined; this.activeOnly = true;
+        this.completed = undefined; this.setData({ receipt: "" });
       }
       this.scope = scope;
-      const changed = () => {
-        if (!this.current(generation)) { this.withdraw(true); this.setData({ error: "员工、经营空间或地点已变化，请重新读取任务。" }); }
-      };
+      this.offSession?.(); this.offContext?.();
       this.offSession = sessionEvents.on(changed); this.offContext = contextEvents.on(changed);
       const entry = this.entry;
       if (entry) {
@@ -133,8 +146,9 @@ Page({
       })?.id;
       const site = this.selectedSite || recoverySite || currentLocation()?.id || (locations.length === 1 ? locations[0].id : "");
       const siteIndex = this.sites.indexOf(site) + 1;
+      if (this.completed && this.completed.site !== site) this.completed = undefined;
       this.setData({ places: ["请选择履约地点", ...locations.map(row => row.name + " · " + row.code)], siteIndex,
-        site, activeOnly: this.activeOnly, page: this.cursors.length + 1, receipt });
+        site, activeOnly: this.activeOnly, page: this.cursors.length + 1, receipt: this.completed?.text ?? "" });
       if (!site) {
         if (!locations.length) throw new Error("暂无可核对的履约地点，请检查当前地点及读取权限。");
         return;
@@ -147,7 +161,7 @@ Page({
         const order = await getOrder(filter.id);
         if (!this.current(generation)) return;
         if (filter.site !== site || order.id !== filter.id || !dispatchOrderSites(order).some(item => item.site === site)) {
-          this.orderFilter = undefined; this.cursors = [];
+          this.orderFilter = undefined; this.cursors = []; this.completed = undefined; this.setData({ receipt: "" });
           throw new Error("订单的履约地点已变化，请从原订单重新进入");
         }
         this.setData({ orderNo: order.orderNo });
@@ -158,8 +172,12 @@ Page({
         this.setData({ viewing: true });
         const route = await dispatch.route({ routeId: target.id });
         if (!this.current(generation)) return;
-        if (!canReadTask(route, site, target.id) || filter && !route.plan.stops.some(stop => stop.source.orderId === filter.id))
+        if (!canReadTask(route, site, target.id) || filter && !route.plan.stops.some(stop => stop.source.orderId === filter.id)) {
+          this.selection = undefined; this.completed = undefined; this.setData({ receipt: "" });
           throw new Error("当前任务已改派或来源、地点已变化，请回到任务清单");
+        }
+        if (this.completed?.routeId === route.routeId && route.revision < this.completed.revision)
+          throw new Error("任务读取版本低于已核原收据，请重新读取最新任务。");
         if (target.revision !== route.revision) { target.proofs = []; delete target.received; }
         target.revision = route.revision;
         this.task = route;
@@ -339,8 +357,9 @@ Page({
       const generation = this.generation;
       const row = editor.collection ? collectionSignature(route, () => this.current(generation)).read() : undefined;
       const signatureWidth = Math.max(180, wx.getSystemInfoSync().windowWidth - 80);
+      this.completed = undefined;
       this.setData({ editor, followUpView: null, followUpNotificationId: "", signatureId: row?.fileId ?? "", uploadPending: row && !row.fileId ? row.uploadKey : "", signatureWidth,
-        signatureDrawn: false, error: "", incidentIndex: 0 }, () => {
+        signatureDrawn: false, error: "", receipt: "", incidentIndex: 0 }, () => {
         if (!this.current(generation) || !this.data.editor.action) return;
         if (editor.collection) this.canvas = wx.createCanvasContext("collectionSignature", this);
         wx.pageScrollTo({ selector: "#task-editor", duration: 0 });
@@ -421,6 +440,7 @@ Page({
     const { task: route, generation, selectedSite } = this;
     if (!this.ready() || this.data.pending || this.data.blocked || !route || !this.data.editor.action) return;
     const current = () => this.current(generation) && this.task === route;
+    let handedOff = false;
     this.setData({ busy: true, error: "" });
     try {
       const editor = this.data.editor;
@@ -438,9 +458,10 @@ Page({
       if (!sameRevision(route, updated, selectedSite)) {
         this.withdraw(true); this.setData({ error: "任务已变化，请重新读取原路线后办理。" }); return;
       }
+      handedOff = true;
       const result = await handleDispatch(selectedSite, current, { command: original });
       if (current()) await this.finish(result, route.revision, route.routeId);
-    } catch (error) { this.fail(error, generation); }
+    } catch (error) { this.fail(error, generation, !handedOff); }
     finally { if (current()) { this.setData({ busy: false }); this.recovery(); } }
   },
   async onRecover() {
@@ -465,10 +486,13 @@ Page({
       cleanupWarning = "本机交接定位尚未清理，原结果已核实。请保留原操作号，后续办理以最新任务修订为准。";
     }
     if (result.status === "committed" && result.action === "relief_decline") this.selection = undefined;
-    else if (result.status === "committed") {
+    else if (result.status === "committed" || this.selection?.id !== id) {
       if (this.orderFilter && this.selection?.id !== id) { this.orderFilter = undefined; this.cursors = []; }
-      this.selection = { scope: this.scope, site: this.selectedSite, id, revision: result.revision, proofs: [] };
+      this.selection = { scope: this.scope, site: this.selectedSite, id,
+        revision: result.status === "committed" ? result.revision : revision, proofs: [] };
     }
-    await this.load([receiptText(result), cleanupWarning].filter(Boolean).join("\n"));
+    await this.load({ scope: this.scope, site: this.selectedSite, routeId: id,
+      revision: result.status === "committed" ? result.revision : revision,
+      text: [receiptText(result), "路线 " + id, cleanupWarning].filter(Boolean).join("\n") });
   }
 });

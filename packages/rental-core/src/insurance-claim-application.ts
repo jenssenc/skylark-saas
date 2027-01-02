@@ -116,7 +116,16 @@ export class InsuranceClaimApplication {
     return result.status === "available" && same(binding, insuranceBinding.parse(result.binding));
   }
 
-  private async load(tx: Tx, scope: ClaimIdentity, book: Book) {
+  private async load(tx: Tx, scope: ClaimIdentity, book: Book, queryActor?: ClaimScope) {
+    // 缓存只属于本次原单事务。同一绑定的多轮申请共用配置观察，各申请仍分别核披露许可。
+    const configurations = new Map<string, boolean>();
+    const configuredBinding = async (binding: InsuranceBinding) => {
+      const key = hash(binding), known = configurations.get(key);
+      if (known !== undefined) return known;
+      const available = await this.configured(tx, scope, binding);
+      configurations.set(key, available);
+      return available;
+    };
     const { orderId, insuranceId, caseId } = scope;
     const group = book.groups.get(caseId), insurance = await readRentalInsurance(tx, scope, insuranceId);
     if (!group || !insurance) throw absent();
@@ -144,7 +153,7 @@ export class InsuranceClaimApplication {
     const materials = materialView?.materials.flatMap(m => m.available && m.contentHash
       && losses.some(loss => same(loss.source, m.source)) ? [{ materialId: m.materialId, contentHash: m.contentHash, source: m.source }] : []) ?? [];
     if (canSubmit && !materials.length) gaps.push("尚无可核的报案材料");
-    const configured = binding ? await this.configured(tx, scope, binding) : false;
+    const configured = binding ? await configuredBinding(binding) : false;
     if (!configured) gaps.push("未取得原保险人的理赔接入许可");
     const currencyConflict = !!policy && limitCurrency !== null && policy.currency !== limitCurrency;
     if (currencyConflict) gaps.push("共享额度与事故保单币种不一致，须核对原保障");
@@ -192,13 +201,28 @@ export class InsuranceClaimApplication {
     if (sameLoss.length) reasons.push("须与同一事件的其他保障逐项勾稽");
     if (decision?.approved != null && netClaimPayments(ledger.payments.values()) !== decision.approved)
       reasons.push("最新核定与保险人交易净额不符，须核后续支付或追回");
+    let queryableRequestIds: string[] | undefined;
+    if (queryActor) {
+      queryableRequestIds = [];
+      const claims = this.provider?.claims;
+      if ((canSubmit || canVerify) && claims) {
+        // 只遍历原申请，不按观察事件重复核许可；旧轮和已核定案件也可能有迟到款及追回。
+        for (const { request } of ledger.applications.values()) {
+          if (await configuredBinding(request.binding)
+            && await claims.permits(tx, insuranceScope(scope), queryActor.userId, structuredClone(request), "query"))
+            queryableRequestIds.push(request.requestId);
+        }
+      }
+    }
     const detail: InsuranceClaimDetail = { orderId, insuranceId, caseId, sourceVersion, revision: ledger.revision,
       caseRevision: group.target.revision, insuranceRevision: insurance.revision, incidentAt, losses,
       policy: policy ? { policyNo: policy.policyNo, policyVersion: policy.policyVersion, sumInsured: policy.sumInsured,
         deductible: policy.deductible, currency: policy.currency } : null,
       recipient: policy && configured ? policy.product.insurer : null, materials, allowed, gaps,
       latestRequestId: latest?.request.requestId ?? null, pending, canVerify: canVerify && !!decision,
-      canQuery: !!latest && (canSubmit || canVerify) && await this.configured(tx, scope, latest.request.binding),
+      // 旧客户端用 canQuery 打开最后一次申请，也必须取得该申请本身的查询许可。
+      canQuery: !!latest && queryableRequestIds?.includes(latest.request.requestId) === true,
+      ...(queryableRequestIds ? { queryableRequestIds } : {}),
       history: ledger.history.filter(event => canVerify || event.action !== "verify_payment"),
       decision: decision ? { externalClaimId: decision.externalClaimId, state: decision.state, requirementId: decision.requirementId,
         approved: decision.approved, reason: decision.reason, observedAt: decision.observedAt, decisions: decision.decisions } : null,
@@ -209,8 +233,8 @@ export class InsuranceClaimApplication {
   }
 
   detail(p: Params) {
-    return this.within(p, "read", undefined, async (tx, scope, _actor, book) => {
-      return this.withFundSources(tx, scope, book, await this.load(tx, scope, book));
+    return this.within(p, "read", undefined, async (tx, scope, actor, book) => {
+      return this.withFundSources(tx, scope, book, await this.load(tx, scope, book, actor));
     });
   }
 

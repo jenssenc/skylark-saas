@@ -126,9 +126,15 @@ Page({
   },
   recovery() {
     if (!this.caseId || !this.data.canReadMaterials) return;
-    const ref = pendingMaterialOperation(this.id, this.caseId), upload = pendingMaterialUpload(this.id, this.caseId);
-    this.setData({ pending: ref?.operationId ?? "", operation: ref?.operationId ?? this.data.operation,
-      uploadKey: upload?.operationKey ?? "", uploaded: upload?.fileAssetId ?? "", uploadReady: !!upload?.completed });
+    try {
+      const ref = pendingMaterialOperation(this.id, this.caseId), upload = pendingMaterialUpload(this.id, this.caseId);
+      this.setData({ pending: ref?.operationId ?? "", operation: ref?.operationId ?? this.data.operation,
+        uploadKey: upload?.operationKey ?? "", uploaded: upload?.fileAssetId ?? "", uploadReady: !!upload?.completed });
+      return { upload };
+    } catch (error) {
+      this.setData({ canAttach: false, canDisclose: false, uploadReady: false });
+      throw error;
+    }
   },
   fail(error: unknown, epoch: number) {
     if (!this.shown || epoch !== this.epoch) return;
@@ -165,9 +171,6 @@ Page({
       if (this.completedReduction && this.completedReduction.scope !== this.scope) {
         this.completedReduction = undefined; this.setData({ reductionReceipt: "" });
       }
-      const original = pendingMaterialOperation(this.id) ?? pendingMaterialUpload(this.id);
-      if (!this.caseId && original) this.caseId = original.caseId;
-      this.recovery();
       const book = await claims.detail(this.id);
       if (!this.current(epoch)) return;
       if (book.orderId !== this.id || !Array.isArray(book.cases) || !Array.isArray(book.items)
@@ -175,6 +178,13 @@ Page({
         || new Set(book.items.map(item => JSON.stringify([item.inspectionId, item.exceptionIndex]))).size !== book.items.length)
         throw new Error("原订单案件无法核对");
       this.caseIds = book.cases.map(item => item.id);
+      // 材料待办只定位原案件，本机引用失效不能挡住其他获权原件的读取。
+      if (!this.caseId) {
+        try {
+          const original = pendingMaterialOperation(this.id) ?? pendingMaterialUpload(this.id);
+          if (original) this.caseId = original.caseId;
+        } catch (error) { this.setData({ error: describeError(error).message }); }
+      }
       if (!this.caseId) this.caseId = this.caseIds[0] ?? "";
       const index = this.caseIds.indexOf(this.caseId);
       this.setData({ loading: false, orderNo: book.orderNo, caseIndex: index,
@@ -209,7 +219,9 @@ Page({
         ? "当前缺少本案原检查阶段的材料读权。案件与原款可按各自权限核对。材料原操作保留，恢复权限后再查原号。"
         : "本案原检查阶段依据待核，暂不能读取材料。案件与原款可按各自权限核对。" });
       if (!canReadMaterials) return;
-      this.recovery();
+      let recovery: { upload: ReturnType<typeof pendingMaterialUpload> } | undefined;
+      try { recovery = this.recovery(); }
+      catch (error) { this.setData({ error: describeError(error).message }); }
       const view = await claimMaterials.detail(this.id, this.caseId);
       if (!this.current(epoch)) return;
       if (view.orderId !== this.id || view.caseId !== this.caseId) throw new Error("原案件材料范围已变化");
@@ -219,16 +231,16 @@ Page({
         this.setData({ caseRecord: null });
         throw new Error("案件与材料修订已变化，请重新读取后核对。");
       }
-      const upload = pendingMaterialUpload(this.id, this.caseId);
+      const upload = recovery?.upload;
       const sourceIndex = upload?.orderId === this.id && upload.caseId === this.caseId
         ? view.sources.findIndex(source => JSON.stringify(source) === JSON.stringify(upload.source)) : view.sources.length === 1 ? 0 : -1;
       if (upload?.orderId === this.id && upload.caseId === this.caseId && sourceIndex < 0)
         throw new Error("原上传对应的检查或地点已变化，请保留原上传号并核对案件");
       this.view = view;
       this.book = book;
-      this.setData({ revision: view.revision, canAttach: view.canAttach && can("rental-core:claim:manage"),
+      this.setData({ revision: view.revision, canAttach: !!recovery && view.canAttach && can("rental-core:claim:manage"),
         canReadFunds: can("rental-os:finance:view", "rental-os:finance:reconcile"),
-        canDisclose: view.canDisclose && can("rental-core:claim:manage") && can("rental-core:claim:disclose"),
+        canDisclose: !!recovery && view.canDisclose && can("rental-core:claim:manage") && can("rental-core:claim:disclose"),
         attachmentStorageUnavailable: view.attachmentStorageUnavailable === true,
         sources: view.sources.map(item => (item.stage === "pickup" ? "领取" : "归还") + "检查 " + item.source.inspectionId
           + " · 异常 " + (item.source.exceptionIndex + 1)), sourceIndex,
@@ -239,7 +251,8 @@ Page({
             item.uploadedAt && "上传 " + item.uploadedAt, item.occurredAt && "发生 " + item.occurredAt,
             item.retentionBasis && "保留依据 " + item.retentionBasis].filter(Boolean).join("\n"),
           history: item.history.map(row => "修订 " + row.revision + " · " + labels[row.action] + " · " + row.recordedAt + "\n" + row.reason) })) });
-      this.sourceZone(); this.recovery();
+      this.sourceZone();
+      if (recovery) this.recovery();
     } catch (error) { this.fail(error, epoch); }
     finally {
       // 合同核减另核原案件和保险依据，材料失联仍可沿已核案件查原号。

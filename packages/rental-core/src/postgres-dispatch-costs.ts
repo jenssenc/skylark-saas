@@ -4,7 +4,7 @@ import { empty, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { requestFingerprint } from "./postgres-idempotency";
-import { readDispatchCostBasis } from "./postgres-dispatch-cost-basis";
+import { readDispatchCostBasis, readDispatchRouteCostBases } from "./postgres-dispatch-cost-basis";
 import { dispatchCostShares } from "./postgres-dispatch-cost-shares";
 import { claimActualCostSources } from "./postgres-actual-cost-source";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
@@ -68,32 +68,59 @@ export async function readDispatchCost(tx: DispatchTx, actor: DispatchActor, id:
 function observation() {
   return { sources: new Map<string, DispatchCostBasis>(), assets: new Set<string>(), lots: new Set<string>() };
 }
-export async function verifyDispatchCostAccess(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
+export function verifyDispatchCostAccess(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
   record: DispatchCostRecord, observed = observation()) {
-  dispatchCostRecordAccess(actor, record);
-  const key = requestFingerprint([record.source.task, record.source.hash]);
-  let source = observed.sources.get(key);
-  if (!source) {
-    source = await readDispatchCostBasis(tx, actor, services, record.source.task, record.source.hash);
-    observed.sources.set(key, source);
+  return verifyDispatchCosts(tx, actor, services, [record], observed);
+}
+
+/** 一页或一条修订链共用本次事务内的原件。先逐笔核成本与地点权限，再按原路线、资产和批次取证。 */
+async function verifyDispatchCosts(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
+  records: DispatchCostRecord[], observed = observation()) {
+  if (!records.length) return;
+  const routes = new Map<string, Extract<DispatchCostBasis["task"], { kind: "route" }>>();
+  const costs = records.map(record => {
+    dispatchCostRecordAccess(actor, record);
+    const { task, hash } = record.source, key = requestFingerprint([task, hash]);
+    if (task.kind === "route" && !observed.sources.has(key)) routes.set(key, task);
+    return { key, record };
+  });
+  if (routes.size) {
+    const keys = [...routes.keys()];
+    const bases = await readDispatchRouteCostBases(tx, actor, [...routes.values()]);
+    for (const [index, basis] of bases.entries()) observed.sources.set(keys[index], basis);
   }
-  if (!isDeepStrictEqual(source, record.source)) throw new ConflictException("运输成本引用的原执行依据已变化，请核对原件");
+  const assets = new Set<string>(), lots = new Set<string>();
+  for (const { key, record } of costs) {
+    let source = observed.sources.get(key);
+    if (!source) {
+      source = await readDispatchCostBasis(tx, actor, services, record.source.task, record.source.hash);
+      observed.sources.set(key, source);
+    }
+    if (!isDeepStrictEqual(source, record.source)) throw new ConflictException("运输成本引用的原执行依据已变化，请核对原件");
+    for (const share of record.shares) {
+      if (share.kind === "asset" && !observed.assets.has(share.id)) assets.add(share.id);
+      if (share.kind === "lot" && !observed.lots.has(share.id)) lots.add(share.id);
+    }
+  }
   const subjects = services.foundation.coreFacts.preventiveSources(tx, actor.tenantId, actor.workspaceId);
-  const assetIds = [...new Set(record.shares.filter(row => row.kind === "asset" && !observed.assets.has(row.id)).map(row => row.id))];
-  if (assetIds.length) {
+  if (assets.size) {
     if (!actor.allowed("rental-core:asset:view") && !actor.allowed("rental-core:asset:manage")) throw new ForbiddenException("缺少原运输资产访问权");
-    const count = await tx.rentalAsset.count({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
-      id: { in: assetIds }, AND: [await subjects.assetWhere()] } });
-    if (count !== assetIds.length) throw new NotFoundException("原运输资产已超出当前范围");
-    assetIds.forEach(id => observed.assets.add(id));
+    const assetIds = [...assets], visible = await subjects.assetWhere();
+    for (let index = 0; index < assetIds.length; index += 500) {
+      const ids = assetIds.slice(index, index + 500);
+      const count = await tx.rentalAsset.count({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+        id: { in: ids }, AND: [visible] } });
+      if (count !== ids.length) throw new NotFoundException("原运输资产已超出当前范围");
+    }
   }
-  const lotIds = [...new Set(record.shares.filter(row => row.kind === "lot" && !observed.lots.has(row.id)).map(row => row.id))];
+  const lotIds = [...lots];
   for (let index = 0; index < lotIds.length; index += 100) {
-    const ids = lotIds.slice(index, index + 100), lots = await subjects.lots(ids);
-    if (lots.length !== ids.length) throw new NotFoundException("原运输经营批次范围不完整");
-    ids.forEach(id => observed.lots.add(id));
+    const ids = lotIds.slice(index, index + 100), found = await subjects.lots(ids);
+    if (found.length !== ids.length) throw new NotFoundException("原运输经营批次范围不完整");
   }
   actor.current();
+  assets.forEach(id => observed.assets.add(id));
+  lots.forEach(id => observed.lots.add(id));
 }
 export async function dispatchCostView(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, id: string): Promise<DispatchCostView> {
   const record = await readDispatchCost(tx, actor, id);
@@ -102,12 +129,13 @@ export async function dispatchCostView(tx: DispatchTx, actor: DispatchActor, ser
     SELECT id,revision,"recordedAt",body,digest FROM rental_dispatch_cost_events
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${id} ORDER BY revision DESC LIMIT 51`);
   const history = rows.slice(0, 50).map(row => decodeDispatchCostEvent(actor, row));
-  const observed = observation();
   if (!history.length || !isDeepStrictEqual(history[0].after, record)) throw dispatchCostInvalid();
+  const versions = [record];
   for (const [index, event] of history.entries()) {
     if (history[index + 1] && !isDeepStrictEqual(event.before, history[index + 1].after)) throw dispatchCostInvalid();
-    for (const value of event.before ? [event.before, event.after] : [event.after]) await verifyDispatchCostAccess(tx, actor, services, value, observed);
+    if (event.before) versions.push(event.before);
   }
+  await verifyDispatchCosts(tx, actor, services, versions);
   return { record, history, historyTruncated: rows.length > 50 };
 }
 export async function dispatchCostPage(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
@@ -122,8 +150,7 @@ export async function dispatchCostPage(tx: DispatchTx, actor: DispatchActor, ser
         : sql`AND body#>'{source,task}'=${JSON.stringify(input.task)}::jsonb` : empty}
     ORDER BY id LIMIT 51`);
   const records = rows.slice(0, 50).map(decodeDispatchCost);
-  const observed = observation();
-  for (const record of records) await verifyDispatchCostAccess(tx, actor, services, record, observed);
+  await verifyDispatchCosts(tx, actor, services, records);
   return { rows: records, nextAfter: rows.length > 50 ? records.at(-1)!.id : null };
 }
 export async function commandDispatchCost(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,

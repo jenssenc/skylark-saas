@@ -6,6 +6,11 @@ import { OrderMoney } from "./OrderDetailSummary";
 import { insuranceCaseActions, insuranceCaseBeneficiaries, insuranceCaseStates, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 export type InsuranceCasePayment = InsuranceClaimDetail["payments"][number];
+export function insuranceCaseObservationText(row: InsuranceClaimDetail["history"][number]) {
+  if (row.action === "unknown") return "原请求结果待核";
+  if (row.action === "observation") return row.state ? insuranceCaseStates[row.state] : "待核实";
+  return "—";
+}
 export function insuranceCaseTime(value?: string | null) {
   const parsed = insuranceTime.safeParse(value);
   if (!parsed.success) return undefined;
@@ -58,7 +63,7 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
       { key: "deductible", label: t("原免赔额"), value: policyMoney(value.policy?.deductible) },
       { key: "remaining", label: t("原保障剩余额度"), value: policyMoney(value.remainingLimit) },
       { key: "recipient", label: t("原接收方"), value: value.recipient ? value.recipient.name + " · " + value.recipient.id : t("待核实"), wide: true },
-      { key: "request", label: t("原保险申请号"), value: value.latestRequestId ?? t("待核实"), wide: true }
+      { key: "request", label: t("最新原申请"), value: value.latestRequestId ?? t("待核实"), wide: true }
     ]} />
     {orderCurrency && value.policy && orderCurrency !== value.policy.currency && <Alert type="warning"
       title={t("原保单与订单币种不同，请分别核对原金额及保障依据。")} />}
@@ -79,6 +84,7 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
         ]} />
     </RecordDisclosure>
     {value.decision && <RecordDisclosure title={t(insuranceCaseStates[value.decision.state])}>
+      <p>{t("原案件已记录的保险人结果")}</p>
       <RecordFacts items={[
         { key: "claim", label: t("保险人原案件号"), value: value.decision.externalClaimId, wide: true },
         { key: "requirement", label: t("原要求编号"), value: value.decision.requirementId ?? "—", wide: true },
@@ -105,17 +111,21 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
       { key: "review", label: t("状态"), value: t(value.reconciliation.reviewRequired ? "仍需原复核" : "按原结果查阅") },
       { key: "reasons", label: t("原依据"), value: value.reconciliation.reasons.map(t).join(" · ") || "—", wide: true }
     ]} /></RecordDisclosure>}
-    {!!value.history.length && <RecordDisclosure title={t("理赔原历史")}><Table dataSource={value.history} rowKey="revision" pagination={false}
+    {!!value.history.length && <RecordDisclosure title={t("理赔原历史")}>
+      <p>{t("历史结果保留原申请与观察时点。实付与追回仍须逐笔核实。")}</p>
+      <Table dataSource={value.history} rowKey="revision" pagination={false}
       scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordFacts items={[
         { key: "revision", label: t("理赔修订"), value: row.revision },
         { key: "action", label: t("动作"), value: t(row.action === "observation" ? "保险人原结果观察" : row.action === "unknown" ? "原请求结果待核" : insuranceCaseActions[row.action]) },
         { key: "request", label: t("原保险申请号"), value: row.requestId, wide: true },
+        { key: "state", label: t("该次保险人观察结果"), value: t(insuranceCaseObservationText(row)) },
         { key: "at", label: t("登记时间（UTC）"), value: insuranceCaseTime(row.recordedAt) ?? t("待核实") },
         { key: "reason", label: t("原依据"), value: row.reason ?? row.evidenceReference ?? "—", wide: true }
       ]} /> : undefined} columns={[
         { title: t("理赔修订"), dataIndex: "revision" },
         { title: t("动作"), render: (_, row) => t(row.action === "observation" ? "保险人原结果观察" : row.action === "unknown" ? "原请求结果待核" : insuranceCaseActions[row.action]) },
         { title: t("原保险申请号"), dataIndex: "requestId" },
+        { title: t("该次保险人观察结果"), render: (_, row) => t(insuranceCaseObservationText(row)) },
         { title: t("登记时间（UTC）"), render: (_, row) => insuranceCaseTime(row.recordedAt) ?? t("待核实") },
         { title: t("原依据"), render: (_, row) => row.reason ?? row.evidenceReference ?? "—" }
       ]} /></RecordDisclosure>}

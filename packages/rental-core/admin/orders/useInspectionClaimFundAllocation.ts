@@ -9,6 +9,7 @@ import { matchClaimOrderSources } from "./InsuranceClaimFundSources";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import type { useInspectionClaims } from "./useInspectionClaims";
+import { claimFundReturnSource } from "./claim-fund-return";
 
 type Reference = { operationId: string; expectedRevision: number; sourceVersion: string };
 type Receipt = InspectionClaimFundReceipt & { referenceCleanupPending?: true };
@@ -51,7 +52,8 @@ function matchesFunds(view: InspectionClaimsView, funds: InspectionClaimFundsVie
     return ref.kind === "customer_funding_event" && claimFundReference.safeParse(ref).success
       && line.currency === funds.currency && Number.isFinite(line.amount) && line.amount >= 0
       && events.some(event => event.id === ref.eventId && event.amount === line.amount && event.currency === line.currency
-        && event.instrument === line.instrument && Date.parse(event.occurredAt) === Date.parse(line.occurredAt))
+        // 同源投影沿原时刻原文核对，保留毫秒以下精度与冻结依据。
+        && event.instrument === line.instrument && event.occurredAt === line.occurredAt)
       && Array.isArray(line.allocations) && new Set(line.allocations.map(row => JSON.stringify([lossKey(row.source), row.purpose]))).size === line.allocations.length
       && line.allocations.every(row => allocation.losses.some(loss => lossKey(loss.source) === lossKey(row.source)
         && loss.inspectionRevision === row.inspectionRevision));
@@ -139,7 +141,7 @@ export function useInspectionClaimFundAllocation(operation: ReturnType<typeof us
     return permitted(true) && snapshot.current === original && !!allocation?.allocations.includes(line)
       && line.reference.kind === "customer_funding_event" && line.verified && !!allocation.losses.length
       && allocation.losses.every(loss => loss.currency === line.currency) && !allocation.gaps.includes("fund_links_unverified")
-      && (line.direction !== "recovery" && line.direction !== "refund" || !!line.original);
+      && (line.direction !== "recovery" && line.direction !== "refund" || !!claimFundReturnSource(line, allocation.allocations));
   };
   const execute = (submission?: { original: InspectionClaimFundsView; value: ClaimFundLink }) => perform(async current => {
     if (!storage || !locks || !key || saved.blocked) throw new Error(t("无法可靠保存原操作号，当前仅可查阅。"));

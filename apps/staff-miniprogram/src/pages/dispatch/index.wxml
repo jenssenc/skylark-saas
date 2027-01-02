@@ -110,7 +110,7 @@
     </block>
     <view id="task-editor" class="card" wx:if="{{editor.action && !pending && !blocked}}">
       <view class="subtitle">{{editor.title}}</view>
-      <view class="note" wx:if="{{!busy}}">当前内容尚未提交。离开页面会清除本次输入，已提交的操作按原号核对。</view>
+      <view class="note" wx:if="{{!busy}}">当前内容尚未提交，须联网核对原任务后确认登记。离开页面会清除本次输入，已提交的操作按原号核对。</view>
       <text wx:if="{{editor.orderId}}" selectable="true">原订单 {{editor.orderId}}</text>
       <block wx:if="{{editor.action === 'incident'}}">
         <picker range="{{editor.incidentChoices}}" value="{{incidentIndex}}" range-key="name" disabled="{{busy}}" bindchange="onKind">

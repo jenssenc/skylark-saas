@@ -61,6 +61,12 @@ function targetOf(item: InspectionClaimItem, bases: readonly AccountingRentBasis
   return candidates.size === 1 && originTargets.size <= 1 ? { kind: "lot", id: [...candidates][0] } : null;
 }
 
+function itemRecordedAt(item: InspectionClaimItem): string {
+  const times = [item.discoveredAt, item.reviewedAt, ...item.adjustments.map(row => row.adjustedAt),
+    ...item.responses.map(row => row.respondedAt)].filter((time): time is string => time !== null);
+  return times.reduce((latest, time) => insuranceCompareTime(time, latest) > 0 ? time : latest, item.discoveredAt);
+}
+
 function compensation(item: InspectionClaimItem, order: RentalOrder, bases: readonly AccountingRentBasis[],
   origins: ReadonlyMap<string, InsuranceAllocationOrigin>,
   book: Awaited<ReturnType<typeof inspectionClaimBook>>): AssetCompensation {
@@ -86,9 +92,7 @@ function compensation(item: InspectionClaimItem, order: RentalOrder, bases: read
     for (const [index, adjustment] of item.adjustments.entries()) changes.push({ key: "adjustment:" + (index + 1),
       amount: sumMoney([adjustment.toAmount, -adjustment.fromAmount]), occurredAt, recordedAt: adjustment.adjustedAt });
   }
-  const times = [item.discoveredAt, item.reviewedAt, ...item.adjustments.map(row => row.adjustedAt),
-    ...item.responses.map(row => row.respondedAt), ...(group?.history.map(row => row.recordedAt) ?? [])]
-    .filter((time): time is string => time !== null);
+  const times = [itemRecordedAt(item), ...(group?.history.map(row => row.recordedAt) ?? [])];
   const recordedAt = times.reduce<string | null>((latest, time) =>
     latest === null || insuranceCompareTime(time, latest) > 0 ? time : latest, null);
   const caseRevision = group?.revision ?? null;
@@ -141,11 +145,10 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
   }
   type Allocation = { amount: number; parts: AssetCompensationFund["allocations"]; recordedAt: string; gaps: string[] };
   const allocated = new Map<string, Map<string, Allocation>>(), conflicts = new Set<string>();
-  // 只有普通案件对整笔原款的明确排除能证明本案份额为零。另一案、单张保单或空分配都不能作此证明。
+  // 普通案件的完整原分款可证明同版已归案异常的零份额。另一案、单张保单或未知修订不能作此证明。
   const exclusions = new Map<string, { revision: number; recordedAt: string }>();
-  const exclusionKey = (eventId: string, caseId: string) => JSON.stringify([eventId, caseId]);
+  const exclusionKey = (eventId: string, caseId: string, key: string) => JSON.stringify([eventId, caseId, key]);
   const linkStates = new Map<string, { recordedAt: string; versions: string[] }>();
-  const rootStates = new Map<string, { recordedAt: string; versions: Set<string> }>();
   if (has(CLAIM_VERIFY)) {
     const subjects = await tx.$queryRaw<Array<{ caseId: string; insuranceId: string | null }>>(sql`
       SELECT DISTINCT "caseId","insuranceId"::text AS "insuranceId" FROM ${claimFundEvents} AS events
@@ -159,18 +162,9 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
       }
       const group = book.groups.get(subject.caseId);
       if (!group) throw invalid();
+      const registered = new Map(group.target.history.flatMap(event => event.source ? [[sourceKey(event.source), event] as const] : []));
+      const sourceChange = group.target.history.filter(event => event.action !== "close" && event.action !== "supplement").at(-1);
       const ledger = await readLinks(subject);
-      // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。
-      // 逐笔版本覆盖本原款及其收退，跨案守恒复用原读口核验。
-      for (const event of ledger.events) {
-        if (event.body.source.reference.kind !== "customer_funding_event") continue;
-        const previous = rootStates.get(event.rootKey);
-        const recordedAt = event.recordedAt;
-        const state = previous ?? { recordedAt, versions: new Set<string>() };
-        if (insuranceCompareTime(recordedAt, state.recordedAt) > 0) state.recordedAt = recordedAt;
-        state.versions.add(event.fingerprint);
-        rootStates.set(event.rootKey, state);
-      }
       for (const event of ledger.current.values()) {
         const { source, input } = event.body;
         if (source.reference.kind !== "customer_funding_event") continue;
@@ -185,9 +179,30 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
           if (current) conflicts.add(current.id);
           continue;
         }
-        if (subject.insuranceId === null && event.caseRevision === group.target.revision
-          && input.allocations.length === 0 && input.unrelatedAmount === current.amount && current.amount > 0)
-          exclusions.set(exclusionKey(current.id, subject.caseId), { revision: event.revision, recordedAt: event.recordedAt });
+        const revisions = new Map<string, number>();
+        const currentAllocations = input.allocations.every(part => {
+          const valid = book.bySource.get(sourceKey(part.source));
+          if (valid?.caseId !== subject.caseId || valid.revision !== part.inspectionRevision) return false;
+          revisions.set(part.source.inspectionId, part.inspectionRevision);
+          return true;
+        });
+        const caseBasis = group.target.history[event.caseRevision - 1];
+        if (subject.insuranceId === null && currentAllocations && current.amount > 0
+          && caseBasis?.revision === event.caseRevision && sourceChange && sourceChange.revision <= event.caseRevision
+          && insuranceCompareTime(caseBasis.recordedAt, event.recordedAt) <= 0) {
+          const unrelated = input.allocations.length === 0 && input.unrelatedAmount === current.amount;
+          const assigned = new Set(input.allocations.map(part => sourceKey(part.source)));
+          for (const item of group.items) {
+            const key = sourceKey(item), registration = registered.get(key);
+            // 已分给同一检查其他项的全款明确排除本项，原检查修订也须由分款原文见证。
+            // 结案或纯说明可沿用已核排除，后补成员、时点重核、重开及本项后来复核仍须重新核定。
+            if (assigned.has(key) || !registration || registration.revision > event.caseRevision
+              || insuranceCompareTime(registration.recordedAt, event.recordedAt) > 0
+              || insuranceCompareTime(itemRecordedAt(item), event.recordedAt) > 0
+              || !unrelated && revisions.get(item.inspectionId) !== item.revision) continue;
+            exclusions.set(exclusionKey(current.id, subject.caseId, key), { revision: event.revision, recordedAt: event.recordedAt });
+          }
+        }
         const rows = allocated.get(current.id) ?? new Map<string, Allocation>();
         for (const part of input.allocations) {
           const key = sourceKey(part.source), previous = rows.get(key);
@@ -205,15 +220,15 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
     }
   }
   for (const event of customer.events) {
-    // 抵扣自成原款，抵扣实退沿该抵扣；退余押仍归收押原件，不能合并这两条来源。
+    // 退款依赖其原分款，后到的另一笔退款不改写原抵扣或此前退款的依据。
+    // 跨案超占仍由原读口核验，抵扣实退只沿抵扣，退余押继续归原收押。
     const isRefund = event.instrument === "rental" && event.action === "refund"
       || event.instrument === "deposit" && event.action === "capture_refund";
-    const rootId = isRefund ? event.originalEventId : event.id;
-    const root = rootId && rootStates.get(hash(["customer_funding_event", projection.orderId, rootId]));
-    if (!root) continue;
+    const original = isRefund && event.originalEventId ? linkStates.get(event.originalEventId) : undefined;
+    if (!original) continue;
     const previous = linkStates.get(event.id);
-    linkStates.set(event.id, { recordedAt: previous && insuranceCompareTime(previous.recordedAt, root.recordedAt) > 0
-      ? previous.recordedAt : root.recordedAt, versions: [...new Set([...(previous?.versions ?? []), ...root.versions])] });
+    linkStates.set(event.id, { recordedAt: previous && insuranceCompareTime(previous.recordedAt, original.recordedAt) > 0
+      ? previous.recordedAt : original.recordedAt, versions: [...new Set([...(previous?.versions ?? []), ...original.versions])] });
   }
   // 原租金分配与损失分配共用一笔原款时，各自只消费有据份额，不能都认作整笔实收。
   const rent = new Map<string, number>();
@@ -242,10 +257,8 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
           && insuranceCompareTime(deposit.occurredAt, captured.occurredAt) <= 0))
         gaps.push("fund_original_capture_unverified");
     }
-    const exclusion = !part && item.caseId && !item.gaps.includes("compensation_fund_links_restricted")
-      ? exclusions.get(exclusionKey(event.id, item.caseId)) : undefined;
-    const excluded = exclusion && item.recordedAt && insuranceCompareTime(item.recordedAt, exclusion.recordedAt) <= 0
-      ? exclusion : undefined;
+    const excluded = !part && item.caseId && !item.gaps.includes("compensation_fund_links_restricted")
+      ? exclusions.get(exclusionKey(event.id, item.caseId, sourceKey(item.source))) : undefined;
     // 明确零裁定、免赔且无历史收费的异常不消费无关订单款。已有明确分款仍须保留核对。
     if (!part && !needsFundEvidence(item)) continue;
     // 已核租金份额完整消费原款时，余量已有原证；冲突或仍有未归属份额继续列待核。

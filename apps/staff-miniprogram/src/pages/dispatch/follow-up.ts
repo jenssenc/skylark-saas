@@ -110,7 +110,7 @@ export function presentFollowUp(value: TaskFollowUp, zone: string) {
           "型号 " + item.itemGroupId, "单件 " + (item.assetId ?? "—"), "本批数量 " + item.quantity].join("\n"))
       ])].join("\n"),
     claims: [...describe(value.claims), ...(value.claims.sourceVersion ? ["原案件来源版本 " + value.claims.sourceVersion] : []),
-      ...value.claims.references.flatMap(row => ["原检查 " + row.inspectionId + " · 异常序号 " + row.exceptionIndex,
+      ...value.claims.references.flatMap(row => ["原检查 " + row.inspectionId + " · 异常序号 " + (row.exceptionIndex + 1),
         "检查实际分配 " + row.allocationId + " · 本批数量 " + row.quantity,
         row.caseId ? "原案件 " + row.caseId + " · 修订 " + (row.caseRevision ?? "待核实") : "尚未关联案件",
         "案件状态 " + (row.caseState === "open" ? "处理中" : row.caseState === "closed" ? "已结案" : "待核实"),

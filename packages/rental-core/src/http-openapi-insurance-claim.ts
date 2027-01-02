@@ -9,7 +9,8 @@ import type { InsuranceClaimCustomerFunds, InsuranceClaimFundLine, InsuranceClai
   InsuranceClaimLossFunds, InsuranceClaimPartnerSources } from "./insurance-claim";
 import { PARTNER_SCHEMAS } from "./http-openapi-partner";
 
-const object = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
+const object = (fields: Record<string, SchemaObject>, optional: readonly string[] = []) =>
+  objectOf(fields, Object.keys(fields).filter(key => !optional.includes(key)), false);
 const text: SchemaObject = { type: "string", minLength: 1 };
 const reference = { ...text, maxLength: 191 }, reason = { ...text, maxLength: 1000 };
 const values = (...choices: string[]): SchemaObject => ({ type: "string", enum: choices });
@@ -168,7 +169,11 @@ export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
       quantity: positive, assessed: nullable(money), customerCharge: nullable(money), waiverReduction: nullable(money) })),
     policy: nullable(object({ policyNo: reference, policyVersion: reference, currency, sumInsured: money, deductible: money })),
     recipient: nullable(object({ id: reference, name: text })), materials: arrayOf(object({ ...material, source })),
-    allowed: arrayOf(action), gaps: arrayOf(text), canVerify: flag, canQuery: flag, latestRequestId: nullable(uuid),
+    allowed: arrayOf(action), gaps: arrayOf(text), canVerify: flag,
+    canQuery: { ...flag, description: "仅表示当前可查询最后一轮申请。新客户端按 queryableRequestIds 分别展示各轮入口，实际查询仍逐次核权。" },
+    latestRequestId: nullable(uuid),
+    queryableRequestIds: { ...arrayOf(uuid), uniqueItems: true,
+      description: "按当前原单读权、提交或核款权及每个原申请的绑定与查询许可返回。空数组表示当前无可查询原号；旧回复可缺省，不据此推断旧轮获权。调用时仍重新核权，不派发新报案。" },
     pending: nullable(object({ requestId: uuid, action, status: values("dispatching", "unknown") })),
     decision: nullable(object({ externalClaimId: reference, state, requirementId: nullable(reference), approved: nullable(money),
       reason, observedAt: time, decisions: arrayOf(object({ source, amount: money, decisionReference: reason })) })),
@@ -177,7 +182,7 @@ export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
     verified: nullable(object({ tenant: amount, order_customer: amount, repairer: amount })),
     reconciliation: nullable(objectOf({ assessed: amount, customerCharge: amount, verifiedTenantPayment: amount,
       reviewRequired: flag, reasons: arrayOf(text), sources: fundSources },
-    ["assessed", "customerCharge", "verifiedTenantPayment", "reviewRequired", "reasons"], false)) })
+    ["assessed", "customerCharge", "verifiedTenantPayment", "reviewRequired", "reasons"], false)) }, ["queryableRequestIds"])
 };
 
 const path = "/api/rental/v1/orders/{orderId}/insurance/{insuranceId}/claims/{caseId}";

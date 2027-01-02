@@ -71,39 +71,46 @@ export function matchesDispatchIntake(order: IntakeOrder & { inspections: Readon
 async function collectedItems(tx: Reader, tenantId: string, workspaceId: string, orderIds: string[], now: Date) {
   const orders = new Set(orderIds);
   const rows = await tx.$queryRaw<unknown[]>(sql`
-    SELECT s."orderId",d."locationId",h.body->>'occurredAt' AS "collectedAt",h.body#>'{command,goods}' AS goods,
-      (p.body#>'{preview,manifest}')->(s.stop-1)->'items' AS items,final.body->>'occurredAt' AS "intakeFrom",
-      (p.body#>>'{command,action}'='assign' AND p."locationId"=d."locationId" AND h."locationId"=d."locationId"
+    WITH requested AS MATERIALIZED (
+      SELECT s."tenantId",s."workspaceId",s."routeId",s."planRevision",s.stop,s."orderId",
+        d."locationId",d.revision,d.body->'stop' AS "currentStop"
+      FROM rental_dispatch_stops s JOIN rental_dispatch_routes d USING ("tenantId","workspaceId","routeId","planRevision")
+      WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s.direction='collection'
+        AND s."orderId" IN (SELECT jsonb_array_elements_text(${JSON.stringify([...orders])}::jsonb))
+        AND d."isCurrent" AND d.state IN ('en_route','in_review','returning','incident')
+    ), handovers AS MATERIALIZED (
+      -- 先按派单去重，同车多站只读一遍交接修订。途中换人换车不改变原站次序。
+      SELECT t."routeId",t."planRevision",t.revision,t."locationId",t."driverId",t.body,
+        row_number() OVER (PARTITION BY t."routeId",t."planRevision" ORDER BY t.revision) AS visit
+      FROM (SELECT DISTINCT "tenantId","workspaceId","routeId","planRevision",revision FROM requested) r
+      JOIN rental_dispatch_routes t USING ("tenantId","workspaceId","routeId","planRevision")
+      WHERE t.revision<=r.revision AND t.body#>>'{command,action}'='handover'
+    ), progress AS (
+      -- 与 dispatchWarehouseChecks 共用末站实际交接作为实收下界，逐站核序避免跳号与重号抵消。
+      SELECT "routeId","planRevision",count(*) AS visited,
+        (array_agg(body->>'occurredAt' ORDER BY revision DESC))[1] AS "intakeFrom",
+        bool_and((body#>'{command,stop}'=to_jsonb(visit) AND body->'stop'=to_jsonb(visit+1)
+          AND body#>>'{command,routeId}'="routeId" AND body#>'{command,expectedRevision}'=to_jsonb(revision-1)
+          AND body->>'occurredAt'=body#>>'{command,occurredAt}' AND body->>'operationId'=body#>>'{command,operationId}') IS TRUE) AS sequential
+      FROM handovers GROUP BY "routeId","planRevision"
+    )
+    SELECT s."orderId",s."locationId",h.body->>'occurredAt' AS "collectedAt",h.body#>'{command,goods}' AS goods,
+      (p.body#>'{preview,manifest}')->(s.stop-1)->'items' AS items,v."intakeFrom",
+      (p.body#>>'{command,action}'='assign' AND p."locationId"=s."locationId" AND h."locationId"=s."locationId"
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,kind}'='local'
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,orderId}'=s."orderId"
         AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,direction}'='collection'
         AND (p.body#>'{preview,manifest}')->(s.stop-1)->>'orderId'=s."orderId"
-        AND d.body->'stop'=to_jsonb(final.visited+1) AND final.visited>=s.stop
-        AND final.body->'stop'=d.body->'stop' AND final.body#>'{command,stop}'=to_jsonb(final.visited)
-        AND final.body#>>'{command,routeId}'=s."routeId" AND final.body#>'{command,expectedRevision}'=to_jsonb(final.revision-1)
-        AND final.body->>'occurredAt'=final.body#>>'{command,occurredAt}'
-        AND h.body->'stop'=to_jsonb(s.stop+1) AND h.body->>'recordedBy'=h."driverId"
-        AND h.body->>'operationId'=h.body#>>'{command,operationId}' AND h.body->>'occurredAt'=h.body#>>'{command,occurredAt}'
-        AND h.body#>'{command,expectedRevision}'=to_jsonb(h.revision-1) AND h.body#>>'{command,routeId}'=s."routeId"
+        AND v.sequential AND s."currentStop"=to_jsonb(v.visited+1) AND v.visited>=s.stop
+        AND h.body->>'recordedBy'=h."driverId"
         AND h.body#>'{command,confirmed}'='true'::jsonb AND nullif(h.body#>>'{command,reference}','') IS NOT NULL
         AND h.body->'originReceipts'=jsonb_build_array(h.body#>>'{command,reference}')) IS TRUE AS verified
-    FROM rental_dispatch_stops s JOIN rental_dispatch_routes d USING ("tenantId","workspaceId","routeId","planRevision")
+    FROM requested s
     JOIN rental_dispatch_routes p ON p."tenantId"=s."tenantId" AND p."workspaceId"=s."workspaceId"
       AND p."routeId"=s."routeId" AND p.revision=s."planRevision"
-    LEFT JOIN rental_dispatch_routes h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
-      AND h."routeId"=s."routeId" AND h."planRevision"=s."planRevision" AND h.revision<=d.revision
-      AND h.body#>>'{command,action}'='handover' AND h.body#>'{command,stop}'=to_jsonb(s.stop)
-    -- 与 dispatchWarehouseChecks 一致，实收下界取本次派单实际完成的末站交接。故障和接管不会重置它。
-    LEFT JOIN LATERAL (
-      SELECT t.revision,t.body,count(*) OVER () AS visited FROM rental_dispatch_routes t
-      WHERE t."tenantId"=d."tenantId" AND t."workspaceId"=d."workspaceId" AND t."routeId"=d."routeId"
-        AND t."planRevision"=d."planRevision" AND t.revision<=d.revision AND t.body#>>'{command,action}'='handover'
-      ORDER BY t.revision DESC LIMIT 1
-    ) final ON true
-    WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s.direction='collection'
-      AND s."orderId" IN (SELECT jsonb_array_elements_text(${JSON.stringify([...orders])}::jsonb))
-      AND d."isCurrent" AND d.state IN ('en_route','in_review','returning','incident')
-      AND (d.body->'stop'>to_jsonb(s.stop) OR h.revision IS NOT NULL OR jsonb_typeof(d.body->'stop') IS DISTINCT FROM 'number')
+    LEFT JOIN progress v ON v."routeId"=s."routeId" AND v."planRevision"=s."planRevision"
+    LEFT JOIN handovers h ON h."routeId"=s."routeId" AND h."planRevision"=s."planRevision" AND h.visit=s.stop
+    WHERE h.visit IS NOT NULL OR v.sequential IS FALSE OR s."currentStop" IS DISTINCT FROM to_jsonb(coalesce(v.visited,0)+1)
     LIMIT ${orders.size + 1}`);
   const result: CollectionItem[] = [];
   for (const row of rows) {

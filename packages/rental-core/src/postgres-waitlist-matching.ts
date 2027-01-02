@@ -102,7 +102,7 @@ export class WaitlistCleaningUnverified extends ServiceUnavailableException {
   constructor() { super("部分库存的清洁验收或实际恢复依据待核实"); }
 }
 
-type StockGap = "isolation" | "cleaning" | "preventive";
+type StockGap = "balance" | "isolation" | "cleaning" | "preventive";
 
 /** 清洁与养护均由原读口整批验收据。只有配货逐池诊断才拆开失败批，整单查货直接保留原拒绝。 */
 async function verifyStockPools(ids: string[], cause: StockGap, gaps: Map<string, StockGap>,
@@ -152,7 +152,8 @@ export async function readStockBalanceEvidence(tx: RentalCoreFactTransaction,
   const groups = [...new Set(ids)];
   type Balance = WaitlistHold & { tenantId: string; workspaceId: string; itemGroupId: string;
     onHandQuantity: number; maintenanceQuantity: number; verified: boolean; cleaningIds: string[]; traced: boolean; returnHeld: bigint };
-  const rows = await tx.$queryRaw<Balance[]>(sql`
+  type MissingBalance = { itemGroupId: string; onHandQuantity: null };
+  const rows = await tx.$queryRaw<(Balance | MissingBalance)[]>(sql`
     WITH pools AS (
       SELECT ${tenantId}::text AS "tenantId",${workspaceId}::text AS "workspaceId",${locationId}::text AS "locationId",
         unnest(ARRAY[${join(groups)}]::text[]) AS "itemGroupId"
@@ -238,14 +239,28 @@ export async function readStockBalanceEvidence(tx: RentalCoreFactTransaction,
     FROM pools q LEFT JOIN rental_stock_balances b USING ("tenantId","workspaceId","locationId","itemGroupId")
     LEFT JOIN held h ON h."itemGroupId"=q."itemGroupId"
     LEFT JOIN proofs p ON p."itemGroupId"=q."itemGroupId"
-    -- 从未建账的池沿原库存规则处理；有处置或释放却丢失余额的池必须留待核对。
-    WHERE b.id IS NOT NULL OR h."itemGroupId" IS NOT NULL OR p."itemGroupId" IS NOT NULL`);
+    -- 从未建账的池沿原规则处理。已有流水或仍在占用的数量池缺余额时，不能把在途份额解释成零库存。
+    WHERE b.id IS NOT NULL OR h."itemGroupId" IS NOT NULL OR p."itemGroupId" IS NOT NULL OR EXISTS (
+      SELECT 1 FROM rental_item_groups g
+      WHERE g.id=q."itemGroupId" AND g."tenantId"=q."tenantId" AND g."workspaceId"=q."workspaceId"
+        AND g."inventoryMode" IN ('quantity','consumable') AND (
+          EXISTS (SELECT 1 FROM rental_stock_ledger_entries l
+            WHERE l."tenantId"=q."tenantId" AND l."workspaceId"=q."workspaceId"
+              AND l."itemGroupId"=q."itemGroupId" AND l."locationId"=q."locationId")
+          OR EXISTS (SELECT 1 FROM rental_reservations r
+            WHERE r."tenantId"=q."tenantId" AND r."workspaceId"=q."workspaceId"
+              AND r."itemGroupId"=q."itemGroupId" AND r."locationId"=q."locationId" AND r.quantity>r."releasedQuantity"
+              AND (r.status IN ('confirmed','fulfilled') OR r.status='soft' AND (r."expiresAt" IS NULL OR r."expiresAt">=${postgresUtc(at)})))
+        )
+    )`);
+  const pools = new Map<string, Balance>();
   for (const row of rows) {
-    if (!row.verified) gaps.set(row.itemGroupId, "isolation");
+    if (row.onHandQuantity === null) gaps.set(row.itemGroupId, "balance");
+    else if (!row.verified) gaps.set(row.itemGroupId, "isolation");
     else if (!row.traced) gaps.set(row.itemGroupId, "cleaning");
+    else pools.set(row.itemGroupId, row);
   }
   const byPool = mode === "pools";
-  const pools = new Map(rows.map(row => [row.itemGroupId, row]));
   await verifyStockPools(groups.filter(id => !gaps.has(id)), "preventive", gaps, byPool, async batch => {
     const preventive = await preventivePoolHolds(tx, { tenantId, workspaceId }, locationId, batch, true);
     for (const [id, quantity] of preventive) {
@@ -253,8 +268,9 @@ export async function readStockBalanceEvidence(tx: RentalCoreFactTransaction,
       if (!pool || quantity + Number(pool.returnHeld) > pool.maintenanceQuantity) gaps.set(id, "preventive");
     }
   });
-  await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, rows.filter(row => !gaps.has(row.itemGroupId)), gaps, byPool);
-  const balances = rows.filter(row => !gaps.has(row.itemGroupId)).map(({ cleaningIds, traced, returnHeld, ...balance }) => balance);
+  const checked = [...pools.values()].filter(row => !gaps.has(row.itemGroupId));
+  await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, checked, gaps, byPool);
+  const balances = checked.filter(row => !gaps.has(row.itemGroupId)).map(({ cleaningIds, traced, returnHeld, ...balance }) => balance);
   return { balances, gaps };
 }
 
@@ -264,6 +280,7 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
   const { balances, gaps } = await readStockBalanceEvidence(tx, tenantId, workspaceId, locationId, ids, at, "order");
   if (gaps.size) {
     const reasons = new Set(gaps.values());
+    if (reasons.has("balance")) throw new ServiceUnavailableException("库存原余额缺失，请核对同一地点和型号的库存依据");
     if (reasons.has("isolation")) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
     if (reasons.has("cleaning")) throw new WaitlistCleaningUnverified();
     throw new ServiceUnavailableException("养护与归还的原隔离份额无法核对");

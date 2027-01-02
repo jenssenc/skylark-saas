@@ -65,7 +65,9 @@ export function AssetCompensationDetails({ rows, timeZone, periodBasis, period, 
       { key: "proof", label: t("原赔偿资金凭据"), value: fund.receipt?.id ?? pending },
       { key: "actual", label: t("发生时间"), value: at(fund.occurredAt) },
       { key: "posted", label: t("登记时间"), value: at(fund.recordedAt) },
-      ...(fund.linkRecordedAt ? [{ key: "link", label: t("分款登记时间"), value: at(fund.linkRecordedAt) }] : [])
+      { key: "linkRevision", label: t("分款修订"), value: fund.linkRevision ?? pending },
+      { key: "link", label: t("分款登记时间"), value: at(fund.linkRecordedAt) },
+      { key: "linkVersion", label: t("原分款版本"), value: fund.linkVersion ?? pending, wide: true }
     ]} />
     {fund.allocations.map(part => <RecordFacts key={JSON.stringify([part.revision, part.recordedAt, part.purpose])} items={[
       { key: "revision", label: t("修订"), value: part.revision },

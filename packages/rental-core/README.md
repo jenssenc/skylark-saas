@@ -117,6 +117,8 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 
 [跨案份额](src/postgres-insurance-claim-fund-links.ts)在同一原款锁内复核，超占时只允许有依据的减占更正，逐损失实得在更正前保持待核。旧版未提供原账版本时仅可查阅。[原号查询](clients/insurance-claims.ts)可复查本人的成功或拒绝收据，未知结果保留原号。
 
+向保险人查报案进展时，按[案件详情](src/insurance-claim-application.ts)返回的 `queryableRequestIds` 逐轮核对。空列表表示当前没有获准查询的申请。旧版仅提供 `canQuery` 时，该字段只适用于最后一轮。查询前和读取结果时均须核对原申请、商户绑定和当前许可。查询不会再次提交报案。
+
 [普通案件分款](src/inspection-claim-fund-links-application.ts)按原案件、检查修订及客户资金凭据登记。核款人能将同一笔实收或押金抵扣分配到多项损失，也能明确记录与该案无关的金额。原租金、费用、实收和退押保持不变。提交中断时经[原案件接口](clients/staff/inspection-claims.ts)按本人原操作号核对。
 
 升级前按[数据计划](src/data.ts)备份并核对原迁移。追加的[普通案件修订](prisma/migrations/20270102010000_rental_case_fund_links/migration.sql)与保单修订共用原款互斥和收据，不转换历史数据。开始登记普通分款后，旧版无法识别这些已占份额，禁止混用旧版核款写入。回退前须先停止写入并核对新增修订和收据，采用能识别两类修订的兼容版本。

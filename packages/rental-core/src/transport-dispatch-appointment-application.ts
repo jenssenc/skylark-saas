@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchClock } from "./postgres-dispatch-storage";
-import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { dispatchAppointmentOperationKey, readDispatchAppointments } from "./postgres-dispatch-appointments";
 import { dispatchOrders, localDispatchOrigin } from "./postgres-dispatch-source";
 import { dispatchCalendar } from "./postgres-dispatch-calendar";
 import { DISPATCH_MANAGE, DISPATCH_VIEW } from "./transport-dispatch";
@@ -21,7 +21,6 @@ type Runner = <T>(permission: string, work: (tx: DispatchTx, actor: DispatchActo
 type Stored = { actorId: string; audience: DispatchActor["audience"]; request: DispatchAppointmentPreparation | DispatchAppointmentConfirmation;
   receipt: Exclude<DispatchAppointmentReceipt, { status: "unknown" }>; plan?: OrderDeliveryAppointmentPlan;
   result?: { order: RentalOrder; change: RentalOrderChange } };
-const key = (actor: DispatchActor, operationId: string) => requestFingerprint([actor.workspaceId, actor.audience, actor.userId, operationId]);
 const actionOf = (phase: "prepare" | "apply") => phase === "prepare" ? DELIVERY_APPOINTMENT_PREPARE : DELIVERY_APPOINTMENT_APPLY;
 const parse = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> => {
   const value = schema.safeParse(input);
@@ -75,7 +74,8 @@ export class TransportDispatchAppointmentApplication {
   }
 
   private async stored(tx: DispatchTx, actor: DispatchActor, query: DispatchAppointmentOriginal) {
-    const row = await this.services.foundation.receipts.find(actor.tenantId, actionOf(query.phase), key(actor, query.operationId), tx);
+    const row = await this.services.foundation.receipts.find(actor.tenantId, actionOf(query.phase),
+      dispatchAppointmentOperationKey(actor, query.operationId), tx);
     if (row?.status !== "succeeded" || row.orderId !== null) return;
     return this.recover(tx, actor, query, row.response, row.requestHash);
   }
@@ -92,7 +92,10 @@ export class TransportDispatchAppointmentApplication {
     const quote = await primary.business.loadQuote(actor.tenantId, context, raw.quoteId, tx);
     const { order, changes, collectionFeeBasis } = await primary.core.assertOrderDeliveryAppointmentAvailable(actor.tenantId, input.orderId,
       input.expectedUpdatedAt, quote, tx, input.collectionAt);
-    const versions = (await readDispatchAppointments(tx, actor, [order.id])).get(order.id);
+    // 回收原分配已连同该单的改约链一起核对。无历史和缺少原收据必须分别保留。
+    const source = { kind: "local", orderId: order.id, direction: "collection", occurrenceId: null } as const;
+    const current = input.collectionAt === undefined ? undefined : (await dispatchOrders(tx, actor, [source])).get(order.id);
+    const versions = current ? current.appointments : (await readDispatchAppointments(tx, actor, [order.id])).get(order.id);
     if (versions === null) throw new ConflictException("原配送更正与已生效安排缺少完整收据，请先核对原操作");
     const previous = versions?.at(-1);
     if (changes.length) {
@@ -107,8 +110,6 @@ export class TransportDispatchAppointmentApplication {
     const collectionAt = resolved.collectionAt;
     let collectionSource: unknown;
     if (collectionAt !== undefined) {
-      const source = { kind: "local", orderId: order.id, direction: "collection", occurrenceId: null } as const;
-      const current = (await dispatchOrders(tx, actor, [source])).get(order.id);
       if (!current) throw new ConflictException("原分配和回收余量未能核实");
       const { origin } = localDispatchOrigin(actor, current, source, Date.parse(now));
       if (origin.gaps.length || !origin.items.length || origin.occurrences.length)
@@ -157,7 +158,7 @@ export class TransportDispatchAppointmentApplication {
     return this.run(DISPATCH_MANAGE, async (tx, actor) => {
       if (!actor.allowed("rental-os:order:operate")) throw new ForbiddenException("配送更正须有原订单办理权限");
       await this.visible(tx, actor, request.orderId);
-      const operationKey = key(actor, request.operationId);
+      const operationKey = dispatchAppointmentOperationKey(actor, request.operationId);
       const { result } = await this.services.foundation.idempotent.executeInTransaction<Stored>({ tenantId: actor.tenantId,
         action: actionOf(phase), key: operationKey, fallbackKey: operationKey, request,
         replay: response => this.recover(tx, actor, { ...request, phase }, response, requestFingerprint(request)),

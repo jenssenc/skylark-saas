@@ -80,7 +80,7 @@ export function InspectionClaimFunds({ operation, caseId }: { operation: ReturnT
         : "逐损失分款明细及原分款收据需案件核款权限。")} />}
     </>}
     {currentEdit && allocation && <ClaimFundEditor orderId={currentEdit.funds.orderId} caseId={caseId} identity="customer_funding_event"
-      line={currentEdit.line} prior={prior(currentEdit.line)} sourceVersion={allocation.sourceVersion}
+      line={currentEdit.line} lines={allocation.allocations} prior={prior(currentEdit.line)} sourceVersion={allocation.sourceVersion}
       linkRevision={allocation.links.revision} correctionRequired={allocation.links.correctionRequired} losses={allocation.losses}
       busy={work.busy} disabled={!work.canWrite || !work.canLink(currentEdit.funds, currentEdit.line)}
       assertCurrent={() => work.assertView(currentEdit.funds)} close={() => setEdit(undefined)} save={async value => {

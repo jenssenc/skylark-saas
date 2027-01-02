@@ -1,15 +1,13 @@
 /** 员工案件资金沿同次获权账源展示，原订单收退与逐损失归属分别核对。 */
 import type { InspectionClaimFundsView, InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { formatMoney } from "../../core/money";
-import { canEditClaimFund } from "./fund-editor";
+import { canEditClaimFund, claimFundDirectionText, claimFundInstruments as instruments } from "./fund-editor";
 
 const missing = "待核实";
-const instruments = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权", insurance: "保险赔款" };
 const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", capture_refund: "退还已抵扣押金", release: "释放", fail: "记录失败" };
 const receiptKinds = { online_payment: "原线上收款", online_refund: "原线上退款", offline_registration: "原线下登记",
   offline_disposition: "原线下处置" };
 const pendingKinds = { payment: "原收款请求", refund: "原退款请求", offline_registration: "原线下登记" };
-const directions = { payment: "付款", recovery: "追回", receipt: "收款", refund: "退款", capture: "抵扣" };
 const purposes = { same_loss: "本项损失赔偿", independent_cost: "独立费用" };
 const pendingStates: Record<string, string> = { pending: "待处理", processing: "处理中", unknown: "结果未知", accepted: "已受理",
   funding_pending: "退款资金入账待核", verified_pending_funding: "渠道已确认收款，内部待入账",
@@ -100,13 +98,12 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
     allocations: (allocation?.allocations ?? []).map(row => ({
       id: row.reference.kind === "customer_funding_event" ? row.reference.eventId : "",
       canEdit: canVerify && canEditClaimFund(value, row),
-      title: (instruments[row.instrument] ?? missing) + " · "
-        + (row.instrument === "deposit" && row.direction === "refund" ? "退还已抵扣押金" : directions[row.direction] ?? missing)
-        + " · " + money(row.amount),
+      title: (instruments[row.instrument] ?? missing) + " · " + claimFundDirectionText(row) + " · " + money(row.amount),
       facts: ["原资金事件 " + (row.reference.kind === "customer_funding_event" ? row.reference.eventId : missing),
         "原资金版本 " + row.reference.version, "发生时刻 " + at(row.occurredAt),
         "原款核验 " + (row.verified ? "已核实" : missing),
         "对应原资金事件 " + (row.original?.kind === "customer_funding_event" ? row.original.eventId : "未提供"),
+        ...(row.original ? ["对应原款版本 " + row.original.version] : []),
         "本原款未分配金额 " + money(row.unassignedAmount), "明确与本案无关金额 " + money(row.unrelatedAmount)].join("\n"),
       gaps: reasons(row.gaps),
       emptyAllocationText: row.verified === true && Number.isFinite(row.amount) && row.amount >= 0

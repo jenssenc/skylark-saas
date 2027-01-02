@@ -224,8 +224,12 @@ export interface InsuranceClaimDetail {
   policy: Pick<z.infer<typeof insurancePolicy>, "policyNo" | "policyVersion" | "sumInsured" | "deductible" | "currency"> | null;
   recipient: { id: string; name: string } | null;
   materials: Array<z.infer<typeof material> & { source: z.infer<typeof claimOrigin> }>;
-  allowed: ClaimSubmission["action"][]; gaps: string[]; canVerify: boolean; canQuery: boolean;
+  allowed: ClaimSubmission["action"][]; gaps: string[]; canVerify: boolean;
+  /** 兼容仅能查询最后一轮的客户端。只反映 latestRequestId 的当前查询许可。 */
+  canQuery: boolean;
   latestRequestId: string | null;
+  /** 当前原单、主体及各申请绑定下可向保险人查询的原号。空数组为无许可，旧回复缺省不授予旧轮查询权。 */
+  queryableRequestIds?: string[];
   pending: { requestId: string; action: ClaimSubmission["action"]; status: "dispatching" | "unknown" } | null;
   decision: { externalClaimId: string; state: ClaimProviderEvidence["state"]; requirementId: string | null;
     approved: number | null; reason: string; observedAt: string; decisions: ClaimProviderEvidence["decisions"] } | null;

@@ -155,6 +155,7 @@
     <view wx:if="{{fundEdit}}" class="claim-fund-editor">
       <view class="notice">本次只登记已发生原款的合同用途。收款、退款、押金和客户责任继续沿各自原单办理。</view>
       <text class="small mt-12" selectable="true">{{fundEdit.facts}}</text>
+      <text wx:if="{{fundEdit.returnFacts}}" class="small mt-12" selectable="true">{{fundEdit.returnFacts}}</text>
       <view wx:if="{{funds.correctionRequired}}" class="notice notice--warning mt-12">仅能更正已有分款以核减超占，不能增加其他损失的净占用。请同时核对原收款和对应退款。</view>
       <text wx:if="{{fundEdit.previous}}" class="small mt-12" selectable="true">{{fundEdit.previous}}</text>
       <view wx:if="{{fundEdit.changed}}" class="notice notice--warning mt-12">原资金或损失修订已变化，上次份额仅供对照。请按当前原件重新明确本次份额。</view>
@@ -162,9 +163,11 @@
         <view class="subtitle">{{item.label}}</view>
         <text class="small mt-8" selectable="true">{{item.facts}}</text>
         <label for="claim-fund-same-{{index}}">本项损失赔偿 · {{fundEdit.currency}}</label>
+        <view wx:if="{{!item.sameLossAllowed}}" class="notice notice--warning mt-8">对应原款未核此项用途，仅可清空或填零以清除旧份额。</view>
         <input id="claim-fund-same-{{index}}" class="choice" type="digit" value="{{item.same_loss}}" maxlength="13"
           placeholder="本次登记的原款份额，可留空" data-id="{{item.id}}" data-name="same_loss" bindinput="fundField" disabled="{{busy || fundPending}}" />
         <label for="claim-fund-cost-{{index}}">独立费用 · {{fundEdit.currency}}</label>
+        <view wx:if="{{!item.independentCostAllowed}}" class="notice notice--warning mt-8">对应原款未核此项用途，仅可清空或填零以清除旧份额。</view>
         <view class="muted small mt-8">独立费用须有原裁定、费用和明确合同依据。</view>
         <input id="claim-fund-cost-{{index}}" class="choice" type="digit" value="{{item.independent_cost}}" maxlength="13"
           placeholder="有原合同依据时填写，可留空" data-id="{{item.id}}" data-name="independent_cost" bindinput="fundField" disabled="{{busy || fundPending}}" />

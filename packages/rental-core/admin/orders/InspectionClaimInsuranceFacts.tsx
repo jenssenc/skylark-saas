@@ -1,10 +1,71 @@
 /** 冻结报价与已签发保单分别展示原版本。金额缺失待核，原条款始终作为文本显示。 */
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import { Alert, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { formatRentalMoney } from "@rental-os/rental-core";
-import type { InsuranceOffer, InsurancePolicy, InsuranceProduct } from "@rental-os/rental-core/clients/staff";
+import type { InsuranceOffer, InsurancePolicy, InsuranceProduct, InsuranceSourceReview, RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
 import { insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { useInsuranceText } from "./inspection-claim-insurance-messages";
+import { detailResourceLabels, detailStatusLabels } from "./orderDetailPresentation";
+import { insuranceSourceReviewFor } from "./useInspectionClaimInsurance";
+import { insuranceSourceDifferences, insuranceSourceGaps, useInsuranceText } from "./inspection-claim-insurance-messages";
+
+const sourceStates: Record<string, string> = { ...detailStatusLabels, ...detailResourceLabels };
+
+export function InsuranceSourceReviewFacts({ value }: { value: RentalInsuranceView }) {
+  const { t } = useInsuranceText(), { locale } = useLocale(), { compact, toggle } = useCompactList();
+  if (value.sourceReview === undefined)
+    return <Alert type="info" title={t("本记录未提供来源对照明细，原依据是否变化待核。")} />;
+  const review = insuranceSourceReviewFor(value);
+  if (!review) return <Alert type="warning" title={t("原保障与当前订单的对照依据待核，请重读原件。")} />;
+  const at = (time: string) => insuranceCaseTime(time) ?? t("待核实");
+  const quantity = (n: number | null | undefined) => n != null && Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString(locale) : t("待核实");
+  const subject = (item: InsuranceSourceReview["subjectChanges"][number]["original"], state: InsuranceSourceReview["subjectChanges"][number]["originalState"]) => item
+    ? <RecordFacts items={[
+      { key: "line", label: t("原订单行"), value: item.orderLineId, wide: true },
+      { key: "allocation", label: t("原分配"), value: item.allocationId ?? "—", wide: true },
+      { key: "model", label: t("型号"), value: item.itemGroupId, wide: true },
+      { key: "asset", label: t("原资产"), value: item.assetId ?? "—", wide: true },
+      { key: "quantity", label: t("标的数量"), value: quantity(item.quantity) },
+      { key: "active", label: t("仍有效份额"), value: quantity(state?.activeQuantity) },
+      { key: "status", label: t("原件状态"), value: t(state ? sourceStates[state.status] ?? "待核实" : "待核实") }
+    ]} /> : <span>{t("该版未列此标的")}</span>;
+  return <RecordDetailStack>
+    {review.status === "unavailable" ? <Alert type="warning" title={t("原订单对照未能完整核实，请核对缺证项。")} />
+      : review.originalSourceVersion !== review.currentSourceVersion && <Alert type="warning" title={t({
+        policy: "已核实原保单依据与当前订单存在变化，保障仍按原保单查阅。",
+        request: "已核实原申请依据与当前订单存在变化，原结果继续按原申请核对。",
+        draft: "已核实原草稿依据与当前订单存在变化，请重新核对本次草稿。"
+      }[review.basis])} />}
+    <RecordDisclosure title={t("原保障与当前订单依据")}><RecordDetailStack>
+      <p>{t("对照仅适用于所列原依据，保障、批改结果及收退沿原保单和原回执核对。")}</p>
+      <RecordFacts items={[
+        { key: "basis", label: t("原对照依据"), value: t({ policy: "已签发保单依据", request: "原申请依据", draft: "原冻结草稿依据" }[review.basis]) },
+        { key: "status", label: t("来源对照状态"), value: t(review.status === "compared" ? "原对照证据完整" : "原对照缺证待核") },
+        { key: "request", label: t("原保险申请号"), value: review.requestId ?? "—", wide: true },
+        { key: "original", label: t("原订单来源摘要"), value: review.originalSourceVersion, wide: true },
+        { key: "current", label: t("当前订单来源摘要"), value: review.currentSourceVersion ?? t("待核实"), wide: true },
+        { key: "before", label: t("原依据租期（UTC）"), value: at(review.rentalPeriod.original.startAt) + " → " + at(review.rentalPeriod.original.endAt), wide: true },
+        { key: "after", label: t("当前订单租期（UTC）"), value: review.rentalPeriod.current
+          ? at(review.rentalPeriod.current.startAt) + " → " + at(review.rentalPeriod.current.endAt) : t("待核实"), wide: true },
+        { key: "differences", label: t("已提供的变化项"), value: review.differences.length
+          ? review.differences.map(code => t(insuranceSourceDifferences[code] ?? "待核实")).join(" · ")
+          : t(review.status === "unavailable" ? "对照缺证，尚不能核实是否存在变化。" : "原对照未列差异"), wide: true }
+      ]} />
+      {!!review.gaps.length && <Alert type="warning" title={review.gaps.map(code => t(insuranceSourceGaps[code] ?? "待核实")).join(" · ")} />}
+      {!!review.subjectChanges.length && <ListSection title={t("原标的与当前份额变化")} extra={toggle}>
+        <Table dataSource={review.subjectChanges} pagination={false} scroll={{ x: "max-content" }}
+          rowKey={row => JSON.stringify([row.original?.kind, row.original?.orderLineId, row.original?.allocationId,
+            row.current?.kind, row.current?.orderLineId, row.current?.allocationId])}
+          compactRow={compact ? row => <RecordFacts items={[
+            { key: "original", label: t("原依据标的"), value: subject(row.original, row.originalState), wide: true },
+            { key: "current", label: t("当前订单标的"), value: subject(row.current, row.currentState), wide: true }
+          ]} /> : undefined} columns={[
+            { title: t("原依据标的"), render: (_, row) => subject(row.original, row.originalState) },
+            { title: t("当前订单标的"), render: (_, row) => subject(row.current, row.currentState) }
+          ]} />
+      </ListSection>}
+    </RecordDetailStack></RecordDisclosure>
+  </RecordDetailStack>;
+}
 
 export function InsuranceProductFacts({ product }: { product: InsuranceProduct }) {
   const { t } = useInsuranceText();

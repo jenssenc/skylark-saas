@@ -19,6 +19,7 @@ import { receiveRentalInsuranceCallback } from "./rental-insurance-callback";
 import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
 import { assertInsuranceOffer, assertInsurancePlan, insuranceCompareTime, insuranceSameRelated, insuranceSubjects } from "./rental-insurance-policy";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
+import { insuranceSourceReview, insuranceSourceSubjectsAvailable } from "./rental-insurance-source-review";
 import { appendInsuranceEvent, insuranceAction, insuranceInconsistent, insuranceKey,
   insurancePreparedDraft, insuranceQuoteBasis, insuranceQuoteReservation, readRentalInsurance, recordInsuranceObservation, type InsuranceRecord } from "./postgres-rental-insurance";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -115,7 +116,7 @@ export class RentalInsuranceApplication {
     return this.run(orderId, "read", undefined, async (tx, actor) => {
       const record = await readRentalInsurance(tx, actor, insuranceId);
       if (!record) throw absent();
-      return this.view(record, await this.currentVersion(tx, actor));
+      return this.view(record, await this.currentSource(tx, actor));
     });
   }
 
@@ -125,33 +126,37 @@ export class RentalInsuranceApplication {
       const rows = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_insurance_records WHERE
         "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "orderId"=${orderId}
         ${after ? sql`AND id>${after}::uuid` : sql``} ORDER BY id LIMIT 51`);
-      const version = await this.currentVersion(tx, actor), records: RentalInsuranceView[] = [];
+      const source = await this.currentSource(tx, actor), records: RentalInsuranceView[] = [];
       for (const row of rows.slice(0, 50)) {
         const record = await readRentalInsurance(tx, actor, row.id);
         if (!record) throw insuranceInconsistent();
-        records.push(this.view(record, version));
+        records.push(this.view(record, source));
       }
       return { orderId, records, nextAfter: rows.length > 50 ? rows[49].id : null };
     });
   }
 
-  private async currentVersion(tx: Tx, actor: Actor) {
-    try { return (await readInsuranceOrderSource(tx, actor)).sourceVersion; }
+  private async currentSource(tx: Tx, actor: Actor) {
+    try { return await readInsuranceOrderSource(tx, actor); }
     catch (error) {
       if (!(error instanceof ConflictException) && !(error instanceof z.ZodError)) throw error;
       return null;
     }
   }
 
-  private view(record: InsuranceRecord, sourceVersion: string | null): RentalInsuranceView {
-    const accepted = record.requests.filter(request => request.observation?.outcome === "accepted").at(-1);
-    const coveredVersion = record.policy ? accepted?.dispatch.source.sourceVersion : record.sourceVersion;
+  private view(record: InsuranceRecord, source: InsuranceOrderSource | null): RentalInsuranceView {
+    const sourceReview = insuranceSourceReview(record, source);
+    const sourceVersion = source?.sourceVersion ?? null;
     return { orderId: record.orderId, insuranceId: record.id, revision: record.revision, sourceVersion,
       state: record.state === "insured" && record.policy
         && insuranceCompareTime(record.policy.coverageTo, new Date().toISOString()) <= 0 ? "expired" : record.state,
       policy: record.policy, draft: record.draft && { plan: record.draft.plan, offer: record.draft.offer, version: record.draft.version },
       requests: record.requests.map(({ dispatch: _dispatch, ...request }) => request),
-      sourceChanged: sourceVersion === null || coveredVersion !== sourceVersion };
+      sourceChanged: sourceReview?.status !== "compared" || sourceReview.originalSourceVersion !== sourceVersion,
+      ...(record.draft && { draftSourceChanged: sourceVersion === null || record.draft.source.sourceVersion !== sourceVersion
+        || record.draft.plan.action !== "cancel" && (!source || !insuranceSourceSubjectsAvailable(source)
+          || !insuranceSourceSubjectsAvailable(record.draft.source)) }),
+      sourceReview };
   }
 
   private relatedPolicyPeriods(record: InsuranceRecord, plan: InsurancePlan): NonNullable<InsuranceRelated["policyPeriods"]> {
@@ -257,6 +262,8 @@ export class RentalInsuranceApplication {
     if (command.expectedRevision !== (record?.revision ?? 0) || pending(record)) return "原申请修订已变化或仍待保险人核验，请查原号";
     const source = await readInsuranceOrderSource(tx, actor);
     if (source.sourceVersion !== command.sourceVersion) return "原订单、标的或事故资料已变化，请重新核对";
+    if (command.plan.action !== "cancel" && !insuranceSourceSubjectsAvailable(source))
+      return "当前投保标的、状态或有效份额缺少可核依据，请核对原单";
     if (command.plan.action === "apply" && record?.requests.length) return "本申请已有投保原号，后续沿原保单办理";
     if (command.plan.action !== "apply" && (!record?.policy || record.state !== "insured")) return "原保单尚无可办理批改或退保的承保证据";
     const available = await this.available(tx, actor, record?.requests[0]?.binding);
@@ -478,6 +485,8 @@ export class RentalInsuranceApplication {
             const source = await readInsuranceOrderSource(tx, actor);
             if (source.sourceVersion !== command.sourceVersion || draft.source.sourceVersion !== source.sourceVersion)
               return reject("确认后原订单或标的已变化，请重新准备");
+            if (draft.plan.action !== "cancel" && (!insuranceSourceSubjectsAvailable(source) || !insuranceSourceSubjectsAvailable(draft.source)))
+              return reject("原冻结报价或当前投保标的、状态及有效份额缺少可核依据");
             if (!insuranceSameRelated(await this.related(tx, actor, insuranceId, draft.plan, source, record.policy), draft.related))
               return reject("确认后原关联保障已变化，请重新准备");
             const available = await this.available(tx, actor, draft.binding);
@@ -517,6 +526,8 @@ export class RentalInsuranceApplication {
       const source = await readInsuranceOrderSource(tx, actor), available = await this.available(tx, actor, request.binding);
       if (source.sourceVersion !== request.source.sourceVersion || available.status !== "available")
         throw new ConflictException("派发前原投保对象或配置已变化，请核对原申请");
+      if (request.plan.action !== "cancel" && (!insuranceSourceSubjectsAvailable(source) || !insuranceSourceSubjectsAvailable(request.source)))
+        throw new ConflictException("原申请已登记，但投保标的、状态或有效份额仍待核，请保留原号");
       if (!insuranceSameRelated(await this.related(tx, actor, insuranceId, request.plan, source, request.priorPolicy), request.related))
         throw new ConflictException("派发前原关联保障已变化，请核对原申请");
       // 提交意图与本次派发之间会释放订单锁。再次等待后不能把过期报价或已过的拟生效时点外发。

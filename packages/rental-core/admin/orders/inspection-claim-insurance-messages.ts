@@ -1,12 +1,52 @@
 import { translateAdminText, useLocale, type AdminMessages } from "@rental-os/platform-admin/locale";
-import type { InsurancePlan, RentalInsuranceView, InsuranceRequest } from "@rental-os/rental-core/clients/staff";
+import type { InsurancePlan, InsuranceSourceReview, RentalInsuranceView, InsuranceRequest } from "@rental-os/rental-core/clients/staff";
 
 export const insuranceStates: Record<RentalInsuranceView["state"], string> = { not_applied: "尚未提交保险申请", submitted: "保险申请已提交",
   insured: "原保单已承保", rejected: "保险人已拒绝", cancelling: "退保处理中", cancelled: "原保单已退保", expired: "原保单已到期" };
 export const insuranceActions: Record<InsurancePlan["action"], string> = { apply: "申请投保", amend: "申请批改", cancel: "申请退保" };
 export const insuranceRequests: Record<InsuranceRequest["status"], string> = { prepared: "原申请已准备", dispatching: "原申请已提交待回执",
   unknown: "原申请结果未知", observed: "已核到保险人原回执" };
+export const insuranceSourceDifferences: Record<InsuranceSourceReview["differences"][number], string> = {
+  rental_period: "订单租期变化", subjects: "标的或份额变化", subject_state: "标的履约状态变化", active_quantity: "仍有效份额变化",
+  customer: "订单客户依据变化", locations: "订单地点依据变化", order_status: "订单状态变化", currency: "订单币种变化",
+  category: "订单品类变化", incidents: "事故依据变化", other: "其他订单来源依据变化"
+};
+export const insuranceSourceGaps: Record<InsuranceSourceReview["gaps"][number], string> = {
+  current_source_unavailable: "当前订单来源待核", original_subjects_ambiguous: "原标的映射待核", current_subjects_ambiguous: "当前标的映射待核",
+  original_subject_state_unavailable: "原标的履约状态待核", current_subject_state_unavailable: "当前标的履约状态待核",
+  original_active_quantity_unavailable: "原仍有效份额待核", current_active_quantity_unavailable: "当前仍有效份额待核"
+};
 const messages: AdminMessages = {
+  "本记录未提供来源对照明细，原依据是否变化待核。": "This record provides no source comparison details. Whether the original evidence changed remains unverified.",
+  "已核实原保单依据与当前订单存在变化，保障仍按原保单查阅。": "Changes between the original policy evidence and the current order are verified. Review coverage against the original policy.",
+  "已核实原申请依据与当前订单存在变化，原结果继续按原申请核对。": "Changes between the original request evidence and the current order are verified. Check the original result through that request.",
+  "已核实原草稿依据与当前订单存在变化，请重新核对本次草稿。": "Changes between the original draft evidence and the current order are verified. Recheck this draft.",
+  "本次草稿尚未通过订单来源核对，请重新准备。原申请未知时继续查原号。": "This draft has not passed the order-source check. Prepare it again. An unknown original request requires checking its original ID.",
+  "对照仅适用于所列原依据，保障、批改结果及收退沿原保单和原回执核对。": "This comparison applies to the listed original evidence. Check coverage, amendment results, collections and refunds against the original policy and responses.",
+  "来源对照状态": "Source comparison status", "原对照证据完整": "Comparison evidence complete", "原对照缺证待核": "Comparison evidence incomplete",
+  "对照缺证，尚不能核实是否存在变化。": "Incomplete comparison evidence leaves changes unverified.",
+  "原订单依据已变化，已签发保单仍按原版本查阅。": "The order evidence changed. Review the issued policy using its original version.",
+  "本次冻结报价的订单依据已变化，请重新准备；原申请未知时继续查原号。": "The order evidence for this frozen offer changed. Prepare it again. If the original request outcome is unknown, keep checking its original ID.",
+  "旧版未单列草稿依据核对，提交前沿原订单和冻结报价重新核验。": "The older response does not provide a separate draft-source check. The original order and frozen offer are rechecked before submission.",
+  "原保障与当前订单的对照依据待核，请重读原件。": "The original coverage and current order comparison needs verification. Read the original records again.",
+  "原保障与当前订单依据": "Original coverage and current order evidence",
+  "对照列出订单依据变化，保障、批改结果及收退仍沿原保单和原回执核对。": "The comparison lists changes in order evidence. Check coverage, amendment results, collections and refunds against the original policy and responses.",
+  "原对照依据": "Original comparison basis", "已签发保单依据": "Issued policy evidence", "原申请依据": "Original request evidence",
+  "原冻结草稿依据": "Original frozen draft evidence", "原订单来源摘要": "Original order source digest", "当前订单来源摘要": "Current order source digest",
+  "原依据租期（UTC）": "Rental interval in the original evidence (UTC)", "当前订单租期（UTC）": "Current order rental interval (UTC)",
+  "已提供的变化项": "Reported changes", "原对照未列差异": "No differences were listed in the original comparison",
+  "原订单对照未能完整核实，请核对缺证项。": "The order comparison is incomplete. Check its evidence gaps.",
+  "原标的与当前份额变化": "Original subjects and current share changes", "原依据标的": "Subjects in the original evidence",
+  "当前订单标的": "Current order subjects", "标的数量": "Subject quantity", "仍有效份额": "Active quantity", "原件状态": "Original record status",
+  "该版未列此标的": "This version does not list this subject",
+  "订单租期变化": "Order rental interval changed", "标的或份额变化": "Subjects or quantities changed",
+  "标的履约状态变化": "Subject fulfillment status changed", "仍有效份额变化": "Active quantity changed",
+  "订单客户依据变化": "Order customer evidence changed", "订单地点依据变化": "Order location evidence changed", "订单状态变化": "Order status changed",
+  "订单币种变化": "Order currency changed", "订单品类变化": "Order category changed", "事故依据变化": "Incident evidence changed",
+  "其他订单来源依据变化": "Other order source evidence changed", "当前订单来源待核": "Current order source needs verification",
+  "原标的映射待核": "Original subject mapping needs verification", "当前标的映射待核": "Current subject mapping needs verification",
+  "原标的履约状态待核": "Original subject fulfillment status needs verification", "当前标的履约状态待核": "Current subject fulfillment status needs verification",
+  "原仍有效份额待核": "Original active quantity needs verification", "当前仍有效份额待核": "Current active quantity needs verification",
   "原询价查询只读取同一操作，不重新询价。": "The quote query reads the same original operation without requesting another quote.",
   "查询原询价结果": "Query original quote result",
   "保险原件与办理": "Insurance records and actions", "读取本单保险": "Read insurance for this order", "查看保险原件": "View original insurance",

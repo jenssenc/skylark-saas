@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { assetProfileId, insuranceCompareTime, insuranceTime, type RentalOrder } from "@rental-os/rental-core";
 import { createRentalStaffInsuranceApi, type InsuranceCatalog, type InsuranceOperationReceipt, type InsurancePrepare,
-  type InsuranceSubmit, type RentalInsuranceList, type RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
+  type InsuranceSourceReview, type InsuranceSubmit, type RentalInsuranceList, type RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { useInsuranceText } from "./inspection-claim-insurance-messages";
 
@@ -22,10 +22,36 @@ function parseReference(value: unknown): Reference | null {
 function validView(value: RentalInsuranceView, orderId: string) {
   return value?.orderId === orderId && uuid(value.insuranceId) && Number.isSafeInteger(value.revision) && value.revision > 0
     && ["not_applied", "submitted", "insured", "rejected", "cancelling", "cancelled", "expired"].includes(value.state)
+    && typeof value.sourceChanged === "boolean" && (value.draftSourceChanged === undefined || typeof value.draftSourceChanged === "boolean")
     && (value.sourceVersion === null || insuranceDigest(value.sourceVersion)) && Array.isArray(value.requests)
     && new Set(value.requests.map(row => row.id)).size === value.requests.length
     && value.requests.every(row => uuid(row.id) && insuranceDigest(row.requestHash) && insuranceDigest(row.offerVersion)
       && ["apply", "amend", "cancel"].includes(row.action) && ["prepared", "dispatching", "unknown", "observed"].includes(row.status));
+}
+
+/** 只绑定展示的原对照对象，草稿办理仍使用独立来源许可及提交前复读。 */
+export function insuranceSourceReviewFor(value: RentalInsuranceView): InsuranceSourceReview | undefined {
+  const review = value.sourceReview;
+  if (!review || !["compared", "unavailable"].includes(review.status) || !["policy", "request", "draft"].includes(review.basis)
+    || !insuranceDigest(review.originalSourceVersion) || review.currentSourceVersion !== value.sourceVersion
+    || !Array.isArray(review.differences) || !Array.isArray(review.subjectChanges) || !Array.isArray(review.gaps)
+    || !insuranceTime.safeParse(review.rentalPeriod?.original?.startAt).success
+    || !insuranceTime.safeParse(review.rentalPeriod?.original?.endAt).success
+    || review.rentalPeriod.current !== null && (!insuranceTime.safeParse(review.rentalPeriod.current?.startAt).success
+      || !insuranceTime.safeParse(review.rentalPeriod.current?.endAt).success)
+    || review.status === "compared" && (review.currentSourceVersion === null || review.rentalPeriod.current === null || review.gaps.length > 0))
+    return undefined;
+  if (review.basis === "draft") {
+    return !value.policy && review.requestId === null && review.originalSourceVersion === value.draft?.offer.sourceVersion ? review : undefined;
+  }
+  const request = value.requests.find(row => row.id === review.requestId);
+  if (!request || review.originalSourceVersion !== request.offer.sourceVersion) return undefined;
+  if (review.basis === "request") return !value.policy && !value.draft ? review : undefined;
+  const policy = value.policy, observed = request.observation;
+  if (!policy || observed?.outcome !== "accepted" || !observed.policy || policy.policyNo !== observed.policy.policyNo
+    || policy.policyVersion !== observed.policy.policyVersion || policy.sequence !== observed.policy.sequence
+    || policy.externalApplicationId !== observed.policy.externalApplicationId) return undefined;
+  return review;
 }
 
 export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) {
@@ -34,6 +60,7 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
   const [source, setSource] = useState<InsuranceEditorSource>(), [receipt, setReceipt] = useState<InsuranceReceipt>();
   const [problem, setProblem] = useState(""), [busy, setBusy] = useState(false), [, redraw] = useState(0);
   const active = useRef(false), generation = useRef(0), running = useRef<object | undefined>(undefined);
+  const knownRevisions = useRef(new Map<string, number>());
   const snapshot = useRef(view), editorSource = useRef(source); snapshot.current = view; editorSource.current = source;
   const owner = rentalOrderSessionScope(context.session), key = owner ? "rental:insurance:v1:" + JSON.stringify([owner, orderId]) : "";
   let storage: Storage | undefined, locks: LockManager | undefined;
@@ -57,6 +84,7 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
   }) });
   const clear = () => {
     generation.current++; running.current = undefined; snapshot.current = undefined; editorSource.current = undefined;
+    knownRevisions.current.clear();
     setPage(undefined); setView(undefined); setSource(undefined); setReceipt(undefined); setBusy(false); setProblem("");
   };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; generation.current++; }; }, []);
@@ -78,13 +106,16 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
       check(); snapshot.current = undefined; editorSource.current = undefined; setSource(undefined); setView(undefined); setPage(undefined);
       const failure = error as { response?: { status?: number }; status?: number } | undefined;
       const status = failure?.response?.status ?? failure?.status;
-      if (status === 401 || status === 403 || status === 404) setReceipt(undefined);
+      if (status === 401 || status === 403 || status === 404) { knownRevisions.current.clear(); setReceipt(undefined); }
       setProblem(t("保险读取或办理待核，请核对当前权限、原订单和原操作号。")); throw error;
     } finally { if (running.current === request) { running.current = undefined; if (active.current) { setBusy(false); redraw(n => n + 1); } } }
   };
+  const validCurrentView = (value: RentalInsuranceView) => validView(value, orderId)
+    && value.revision >= (knownRevisions.current.get(value.insuranceId) ?? 0);
   const fetchView = async (insuranceId: string, check: () => void) => {
     const next = await api.detail(orderId, insuranceId); check();
-    if (!validView(next, orderId) || next.insuranceId !== insuranceId) throw new Error(t("保险原件或修订不一致，请重新读取。"));
+    if (!validCurrentView(next) || next.insuranceId !== insuranceId) throw new Error(t("保险原件或修订不一致，请重新读取。"));
+    knownRevisions.current.set(insuranceId, next.revision);
     return next;
   };
   const read = (insuranceId: string) => perform(async check => {
@@ -96,9 +127,10 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
     if (more && !after) throw new Error(t("保险原件或修订不一致，请重新读取。"));
     snapshot.current = undefined; editorSource.current = undefined; setSource(undefined); setView(undefined); setPage(undefined);
     const next = await api.list(orderId, after ?? undefined); check();
-    if (next.orderId !== orderId || !Array.isArray(next.records) || next.records.some(row => !validView(row, orderId))
+    if (next.orderId !== orderId || !Array.isArray(next.records) || next.records.some(row => !validCurrentView(row))
       || new Set(next.records.map(row => row.insuranceId)).size !== next.records.length || next.nextAfter && (!uuid(next.nextAfter) || next.nextAfter === after))
       throw new Error(t("保险原件或修订不一致，请重新读取。"));
+    for (const row of next.records) knownRevisions.current.set(row.insuranceId, row.revision);
     setPage(next);
   });
   const openEditor = (original?: RentalInsuranceView) => perform(async check => {
@@ -132,7 +164,8 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
             || submission.source.catalog.availability.status !== "available") throw new Error(t("保险办理权限或原修订已变化。"));
         } else {
           const fresh = await fetchView(submission.insuranceId, check), draft = submission.view.draft;
-          if (snapshot.current !== submission.view || !draft || fresh.revision !== submission.view.revision || fresh.sourceChanged || !fresh.draft
+          if (snapshot.current !== submission.view || !draft || fresh.revision !== submission.view.revision
+            || (fresh.draftSourceChanged ?? fresh.sourceChanged) || !fresh.draft
             || submission.data.expectedRevision !== submission.view.revision || submission.data.offerVersion !== draft.version
             || fresh.sourceVersion !== submission.data.sourceVersion || fresh.draft.version !== submission.data.offerVersion
             || draft.version !== fresh.draft.version || !insuranceTime.safeParse(fresh.draft.offer.expiresAt).success
@@ -158,6 +191,8 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
       setReceipt(result); setPage(undefined);
       editorSource.current = undefined; setSource(undefined); snapshot.current = undefined; setView(undefined);
       if (result.status === "committed") {
+        // 原收据先锁定已核修订，详情失联或旧快照不得恢复较早的冻结报价。
+        knownRevisions.current.set(reference.insuranceId, Math.max(result.revision, knownRevisions.current.get(reference.insuranceId) ?? 0));
         try { const next = await fetchView(reference.insuranceId, check); snapshot.current = next; setView(next); }
         catch (error) {
           check();
@@ -176,8 +211,9 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
     if (snapshot.current !== original || !original.requests.some(row => row.id === requestId)) throw new DOMException("Aborted", "AbortError");
     snapshot.current = undefined; setView(undefined); setPage(undefined);
     const next = await api.query(orderId, original.insuranceId, requestId); check();
-    if (!validView(next, orderId) || next.insuranceId !== original.insuranceId || next.revision < original.revision
+    if (!validCurrentView(next) || next.insuranceId !== original.insuranceId || next.revision < original.revision
       || !next.requests.some(row => row.id === requestId)) throw new Error(t("保险原件或修订不一致，请重新读取。"));
+    knownRevisions.current.set(next.insuranceId, next.revision);
     snapshot.current = next; setView(next);
   });
   return { context, page, view, source, receipt, problem, busy, saved, list, read, openEditor, execute, query,

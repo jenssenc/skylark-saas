@@ -1,5 +1,6 @@
 /** 运输外部观察先核原范围和原绑定，调用后再核同一来源。网络等待位于业务事务之外，查询结果只作原件证据。 */
 import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
+import { empty, sqltag as sql } from "@prisma/client/runtime/library";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
@@ -7,7 +8,7 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchClock, readDispatchRoute } from "./postgres-dispatch-storage";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { dispatchBackhaul } from "./transport-dispatch-relief";
-import type { DispatchPlan } from "./transport-dispatch";
+import type { DispatchOrigin, DispatchPlan } from "./transport-dispatch";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchAdapterAvailability, DispatchCarrierBinding, DispatchExternalScope, DispatchProviderResult,
   DispatchRoutingBasis, DispatchRoutingSelection } from "./transport-dispatch-adapters";
@@ -82,40 +83,76 @@ function assertScope(value: DispatchExternalScope, scope: DispatchExternalScope)
   if (value.tenantId !== scope.tenantId || value.workspaceId !== scope.workspaceId || value.locationId !== scope.locationId)
     throw new ConflictException("运输原件的租户、经营空间或地点已变化，请重查原单");
 }
-function originalProjection(binding: DispatchCarrierBinding) {
-  const { externalOrderId, carrierName, trackingNumber, requestedAt } = binding;
-  return { sourceHash: requestFingerprint(binding), original: { externalOrderId, carrierName, trackingNumber, requestedAt } };
+
+/** 原申请可先于交接。先按方向查全部里程碑，再对运单，避免错单或缺凭据被当成尚未交接。 */
+async function carrierQueryEvidence(tx: DispatchTx, origin: DispatchOrigin, binding: DispatchCarrierBinding,
+  order: { actualRentalStartAt: Date | null; carrierRentalDueAt: Date | null }, now: number) {
+  if (!origin.carrier || !(Date.parse(binding.requestedAt) <= now)) return;
+  const outbound = binding.direction === "outbound";
+  const startType = outbound ? "outbound_dispatched" : "customer_handoff";
+  const endType = outbound ? "customer_signed" : "warehouse_received";
+  const events = origin.events.filter(event => event.type === startType || event.type === endType);
+  const parcels = origin.carrier.parcels.filter(parcel => parcel.direction === binding.direction);
+  if (events.length || parcels.length) {
+    const handover = events.find(event => event.type === startType);
+    const [parcel] = parcels;
+    if (!handover || parcels.length !== 1 || parcel.carrierName !== binding.carrierName
+      || parcel.trackingNumber !== binding.trackingNumber || parcel.eventIds.length !== events.length
+      || events.some(event => !event.verified || !parcel.eventIds.includes(event.id) || !(Date.parse(event.occurredAt) <= now))) return;
+    return { originalBasis: "handover" as const, handover };
+  }
+
+  // 返程申请可与去程同号。此时只容许已核的去程前序，已起租或已归还却缺整条履历的原单须待核。
+  const sent = origin.events.find(event => event.type === "outbound_dispatched");
+  if (origin.events.length) {
+    if (outbound || !sent || origin.gaps.length || !["awaiting_signature", "started"].includes(origin.status)
+      || origin.events.some(event => !event.verified || !(Date.parse(event.occurredAt) <= now))) return;
+  } else if (origin.carrier.parcels.length || order.actualRentalStartAt !== null || order.carrierRentalDueAt !== null
+    || !["draft", "reserved", "pickup_overdue", "ready_for_pickup", "cancelled", "no_show"].includes(origin.carrier.orderStatus)) return;
+
+  // 手工发运、交寄与成功收据同事务留存，已验签回调也以交接原件为前提。孤立收据只能阻断，不能反推绑定。
+  const priorOutbound = sent ? sql`AND (r.status='succeeded' AND (
+    r.action='order.carrier-shipment-event' AND r.response->>'type'='outbound_dispatched'
+      AND r.response->>'id'=${sent.id} AND r.response->>'orderId'=r."orderId"
+    OR r.action='rental.dispatch.carrier-observation' AND r.response#>>'{source,direction}'='outbound'
+      AND r.response#>>'{receipt,direction}'='outbound' AND r.response#>>'{source,orderId}'=r."orderId"
+      AND r.response#>>'{receipt,orderId}'=r."orderId")) IS NOT TRUE` : empty;
+  const [unmatched] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT r.id FROM rental_order_idempotency_records r
+    WHERE r."tenantId"=${binding.tenantId} AND r."workspaceId"=${binding.workspaceId} AND r."orderId"=${binding.orderId}
+      AND r.action IN ('order.carrier-shipment-event','rental.dispatch.carrier-observation') ${priorOutbound} LIMIT 1`);
+  if (!unmatched) return { originalBasis: "application" as const, handover: null };
 }
 
 async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchCarrierQuery) {
   const origin = await readDispatchOrigin(tx, actor, services, { kind: "carrier", orderId: input.orderId });
   const order = await tx.rentalOrder.findFirst({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId, id: input.orderId,
-    AND: [actor.orderWhere] }, select: { fulfillmentLocationId: true, returnLocationId: true } });
+    AND: [actor.orderWhere] }, select: { fulfillmentLocationId: true, returnLocationId: true,
+      actualRentalStartAt: true, carrierRentalDueAt: true } });
   if (!order) throw new ConflictException("原承运订单的当前范围已变化，请重查原单");
   const scope: DispatchExternalScope = { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
     locationId: input.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId };
   const adapter = services.external?.carrier;
   if (!adapter) return { scope, availability: dispatchExternalUnavailable("adapter_not_registered"), binding: null };
-  const raw = await adapter.original(tx, scope, { orderId: input.orderId, direction: input.direction });
+  const raw = await adapter.original(tx, { ...scope }, { orderId: input.orderId, direction: input.direction });
   if (raw === null) return { scope, availability: dispatchExternalUnavailable("original_not_registered"), binding: null };
   const binding = dispatchCarrierBinding.safeParse(raw).data;
   if (!binding) throw new ServiceUnavailableException(reasons.evidence_incomplete);
   assertScope(binding, scope);
   if (binding.orderId !== input.orderId || binding.direction !== input.direction) throw new ConflictException("运输绑定与原单方向不符");
-  const parcel = origin.carrier?.parcels.find(row => row.direction === input.direction && row.carrierName === binding.carrierName
-    && row.trackingNumber === binding.trackingNumber);
-  // 与验签回调同样定位本方向的原发运或交寄。申请时点也须在查询之前核实，超时没有观察结果可供事后校验。
-  const startType = input.direction === "outbound" ? "outbound_dispatched" : "customer_handoff";
-  const original = origin.events.find(event => event.verified && event.type === startType);
-  const observedAt = await dispatchClock(tx);
-  if (!original || !parcel?.eventIds.includes(original.id) || Date.parse(original.occurredAt) > Date.parse(observedAt)
-    || Date.parse(binding.requestedAt) > Date.parse(observedAt))
-    return { scope, observedAt, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
-  if (input.sourceHash !== undefined && input.sourceHash !== requestFingerprint(binding))
+  const sourceHash = requestFingerprint(binding);
+  if (input.sourceHash !== undefined && input.sourceHash !== sourceHash)
     throw new ConflictException("原承运申请或外部单绑定已变化，请沿已持有的原号核对");
-  const current = dispatchExternalAvailability(await adapter.availability(tx, scope, binding));
-  if (current.status === "available" && current.provider !== binding.provider) throw new ConflictException("原承运商与当前适配绑定不符");
-  return { scope, observedAt, availability: current, binding };
+  const observedAt = await dispatchClock(tx);
+  const evidence = await carrierQueryEvidence(tx, origin, binding, order, Date.parse(observedAt));
+  if (!evidence)
+    return { scope, observedAt, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
+  const current = dispatchExternalAvailability(await adapter.availability(tx, scope, structuredClone(binding)));
+  if (current.provider !== null && current.provider !== binding.provider) throw new ConflictException("原承运商与当前适配绑定不符");
+  if (current.status === "unavailable" && current.code !== "provider_unavailable" && current.code !== "provider_timeout")
+    return { scope, observedAt, availability: current, binding: null };
+  const { externalOrderId, carrierName, trackingNumber, requestedAt } = binding;
+  const reference = { sourceHash, originalBasis: evidence.originalBasis, original: { externalOrderId, carrierName, trackingNumber, requestedAt } };
+  return { scope, observedAt, availability: current, binding, reference, handover: evidence.handover };
 }
 
 export async function queryDispatchCarrier(services: DispatchServices, read: DispatchExternalRead,
@@ -124,28 +161,29 @@ export async function queryDispatchCarrier(services: DispatchServices, read: Dis
   const observedAt = prepared.observedAt ?? new Date().toISOString(), fallback = "original_shipments" as const;
   const subject = { orderId: input.orderId, direction: input.direction };
   if (prepared.availability.status === "unavailable") return { ...subject, observedAt, fallback,
-    ...(prepared.binding && originalProjection(prepared.binding)), ...prepared.availability };
+    ...prepared.reference, ...prepared.availability };
   if (!prepared.binding) return { ...subject, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
   const { binding } = prepared, provider = binding.provider;
-  const reference = originalProjection(binding);
   let result: DispatchProviderResult<DispatchCarrierObservation> | undefined;
   let failure: DispatchExternalFailure | undefined;
   try { result = await dispatchProviderRead(signal => services.external!.carrier!.query(structuredClone(binding), signal)); }
   catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
   return read(async (tx, actor) => {
-    const current = await carrierSource(tx, actor, services, input);
+    const current = await carrierSource(tx, actor, services, { ...subject, sourceHash: prepared.reference.sourceHash });
     const now = current.observedAt ?? await dispatchClock(tx), common = { ...subject, observedAt: now, fallback };
-    if (current.binding && requestFingerprint(current.binding) !== reference.sourceHash)
-      throw new ConflictException("查询期间原运输申请或配置已变化，请沿原号重新核对");
+    // 同一申请在查询期间可以发生交接，已核交接消失或被另一份原件替代时不能退回仅按申请读取。
+    if (current.binding && prepared.handover && (current.handover?.id !== prepared.handover.id
+      || current.handover.occurredAt !== prepared.handover.occurredAt))
+      throw new ConflictException("查询期间原承运交接已变化，请沿原号重新核对");
     if (current.availability.status === "unavailable") return { ...common,
-      ...(current.binding && reference), ...current.availability };
+      ...current.reference, ...current.availability };
     if (!current.binding) return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
-    const verified = { ...common, ...reference };
+    const verified = { ...common, ...current.reference };
     if (failure || result?.status === "unavailable") return { ...verified, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
     if (result?.status === "unknown") return { ...verified, status: "unknown", code: "provider_result_unknown", provider };
     const observation = result?.status === "observed" && dispatchCarrierObservation.safeParse(result.observation).data;
     const through = Date.parse(now), requested = Date.parse(binding.requestedAt);
-    if (!observation || result?.status !== "observed" || result.sourceHash !== requestFingerprint(binding) || !observation.complete
+    if (!observation || result?.status !== "observed" || result.sourceHash !== prepared.reference.sourceHash || !observation.complete
       || Date.parse(observation.observedAt) > through || Date.parse(observation.observedAt) < requested
       || new Set(observation.events.map(row => row.eventId)).size !== observation.events.length
       || observation.events.some(row => Date.parse(row.occurredAt) > Date.parse(observation.observedAt) || Date.parse(row.occurredAt) < requested))

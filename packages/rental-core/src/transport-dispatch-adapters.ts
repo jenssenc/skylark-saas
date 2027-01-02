@@ -26,7 +26,8 @@ export interface DispatchVerifiedCarrierCallback extends DispatchExternalScope, 
 export interface DispatchCarrierAdapter {
   /** 在调用方事务中核真实配置、当前租户政策和原账户。查询旧单时按传入绑定核原供应方。 */
   availability(tx: DispatchTx, scope: DispatchExternalScope, binding?: DispatchCarrierBinding): Promise<DispatchAdapterAvailability>;
-  /** 只返回该原单原方向唯一的持久申请/外部单绑定；歧义或缺原件明确拒绝或返回 null。 */
+  /** 只返回该原单原方向唯一的持久申请及外部单绑定，可早于实物交接。歧义或缺原件拒绝或返回 null。
+   * 原操作、外部单、承运商和运单号均取自受信原件，不能由手工轨迹反推。回调另核实际发运或交寄。 */
   original(tx: DispatchTx, scope: DispatchExternalScope, source: Pick<DispatchCarrierQuery, "orderId" | "direction">): Promise<DispatchCarrierBinding | null>;
   /** 查询固定原外部单。分页未读全须 complete=false，超时或 unknown 后沿同一绑定查询。 */
   query(binding: Readonly<DispatchCarrierBinding>, signal: AbortSignal): Promise<DispatchProviderResult<DispatchCarrierObservation>>;

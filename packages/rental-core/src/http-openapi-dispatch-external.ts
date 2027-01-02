@@ -23,6 +23,8 @@ const unavailable = { status: values("unavailable"), code: values(...DISPATCH_EX
 const unknown = { status: values("unknown"), code: values("provider_result_unknown"), provider };
 const event = obj({ eventId: bounded(191), status: values(...DISPATCH_CARRIER_STATUSES), occurredAt: time });
 const original = obj({ externalOrderId: bounded(191), carrierName: bounded(120), trackingNumber: bounded(191), requestedAt: time });
+const reference = { sourceHash, original, originalBasis: { ...values("application", "handover"),
+  description: "application 仅核到本方向唯一原申请及外部单绑定，handover 还核到对应发运或交寄。旧响应可省略。签收和仓收以原检查为准。" } };
 const callbackKey = { orderId: id, receiptId: { ...text, pattern: "^[a-f0-9]{64}$" } };
 const callbackEventKey = { ...source, provider, eventId: bounded(191) };
 const callbackReceiptFields = { ...callbackKey, status: values("recorded"), provider, eventId: bounded(191),
@@ -45,9 +47,9 @@ export const DISPATCH_EXTERNAL_SCHEMAS: Record<string, SchemaObject> = {
     obj({ ...callbackKey, status: values("unknown") }), obj({ ...callbackEventKey, status: values("unknown") })] },
   DispatchRoutingQuery: obj(route),
   DispatchCarrierQueryResult: { oneOf: [
-    obj({ ...carrierResult, ...unavailable, sourceHash, original }, [...Object.keys(carrierResult), ...Object.keys(unavailable)]),
-    obj({ ...carrierResult, ...unknown, sourceHash, original }, [...Object.keys(carrierResult), ...Object.keys(unknown), "original"]),
-    obj({ ...carrierResult, status: values("observed"), provider, sourceHash, original,
+    obj({ ...carrierResult, ...unavailable, ...reference }, [...Object.keys(carrierResult), ...Object.keys(unavailable)]),
+    obj({ ...carrierResult, ...unknown, ...reference }, [...Object.keys(carrierResult), ...Object.keys(unknown), "original"]),
+    obj({ ...carrierResult, status: values("observed"), provider, ...reference,
       observation: obj({ observedAt: time, status: values(...DISPATCH_CARRIER_STATUSES), complete: { type: "boolean", enum: [true] }, events: list(event, 1000) }) },
       [...Object.keys(carrierResult), "status", "provider", "original", "observation"])
   ] },

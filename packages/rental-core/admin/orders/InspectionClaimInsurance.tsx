@@ -7,7 +7,7 @@ import { insuranceCompareTime, insuranceTime } from "@rental-os/rental-core";
 import type { RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
-import { InsuranceCoverageFacts } from "./InspectionClaimInsuranceFacts";
+import { InsuranceCoverageFacts, InsuranceSourceReviewFacts } from "./InspectionClaimInsuranceFacts";
 import { insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { InspectionClaimInsuranceEditor } from "./InspectionClaimInsuranceEditor";
 import { useInspectionClaimInsurance, type InsuranceProps, type InsuranceWork } from "./useInspectionClaimInsurance";
@@ -75,6 +75,7 @@ function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: I
   const expiresAt = value.draft?.offer.expiresAt;
   const expiry = insuranceTime.safeParse(expiresAt);
   const expiryComparison = expiry.success ? insuranceCompareTime(new Date().toISOString(), expiry.data) : NaN;
+  const draftSourceChanged = value.draftSourceChanged ?? value.sourceChanged;
   useEffect(() => {
     const deadline = insuranceTime.safeParse(expiresAt), now = new Date();
     if (!deadline.success || !(insuranceCompareTime(now.toISOString(), deadline.data) < 0)) return;
@@ -90,8 +91,8 @@ function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: I
     { key: "id", label: t("原保险记录编号"), value: value.insuranceId, wide: true },
     { key: "revision", label: t("原保险修订"), value: value.revision }, { key: "state", label: t("状态"), value: t(insuranceStates[value.state]) }
   ]} />
-    {value.sourceChanged && <Alert type="warning" title={t("原单标的或事故依据已变化，原保单继续按原版本查阅；新办理须重新准备。")} />}
     {value.policy && <RecordDisclosure title={t("原签发保单")}><InsuranceCoverageFacts value={value.policy} /></RecordDisclosure>}
+    <InsuranceSourceReviewFacts value={value} />
     {value.draft && <>
       <ListSection title={t("原冻结报价")}><InsuranceCoverageFacts value={value.draft.offer} /></ListSection>
       <RecordFacts items={[
@@ -101,9 +102,11 @@ function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: I
         { key: "prior", label: t("在先保障原记录"), value: value.draft.plan.coordination.precedingInsuranceIds.join(" · ") || "—", wide: true },
         { key: "consent", label: t("本人同意及保险告知依据"), value: value.draft.plan.consentReference, wide: true }
       ]} />
+      {draftSourceChanged && <Alert type="warning" title={t("本次草稿尚未通过订单来源核对，请重新准备。原申请未知时继续查原号。")} />}
+      {value.draftSourceChanged === undefined && <Alert type="info" title={t("旧版未单列草稿依据核对，提交前沿原订单和冻结报价重新核验。")} />}
       {!Number.isFinite(expiryComparison) ? <Alert type="warning" title={t("原报价有效期依据待核，请重新读取。原申请未知时继续查原号。")} />
         : expiryComparison >= 0 ? <Alert type="warning" title={t("原报价已过期，请重新准备；原申请未知时继续查原号。")} />
-        : !value.sourceChanged && !pending && <InsuranceSubmission value={value} work={work} />}
+        : !draftSourceChanged && !pending && <InsuranceSubmission value={value} work={work} />}
     </>}
     {canPrepare && <ActionButton label={t("重新准备原申请")} disabled={work.busy || !work.canWrite}
       onAction={async () => { work.assertView(value); await work.openEditor(value); }} />}
@@ -140,7 +143,8 @@ function InsuranceSubmission({ value, work }: { value: RentalInsuranceView; work
   const editor = useOrderEditor({ form, identity: JSON.stringify([value.insuranceId, value.revision, value.draft?.version]), disabled: !can || !work.canWrite || work.busy,
     onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")), onSave: async fields => {
       work.assertView(value);
-      if (!value.sourceVersion || !value.draft || fields.confirmed !== true || !insuranceTime.safeParse(value.draft.offer.expiresAt).success
+      if (!value.sourceVersion || !value.draft || (value.draftSourceChanged ?? value.sourceChanged) || fields.confirmed !== true
+        || !insuranceTime.safeParse(value.draft.offer.expiresAt).success
         || !(insuranceCompareTime(new Date().toISOString(), value.draft.offer.expiresAt) < 0))
         throw new Error(t("保险办理权限或原修订已变化。"));
       await work.execute({ action: "submit", insuranceId: value.insuranceId, view: value, data: {

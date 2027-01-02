@@ -27,7 +27,11 @@ export type DispatchCarrierObservation = z.infer<typeof dispatchCarrierObservati
 export interface DispatchCarrierOriginal {
   externalOrderId: string; carrierName: string; trackingNumber: string; requestedAt: string;
 }
-export type DispatchCarrierQueryResult = DispatchCarrierQuery & { observedAt: string; fallback: "original_shipments" } & (
+export type DispatchCarrierQueryResult = DispatchCarrierQuery & {
+  observedAt: string; fallback: "original_shipments";
+  /** application 仅核到本方向原申请绑定，handover 还核到对应发运或交寄。旧响应可省略，签收和实收沿原检查。 */
+  originalBasis?: "application" | "handover";
+} & (
   | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null; reason: string;
       /** 当前范围仍可核回同一申请时保留原号，服务恢复后沿 sourceHash 查询。 */
       original?: DispatchCarrierOriginal }

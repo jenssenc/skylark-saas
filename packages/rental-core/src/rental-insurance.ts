@@ -106,13 +106,34 @@ export interface InsuranceRequest {
   binding: InsuranceBinding; requestHash: string; offer: InsuranceOffer; offerVersion: string;
   observation: InsuranceObservation | null;
 }
+export const INSURANCE_SOURCE_DIFFERENCES = ["rental_period", "subjects", "subject_state", "active_quantity",
+  "customer", "locations", "order_status", "currency", "category", "incidents", "other"] as const;
+export const INSURANCE_SOURCE_REVIEW_GAPS = ["current_source_unavailable", "original_subjects_ambiguous", "current_subjects_ambiguous",
+  "original_subject_state_unavailable", "current_subject_state_unavailable",
+  "original_active_quantity_unavailable", "current_active_quantity_unavailable"] as const;
+/** 仅比较已获权的订单原件，缺标的状态、有效份额或存在孤立/重复状态时 unavailable。
+ * compared 只表示对照证据齐全，不裁定保障适用、自动批改、补收或退费；保单期间仍取原 policy。 */
+export interface InsuranceSourceReview {
+  status: "compared" | "unavailable";
+  basis: "policy" | "request" | "draft"; requestId: string | null;
+  originalSourceVersion: string; currentSourceVersion: string | null;
+  rentalPeriod: { original: { startAt: string; endAt: string }; current: { startAt: string; endAt: string } | null };
+  differences: Array<typeof INSURANCE_SOURCE_DIFFERENCES[number]>;
+  subjectChanges: Array<{ original: InsuranceSubject | null; current: InsuranceSubject | null;
+    originalState: { status: string; activeQuantity: number | null } | null;
+    currentState: { status: string; activeQuantity: number | null } | null }>;
+  gaps: Array<typeof INSURANCE_SOURCE_REVIEW_GAPS[number]>;
+}
 export interface RentalInsuranceView {
   orderId: string; insuranceId: string; revision: number; sourceVersion: string | null;
   state: typeof INSURANCE_STATES[number]; policy: InsurancePolicy | null;
   draft: { plan: InsurancePlan; offer: InsuranceOffer; version: string } | null;
   requests: InsuranceRequest[];
-  /** 原单改期或换货只提示待核批改，已承保范围取 policy 原版本。 */
+  /** 原单变化或来源对照缺证时为 true，不能据此认定已同步；已承保范围取 policy 原版本。 */
   sourceChanged: boolean;
+  /** 仅在有草稿时返回，独立核该草稿版本及新投保/批改的来源完整性。退保仍核原保单，提交沿原事务重核。 */
+  draftSourceChanged?: boolean;
+  sourceReview?: InsuranceSourceReview;
 }
 export type InsuranceOperationReceipt = { status: "unknown" } | {
   orderId: string; insuranceId: string; operationId: string; action: "prepare" | "submit";

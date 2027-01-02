@@ -3,9 +3,9 @@ import { objectOf, arrayOf, type ContractOperation, type SchemaObject } from "./
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { INSURANCE_ACTIONS, INSURANCE_STATES, INSURANCE_REQUEST_STATES, INSURANCE_VIEW, insuranceParty,
-  insuranceProduct, insuranceOffer, insuranceAvailability } from "./rental-insurance";
+  INSURANCE_SOURCE_DIFFERENCES, INSURANCE_SOURCE_REVIEW_GAPS, insuranceProduct, insuranceOffer, insuranceAvailability } from "./rental-insurance";
 
-const object = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
+const object = (fields: Record<string, SchemaObject>, optional: string[] = []) => objectOf(fields, Object.keys(fields).filter(key => !optional.includes(key)), false);
 const values = (...items: string[]): SchemaObject => ({ type: "string", enum: items });
 const ref = (name: string): SchemaObject => ({ $ref: "#/components/schemas/" + name });
 const nullable = (schema: SchemaObject): SchemaObject => schema.$ref ? { allOf: [schema], nullable: true }
@@ -54,9 +54,22 @@ export const RENTAL_INSURANCE_SCHEMAS: Record<string, SchemaObject> = {
   InsuranceRequest: object({ id: uuid, action: values(...INSURANCE_ACTIONS), operationId, status: values(...INSURANCE_REQUEST_STATES),
     createdAt: time, binding, requestHash: digest, offer: ref("InsuranceOffer"), offerVersion: digest,
     observation: nullable(ref("InsuranceObservation")) }),
+  InsuranceSourceReview: object({ status: { ...values("compared", "unavailable"),
+      description: "缺标的状态、有效份额或一一对应原件时 unavailable；compared 仅证明对照完整，不证明保障同步或可再次投保" },
+    basis: values("policy", "request", "draft"),
+    requestId: nullable(uuid), originalSourceVersion: digest, currentSourceVersion: nullable(digest),
+    rentalPeriod: object({ original: object({ startAt: time, endAt: time }), current: nullable(object({ startAt: time, endAt: time })) }),
+    differences: { ...arrayOf(values(...INSURANCE_SOURCE_DIFFERENCES)), uniqueItems: true, maxItems: INSURANCE_SOURCE_DIFFERENCES.length },
+    subjectChanges: { ...arrayOf(object({ original: nullable(object(subject)), current: nullable(object(subject)),
+      originalState: nullable(object({ status: text, activeQuantity: nullable({ ...positive, minimum: 0 }) })),
+      currentState: nullable(object({ status: text, activeQuantity: nullable({ ...positive, minimum: 0 }) })) })), maxItems: 4000 },
+    gaps: { ...arrayOf(values(...INSURANCE_SOURCE_REVIEW_GAPS)), uniqueItems: true, maxItems: INSURANCE_SOURCE_REVIEW_GAPS.length } }),
   RentalInsuranceView: object({ orderId: id, insuranceId: uuid, revision: positive, sourceVersion: nullable(digest), state: values(...INSURANCE_STATES),
     policy: nullable(ref("InsurancePolicy")), draft: nullable(object({ plan: ref("InsurancePlan"), offer: ref("InsuranceOffer"), version: digest })),
-    requests: arrayOf(ref("InsuranceRequest")), sourceChanged: { ...flag, description: "当前订单与最后承保原版的来源差异，准备批改草稿后仍按原保单判断" } }),
+    requests: arrayOf(ref("InsuranceRequest")), sourceChanged: { ...flag, description: "当前订单与原保障来源有差异或对照缺证；准备批改草稿后仍按原保单判断，不能推定保障已同步" },
+    draftSourceChanged: { ...flag, description: "有草稿时独立核该草稿的来源版本及新投保/批改原件完整性；退保仍核原保单，提交沿原事务重核" },
+    sourceReview: { ...ref("InsuranceSourceReview"), description: "只读原订单差异及缺证；不证明已批改、自动延保、补收或退费。原保障期间仍沿原保单" } },
+    ["draftSourceChanged", "sourceReview"]),
   RentalInsuranceList: object({ orderId: id, records: arrayOf(ref("RentalInsuranceView")), nextAfter: nullable(uuid) }),
   InsuranceCatalog: object({ availability: { oneOf: [object({ status: values("available"), binding }),
     object({ status: values("unavailable"), code: values(...insuranceAvailability.options[1].shape.code.options), reason })] },

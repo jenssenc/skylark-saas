@@ -52,7 +52,9 @@ export function DispatchCarrierRecord({ work, orderId, zone, initialDirection }:
       ...(retained && { sourceHash: retained.sourceHash }) }));
     if (!validRead(next) || next.orderId !== orderId || next.direction !== direction || next.fallback !== "original_shipments"
       || !dispatchCarrierQuery.safeParse({ orderId, direction, sourceHash: next.sourceHash }).success
-      || next.sourceHash !== undefined && !next.original)
+      || next.sourceHash !== undefined && !next.original
+      || next.originalBasis !== undefined && (!next.original || !next.sourceHash
+        || next.originalBasis !== "application" && next.originalBasis !== "handover"))
       throw new Error(t("外部能力暂不可核对，请按原入口办理。"));
     if (next.original || next.status !== "unavailable") {
       const original = next.original;
@@ -90,7 +92,10 @@ export function DispatchCarrierRecord({ work, orderId, zone, initialDirection }:
         { key: "original", label: t("原外部单号"), value: view.original.externalOrderId, wide: true },
         { key: "carrier", label: t("承运服务"), value: view.original.carrierName },
         { key: "tracking", label: t("运单号"), value: view.original.trackingNumber },
-        { key: "requested", label: t("原申请时间"), value: at(view.original.requestedAt) }
+        { key: "requested", label: t("原申请时间"), value: at(view.original.requestedAt) },
+        { key: "basis", label: t("实物交接依据"), wide: true, value: t(view.originalBasis === "handover"
+          ? view.direction === "outbound" ? "已核对发运凭据" : "已核对客户交寄凭据"
+          : view.originalBasis === "application" ? "仅核到承运申请，实物交接待核" : "旧记录未区分申请和交接，请核对原单") }
       ]} />}
       {view.status === "observed" && <>
         {!view.observation.complete && <Alert type="warning" title={t("本次承运事件未查全，未列事件仍待核。")} />}
